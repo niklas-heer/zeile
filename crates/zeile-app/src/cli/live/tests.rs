@@ -436,6 +436,26 @@ fn file(editor: &FakeEditor, name: &str, text: &str) -> String {
 }
 
 #[test]
+fn the_terminal_says_that_the_window_asks_only_when_it_does() {
+    let editor = FakeEditor::start(Person::Hesitates(FIRST_WAIT * 2));
+    let (code, _, err) = cli(&editor.env(None), &["status"]);
+    assert_eq!(code, OK, "{err}");
+    let LiveRequest::Hello { code, .. } = &editor.requests()[0] else {
+        panic!("no hello");
+    };
+    // The terminal shows the code that the window shows.
+    assert!(err.contains(code.as_deref().unwrap()), "{err}");
+
+    let editor = FakeEditor::start(Person::Denies);
+    let (code, _, err) = cli(&editor.env(None), &["status"]);
+    assert_eq!(code, NO_SESSION);
+    assert!(
+        err.contains("not allowed") && !err.contains("permission"),
+        "{err}"
+    );
+}
+
+#[test]
 fn one_shot_commands_change_the_editor() {
     let editor = FakeEditor::start(Person::Allows);
     let env = editor.env(None);
@@ -452,8 +472,7 @@ fn one_shot_commands_change_the_editor() {
         panic!("no hello");
     };
     assert_eq!(client, "Terminal");
-    // The terminal shows the code that the window shows.
-    assert!(err.contains(code.as_deref().unwrap()), "{err}");
+    assert!(code.is_some() && err.is_empty(), "nobody was asked: {err}");
 
     // A new connection builds on what runs.
     let (code, out, _) = cli(&env, &["put", &counter, "--json"]);

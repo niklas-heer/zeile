@@ -19,7 +19,9 @@ use zeile_protocol::Action;
 use zeile_protocol::live::{LiveErrorCode, LiveRequest, MAX_LIVE_LINE_BYTES, live_plugin_name};
 use zeile_services::live::{Line, LineReader, LiveClientError, MAX_LIVE_CLIENT_NAME};
 
-use super::{Knock, LiveEnv, Paint, Session, answer_text, client_error_text, guide, parse_place};
+use super::{
+    FIRST_WAIT, Knock, LiveEnv, Paint, Session, answer_text, client_error_text, guide, parse_place,
+};
 
 /// Versions this server can speak, newest first. They do not differ in what it uses.
 /// Agents that know the version of 2026 first try `server/discover`, get "method not
@@ -29,9 +31,6 @@ const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-
 /// How long one call waits for the person to let the agent in. Shorter than the time
 /// after which agents give up on a tool, so the agent gets to explain what is going on.
 const CONSENT_WAIT: Duration = Duration::from_secs(25);
-/// How long the first call waits. It only catches answers that need no person, because the
-/// person needs to hear the code from the agent.
-const FIRST_WAIT: Duration = Duration::from_millis(300);
 /// Time to finish the calls in progress after the agent hung up.
 const GOODBYE_WAIT: Duration = Duration::from_secs(5);
 const MAX_WAITING_CALLS: usize = 32;

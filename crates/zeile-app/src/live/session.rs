@@ -288,12 +288,18 @@ impl Controller {
         sessions
             .denied
             .retain(|(_, _, at)| at.elapsed() < DENIED_FOR);
-        if sessions
+        let denied = sessions
             .denied
             .iter()
-            .any(|(p, name, _)| *name == client || (p.is_some() && *p == pid))
-        {
-            refuse(self, LiveErrorCode::Denied, "The person said no.");
+            .filter(|(p, name, _)| *name == client || (p.is_some() && *p == pid))
+            .map(|(_, _, at)| DENIED_FOR.saturating_sub(at.elapsed()))
+            .max();
+        if let Some(left) = denied {
+            let message = format!(
+                "The person just said no. Zeile can ask them again in {} s.",
+                left.as_secs() + 1
+            );
+            refuse(self, LiveErrorCode::Denied, &message);
             return;
         }
         let id = sessions.next();
@@ -549,6 +555,48 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
         });
         c.live_command(LiveCmd::Undo { to: Some(0) });
         assert!(c.live_grant_prompt().unwrap().continues.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_turned_away_for_an_earlier_no_hears_when_to_come_back() {
+        use zeile_services::live::{LiveClient, LiveClientError};
+        use zeile_ui_rune::EditorHost as _;
+
+        let dir = crate::test_dir("live-denied-lately");
+        let mut c = Controller::new(crate::controller::ControllerOptions::isolated(&dir));
+        c.start_live(&dir).unwrap();
+        let mut answer = |no: bool| {
+            let mut client = LiveClient::connect(c.live_socket().unwrap()).unwrap();
+            let hello = LiveRequest::Hello {
+                protocol: LIVE_PROTOCOL,
+                client: "Terminal".into(),
+                token: None,
+                code: None,
+            };
+            let id = client.send(hello).unwrap();
+            let begun = Instant::now();
+            loop {
+                assert!(begun.elapsed() < Duration::from_secs(20));
+                c.poll(0.0);
+                if let Some(prompt) = c.live_grant_prompt() {
+                    assert!(no, "nobody is asked again");
+                    c.answer_knock(prompt.id, None);
+                }
+                match client.wait(id, Duration::from_millis(1)) {
+                    Err(LiveClientError::TimedOut) => {}
+                    Err(LiveClientError::Refused(e)) => return e.message,
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        assert_eq!(answer(true), "The person said no.");
+        let again = answer(false);
+        assert!(
+            again.contains("just said no") && again.contains(" s."),
+            "{again}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

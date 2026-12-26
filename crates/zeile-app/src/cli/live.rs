@@ -35,6 +35,9 @@ mod tests;
 const ANSWER_WAIT: Duration = Duration::from_secs(45);
 /// How long `zeile live` waits for the person to answer the prompt in the window.
 const CONSENT_WAIT: Duration = Duration::from_secs(300);
+/// How long an answer that needs no person may take, such as one while an earlier no still
+/// holds. After that the window asks, and the person has to hear the code.
+const FIRST_WAIT: Duration = Duration::from_millis(300);
 
 const OK: i32 = 0;
 /// The editor refused the request, or a change did not work.
@@ -924,13 +927,17 @@ fn open(
     err: &mut dyn Write,
 ) -> Result<(Session, Welcome), LiveClientError> {
     let mut knock = Knock::new(env, instance, "Terminal")?;
-    if let Some(code) = &knock.code {
-        let _ = writeln!(
-            err,
-            "Zeile asks for your permission. Allow the request with the code {code} there."
-        );
+    let mut answer = knock.wait(FIRST_WAIT);
+    if matches!(answer, Err(LiveClientError::TimedOut)) {
+        if let Some(code) = &knock.code {
+            let _ = writeln!(
+                err,
+                "Zeile asks for your permission. Allow the request with the code {code} there."
+            );
+        }
+        answer = knock.wait(CONSENT_WAIT);
     }
-    let welcome = knock.wait(CONSENT_WAIT)?;
+    let welcome = answer?;
     Ok((Session::new(knock.client), welcome))
 }
 
