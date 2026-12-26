@@ -220,7 +220,7 @@ Clients connect through a socket in a private folder that only your user account
 ## Limits
 
 - Live changes are lost when you quit Zeile, unless you keep them.
-- **Keep** installs the code and copies what the module stored with `editor.storage_set`. Its state starts again from `init`.
+- After **Keep**, the plugin goes on where the live module was. It takes over the state, running timers and what the module stored with `editor.storage_set`. The state itself is not saved, so after a restart the plugin starts from `init` with what it stored. It also starts from `init` if the module changed before you approved the plugin.
 - A client can run 16 modules at a time, each with up to 256 KiB of source. Up to four modules can sit at the edges of the window.
 - Undo goes back up to 20 versions of a module.
 - A new version of a module ends its [timers](events.md#timers). Start them again with its button.

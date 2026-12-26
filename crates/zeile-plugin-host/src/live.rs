@@ -867,6 +867,33 @@ impl PluginSupervisor {
         );
     }
 
+    /// Give `copy`, an installed plugin that just started, the state live module `name` has
+    /// now. Only the very same source takes it, shared modules included, because a state
+    /// means nothing to another one. The copy draws it first: when it cannot, it goes on
+    /// from its own `init`. Returns whether it took the state.
+    pub fn hand_over_state(&mut self, name: &str, copy: &str, snap: &dyn HostDataProvider) -> bool {
+        let running = |plugin: &&LoadedPlugin| plugin.module.is_some() && plugin.pending.is_none();
+        let Some(live) = self.plugins.get(name).filter(running) else {
+            return false;
+        };
+        let (state, sha256) = (live.state.clone(), live.sha256.clone());
+        let Some(plugin) = self.plugins.get_mut(copy).filter(|p| {
+            p.live().is_none() && p.is_runnable() && p.pending.is_none() && p.sha256 == sha256
+        }) else {
+            return false;
+        };
+        let own = plugin.state.clone();
+        plugin.set_state(state);
+        plugin.view_dirty = true;
+        if self.draw_view(copy, snap, false).is_ok() {
+            return true;
+        }
+        if let Some(plugin) = self.plugins.get_mut(copy) {
+            plugin.set_state(own);
+        }
+        false
+    }
+
     /// Take back the latest change of `name`, or of the whole session without a name.
     ///
     /// Restores source, state and place together under a new generation number, without

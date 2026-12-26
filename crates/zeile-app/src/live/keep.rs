@@ -177,8 +177,9 @@ impl Controller {
         }
     }
 
-    /// The installed copy may run. It takes the live module's place and what it had saved,
-    /// and the module goes, unless it is no longer what the person kept.
+    /// The installed copy may run. It takes the live module's place, what it had saved, and
+    /// its state and timers as they are now, and the module goes. When the module is no
+    /// longer what the person kept, the copy starts from `init` with what was saved then.
     fn finish_keep(&mut self, name: &str) {
         let Some(Keeping {
             live,
@@ -203,6 +204,12 @@ impl Controller {
             })
             .collect::<Vec<_>>();
         self.commit_plugin_storage(name, writes);
+        if unchanged {
+            let snapshot = self.view_snapshot(name);
+            if self.plugins.hand_over_state(&live, name, &snapshot) {
+                self.hand_over_timers(&live, name);
+            }
+        }
 
         let mut next = self.config.config().clone();
         next.plugins.push(name.to_owned());

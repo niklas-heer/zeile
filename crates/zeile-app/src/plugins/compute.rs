@@ -183,6 +183,21 @@ impl Controller {
         });
     }
 
+    /// The timers of plugin `from` go on in `to`, which runs the same source and took over
+    /// its state. That state may say that they run.
+    pub(crate) fn hand_over_timers(&mut self, from: &str, to: &str) {
+        let version = |name: &str| self.plugins.plugin(name).map(|p| p.version());
+        let (Some(old), Some(new)) = (version(from), version(to)) else {
+            return;
+        };
+        for timer in &mut self.extensions.timers {
+            if timer.plugin == from && timer.version == old {
+                timer.plugin = to.to_owned();
+                timer.version = new;
+            }
+        }
+    }
+
     /// A paused module waits for the person, so its timers wake nobody.
     pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
         self.extensions

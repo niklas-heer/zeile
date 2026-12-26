@@ -1012,6 +1012,32 @@ fn installed_plugins_and_live_modules_keep_out_of_each_others_way() {
 }
 
 #[test]
+fn an_installed_copy_takes_the_state_of_its_own_source_only() {
+    let mut sup = supervisor();
+    let source = fails_later("kept");
+    put(&mut sup, "c", &source, None);
+    click(&mut sup, "live_c");
+    for (name, text) in [("same", &source), ("other", &plain("kept"))] {
+        sup.load_from_source(name, text).unwrap();
+        sup.approve_plugin(name).unwrap();
+        assert_eq!(version(&sup, name), 1);
+    }
+    assert!(!sup.hand_over_state("live_c", "other", &snapshot()));
+    assert_eq!(version(&sup, "other"), 1);
+    assert!(sup.hand_over_state("live_c", "same", &snapshot()));
+    assert_eq!(version(&sup, "same"), 2);
+    assert_eq!(version(&sup, "live_c"), 2, "it goes on until it is removed");
+
+    // One it cannot draw is not taken, and is no failure of the copy.
+    click(&mut sup, "live_c");
+    assert!(!sup.hand_over_state("live_c", "same", &snapshot()));
+    let copy = sup.plugin("same").unwrap();
+    assert_eq!((copy.state.version, &copy.last_error), (2, &None));
+    sup.refresh_view("same", &snapshot()).unwrap();
+    assert!(!sup.hand_over_state("gone", "same", &snapshot()));
+}
+
+#[test]
 fn a_live_module_uses_shared_modules_and_notices_when_they_change() {
     let dir = TempDir::new("live-shared");
     dir.write("kit.mr", "pub pure fn name() -> String { \"v1\" }\n");

@@ -1523,6 +1523,60 @@ fn keep_installs_a_module_the_usual_way() {
     w.approve("tally_2");
 }
 
+/// Counts the ticks of a clock its button starts.
+const CLOCK: &str = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "0") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.request_work] {
+    match ev {
+        editor.Event::Action(a) => {
+            let _ = editor.request_work(editor.timer("clock", 100, 3000))
+            state
+        },
+        editor.Event::WorkDone(id, tick) => editor.StateEnvelope(json: tick),
+        _ => state,
+    }
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: state.json, panel: editor.panel("sidebar", [
+        editor.button("go", "Go", editor.Action(name: "go")),
+    ]))
+}
+"#;
+
+#[test]
+fn a_kept_module_goes_on_where_it_was() {
+    let mut w = Window::open("live-keep-state");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let keeper = tally("Keeper", 1);
+    w.module(&mut agent, put("tally", &keeper, None, LivePlace::Right));
+    w.module(&mut agent, put("clock", CLOCK, None, LivePlace::Left));
+    w.click("live_tally", "add");
+    w.click("live_clock", "go");
+    let ticks = |w: &Window, name: &str| w.state(name).parse::<u32>().unwrap();
+    w.until("a tick", |w| ticks(w, "live_clock") > 0);
+
+    w.press(LiveCmd::Keep {
+        module: Some("live_tally".into()),
+    });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    // It runs on while the person reads.
+    w.click("live_tally", "add");
+    w.approve("tally");
+    assert_eq!(w.state("tally"), r#"{"count":2}"#);
+    let shown = &w.c.plugins.view("tally").unwrap().panel.nodes;
+    assert!(shown.iter().any(|n| n.detail == "2"), "{shown:?}");
+    w.click("tally", "add");
+    assert_eq!(w.state("tally"), r#"{"count":3}"#);
+
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("clock");
+    let kept = ticks(&w, "clock");
+    assert!(kept > 0 && w.c.plugins.plugin("live_clock").is_none());
+    w.until("the next tick", |w| ticks(w, "clock") > kept);
+    let on_disk = w.files();
+    assert!(!on_disk.values().any(|text| text.contains(r#""count":"#)));
+}
+
 #[test]
 fn keep_finishes_after_the_agent_took_the_module_away() {
     let mut w = Window::open("live-keep-gone");
@@ -1866,11 +1920,13 @@ fn keep_leaves_a_newer_change_alone() {
         &mut agent,
         put("tally", &tally("One", 1), None, LivePlace::Right),
     );
+    w.click("live_tally", "add");
     w.press(LiveCmd::Keep { module: None });
     w.until("the prompt", |w| w.c.capability_prompt().is_some());
     w.module(&mut agent, change("tally", &tally("Two", 1), 1));
     w.approve("tally");
     assert_eq!(w.title("tally").as_deref(), Some("One"), "what they kept");
+    assert_eq!(w.state("tally"), r#"{"count":0}"#, "not half of the other");
     assert_eq!(w.title("live_tally").as_deref(), Some("Two"));
     assert_eq!(w.ui().changes.len(), 2, "and it can still be undone");
     assert!(
