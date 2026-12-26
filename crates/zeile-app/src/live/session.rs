@@ -119,15 +119,6 @@ impl Sessions {
         self.next()
     }
 
-    pub(super) fn grant_prompt(&self) -> Option<LiveGrantPrompt> {
-        self.knocks.first().map(|k| LiveGrantPrompt {
-            id: k.id,
-            client: k.client.clone(),
-            code: k.code.clone(),
-            continues: Vec::new(),
-        })
-    }
-
     /// Forgets a connection. Its session stays, with what it made.
     pub(super) fn hung_up(&mut self, conn: LiveConn) {
         self.knocks.retain(|k| k.caller.conn != conn);

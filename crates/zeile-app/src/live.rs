@@ -812,7 +812,7 @@ impl Controller {
         let asked = self.prompt.is_some()
             || self.quit_confirm.is_some()
             || self.agents.open
-            || self.live.sessions.grant_prompt().is_some();
+            || self.live_grant_prompt().is_some();
         self.live
             .placed
             .iter()
