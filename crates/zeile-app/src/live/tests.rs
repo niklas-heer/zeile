@@ -747,11 +747,20 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
         assert_eq!(tested.effects.len(), 1, "{:?}", tested.effects);
         assert_eq!(tested.state, led_to, "what it would have led to");
         assert!(tested.view.contains(led_to), "{}", tested.view);
-        let said = &tested.diagnostics.last().unwrap().message;
-        assert!(said.contains("back to how it was"), "{said}");
+        let said = &tested.diagnostics[0].message;
+        let told = "Test only. The clock panel in the window did not change. ";
+        assert!(said.starts_with(told), "{said}");
         assert_eq!(w.state("live_clock"), "stopped");
         assert_eq!(w.title("live_clock").as_deref(), Some("stopped"));
     }
+    // One that runs is named, so nobody says that the press stopped it.
+    w.click("live_clock", "start");
+    let tested = w.module(&mut agent, press("start"));
+    let said = &tested.diagnostics[0].message;
+    assert!(
+        said.contains("did not change; its timer still runs. "),
+        "{said}"
+    );
     let tested = w.module(&mut agent, press("label"));
     assert!(tested.effects.is_empty() && tested.diagnostics.is_empty());
     assert_eq!(w.state("live_clock"), "labelled", "nothing was withheld");

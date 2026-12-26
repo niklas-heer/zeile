@@ -749,11 +749,17 @@ impl Controller {
                         module.effects = press.effects;
                         if let Some((view, state)) = press.taken_back {
                             (module.view, module.state) = (view, state);
-                            module.diagnostics.push(warning(
-                                "This answer shows what a real press leads to. A test does not \
-                                 do what `effects` lists, so the module is back to how it was \
-                                 before the press.",
-                            ));
+                            let timer = if self.has_timer(&module.name) {
+                                "; its timer still runs"
+                            } else {
+                                ""
+                            };
+                            let told = format!(
+                                "Test only. The {} in the window did not change{timer}. The \
+                                 answer shows what a press by the person would lead to.",
+                                prompt::thing(&module.name, &module.place)
+                            );
+                            module.diagnostics.insert(0, warning(told));
                         }
                         Ok(LiveAnswer::Module(module))
                     })

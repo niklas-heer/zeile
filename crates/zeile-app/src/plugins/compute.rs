@@ -185,6 +185,12 @@ impl Controller {
         });
     }
 
+    /// Whether a timer of plugin `name` runs.
+    pub(crate) fn has_timer(&self, name: &str) -> bool {
+        let mut timers = self.extensions.timers.iter();
+        timers.any(|t| t.plugin == name && still_runs(self, name, t.version))
+    }
+
     /// The timers of plugin `from` go on in `to`, which runs the same source and took over
     /// its state. That state may say that they run.
     pub(crate) fn hand_over_timers(&mut self, from: &str, to: &str) {

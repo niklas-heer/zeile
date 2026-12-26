@@ -51,7 +51,7 @@ fn wishes(request: &ApprovalRequest) -> &'static str {
 }
 
 /// `todos panel`, or `lines item` for what sits in a bar or in the text.
-fn thing(module: &str, place: &LivePlace) -> String {
+pub(super) fn thing(module: &str, place: &LivePlace) -> String {
     let panel = side_of(place).is_some() || matches!(place, LivePlace::Replace(_));
     format!(
         "{} {}",
