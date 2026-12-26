@@ -675,6 +675,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    const EMPTY: &str = "import editor
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
+";
+
     /// Real turns of a stand-in for Claude Code, which connects when a test does.
     #[cfg(unix)]
     struct Turns {
@@ -903,11 +910,6 @@ exit "$(cat end-$n)"
     #[cfg(unix)]
     #[test]
     fn a_new_wish_lets_the_agent_ask_again_for_what_was_denied() {
-        const PLAIN: &str = "import editor
-pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
-";
         let put = |source: &str, base| LiveRequest::Put {
             name: "mark".into(),
             source: source.into(),
@@ -917,7 +919,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
             dry_run: false,
             note: String::new(),
         };
-        let commits = PLAIN.replace(
+        let commits = EMPTY.replace(
             "ev: editor.Event) -> editor.StateEnvelope { state }",
             "ev: editor.Event) -> editor.StateEnvelope uses [editor.git_commit] {
     let _ = editor.git_commit(\"x\")
@@ -927,7 +929,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         let mut t = Turns::new("live-turns-denied");
         let token = t.token();
         let mut agent = t.connect(&token).unwrap();
-        t.call(&mut agent, put(PLAIN, None)).unwrap();
+        t.call(&mut agent, put(EMPTY, None)).unwrap();
         let waits = |answer: Result<LiveAnswer, LiveError>| match answer.unwrap() {
             LiveAnswer::Module(m) => matches!(m.health, LiveHealth::NeedsApproval { .. }),
             other => panic!("{other:?}"),
@@ -1185,11 +1187,6 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
     #[cfg(unix)]
     #[test]
     fn stop_in_the_bar_ends_the_turn_and_keeps_what_was_made() {
-        const MODULE: &str = "import editor
-pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
-";
         let mut t = Turns::new("live-bar-stop");
         t.token();
         t.end(0);
@@ -1213,7 +1210,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         assert_eq!(shown(&t).activity, "is looking something up");
         let put = LiveRequest::Put {
             name: "timer".into(),
-            source: MODULE.into(),
+            source: EMPTY.into(),
             base: None,
             place: Some(LivePlace::Right),
             reset: false,
@@ -1225,10 +1222,9 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         t.c.ask_live_agent("Bigger".into()).unwrap();
         let session = shown(&t).session;
         t.c.live_command(LiveCmd::Stop { session });
-        assert_eq!(shown(&t).activity, "is stopping");
+        assert!(!t.opens(&token), "at once");
         t.settled(ThreadStatus::Failed);
         t.c.poll(0.0);
-        assert!(!t.opens(&token));
         let ui = t.c.live_ui().unwrap();
         assert!(ui.clients.is_empty(), "{:?}", ui.clients);
         assert_eq!(ui.changes.len(), 1, "what it made stays");
@@ -1241,6 +1237,54 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
 
     #[cfg(unix)]
     #[test]
+    fn a_change_that_is_ready_after_stop_does_not_appear() {
+        let put = |name: &str| LiveRequest::Put {
+            name: name.into(),
+            source: EMPTY.into(),
+            base: None,
+            place: Some(LivePlace::Right),
+            reset: false,
+            dry_run: false,
+            note: String::new(),
+        };
+        let api = || LiveRequest::Api {
+            query: "timer".into(),
+        };
+        // Stop in the bar, and Stop + send in Agent Studio.
+        for (name, bar) in [("live-late-put", true), ("live-late-put-send", false)] {
+            let mut t = Turns::new(name);
+            let id = t.id.clone();
+            let token = t.token();
+            let mut agent = t.connect(&token).unwrap();
+            let release = t.c.hold_worker(true);
+            agent.send(put("late")).unwrap();
+            // Answers come in order, so the window has the change by then.
+            t.call(&mut agent, api()).unwrap();
+            t.c.poll(0.0);
+            if bar {
+                let session = t.c.live_ui().unwrap().clients[0].session.clone();
+                t.c.live_command(LiveCmd::Stop { session });
+            } else {
+                t.c.agent_command(ComposerEdit("Something else".into()));
+                t.c.agent_command(Steer);
+            }
+            assert!(!t.c.has_live_link(&id), "at once, not when it is gone");
+            drop(release);
+            if bar {
+                t.settled(ThreadStatus::Failed);
+            } else {
+                t.token();
+            }
+            for _ in 0..50 {
+                t.c.poll(0.0);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(t.c.live_ui().unwrap().changes.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn an_answer_names_what_changed_for_this_wish() {
         let mut t = Turns::new("live-news");
         t.c.agents.open = false;
@@ -1249,12 +1293,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         t.settled(ThreadStatus::Done);
         let put = |name: &str| LiveRequest::Put {
             name: name.into(),
-            source: "import editor
-pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
-"
-            .into(),
+            source: EMPTY.into(),
             base: None,
             place: Some(LivePlace::Right),
             reset: false,

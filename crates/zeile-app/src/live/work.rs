@@ -771,7 +771,7 @@ impl Controller {
 
     /// Keeps the worker busy until the sender it returns is dropped.
     #[cfg(test)]
-    pub(super) fn hold_worker(&mut self, person: bool) -> Sender<()> {
+    pub(crate) fn hold_worker(&mut self, person: bool) -> Sender<()> {
         let (release, until) = channel();
         let ticket = self.live.work.ticket();
         self.submit(Sent {

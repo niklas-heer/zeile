@@ -1454,8 +1454,6 @@ impl Controller {
             LiveCmd::Stop { session } => {
                 let thread = self.live.sessions.thread(&session).map(str::to_owned);
                 if let Some(thread) = thread {
-                    self.live.sessions.busy_with(&session, "is stopping");
-                    self.live.changed();
                     self.stop_live_agent(&thread);
                 }
             }

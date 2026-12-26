@@ -1961,6 +1961,8 @@ impl Controller {
         if let Some(q) = self.agents.queued.get_mut(id) {
             q.paused = true;
         }
+        // At once: until the agent is gone it may still finish a change.
+        self.disconnect_agent(id);
         let live = self.agents_live() && self.hub.cancel_agent_turn(id);
         if !live
             && self.agents.thread(id).is_some_and(|t| {
