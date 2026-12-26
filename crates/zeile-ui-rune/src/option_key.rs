@@ -8,9 +8,15 @@
 use rune::{Key, KeyEvent};
 use zeile_core::KeyInput;
 
+const MAC: bool = cfg!(target_os = "macos");
+
 /// What Mac keyboard layouts put on Option and hardly anybody writes. Everything else, such
 /// as `@`, `€` or `ß`, wins over a shortcut.
 const SYMBOLS: &str = "µπƒ®©™†‡∂∑∏≈≠≤≥∞¬∆◊˚˙ªº÷√∫Ω¶§¢¯˘˛";
+
+/// Letters that type one of the [`SYMBOLS`] on the U.S. and the German layout, so that `⌥`
+/// alone is enough for their shortcut.
+const FREE_LETTERS: &str = "bdfjkmprvwx";
 
 /// A key pressed with Option on a Mac.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +93,51 @@ fn shifted(base: char, typed: char) -> Option<char> {
         ('.', '˘') | ('<', '≥') => Some('>'),
         (',', '˛') => Some(';'),
         _ => Some(base.to_ascii_uppercase()).filter(char::is_ascii_alphabetic),
+    }
+}
+
+// ----- labels --------------------------------------------------------------------------
+
+/// The modifiers of the shortcut on `key`, in the order macOS writes them.
+fn modifiers(key: &str, mac: bool) -> &'static [&'static str] {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        _ if !mac => &["Alt"],
+        (Some(c), None) if c.is_ascii() && !FREE_LETTERS.contains(c.to_ascii_lowercase()) => {
+            &["⌥", "⌘"]
+        }
+        _ => &["⌥"],
+    }
+}
+
+/// `Alt+N`, or `⌥⌘N` on a Mac.
+pub(crate) fn alt(key: &str) -> String {
+    alt_on(key, MAC)
+}
+
+fn alt_on(key: &str, mac: bool) -> String {
+    format!(
+        "{}{}{key}",
+        modifiers(key, mac).concat(),
+        if mac { "" } else { "+" }
+    )
+}
+
+/// The keycaps of the shortcut on `key` for a tooltip.
+pub(crate) fn alt_keys(key: &str) -> Vec<String> {
+    modifiers(key, MAC)
+        .iter()
+        .map(|m| m.to_lowercase())
+        .chain([key.to_owned()])
+        .collect()
+}
+
+/// `M-a`, or `⌥⌘A` on a Mac, in views that otherwise write keys the Emacs way.
+pub(crate) fn meta(key: &str) -> String {
+    if MAC {
+        alt(&key.to_uppercase())
+    } else {
+        format!("M-{key}")
     }
 }
 
@@ -182,5 +233,15 @@ mod tests {
     fn a_no_break_space_is_a_space() {
         let key = option(' ', '\u{a0}', false);
         assert_eq!(key.resolve(true, false), Some(KeyInput::char(' ')));
+    }
+
+    #[test]
+    fn labels_name_a_key_that_works_while_typing() {
+        assert_eq!(alt_on("M", true), "⌥M");
+        assert_eq!(alt_on("E", true), "⌥⌘E");
+        assert_eq!(alt_on("/", true), "⌥⌘/");
+        assert_eq!(alt_on("↑ / ↓", true), "⌥↑ / ↓");
+        assert_eq!(alt_on("Enter", true), "⌥Enter");
+        assert_eq!(alt_on("E", false), "Alt+E");
     }
 }

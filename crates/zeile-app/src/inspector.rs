@@ -116,6 +116,13 @@ impl InspectorTab {
     }
 }
 
+/// The keys that switch tabs, as the header names them.
+const TAB_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌥⌘1–6"
+} else {
+    "alt 1–6"
+};
+
 /// What the inspector shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct InspectorState {
@@ -1041,9 +1048,10 @@ impl Controller {
         let header = d.parent(
             UiNode {
                 text: "Inspector".into(),
-                detail: self
-                    .shortcut_for(&CommandId::OpenInspector)
-                    .map_or_else(|| "alt 1–6".to_owned(), |keys| format!("alt 1–6 · {keys}")),
+                detail: self.shortcut_for(&CommandId::OpenInspector).map_or_else(
+                    || TAB_KEYS.to_owned(),
+                    |keys| format!("{TAB_KEYS} · {keys}"),
+                ),
                 face: Face::Heading,
                 ..UiNode::new("header", NodeKind::Header)
             },

@@ -27,6 +27,20 @@ use crate::host::UiCommand;
 use crate::state::UiState;
 use crate::theme::Theme;
 
+/// How the window names [`is_ask_chord`].
+const ASK_KEYS: &[&str] = if cfg!(target_os = "macos") {
+    &["⌃", "⌥", "Space"]
+} else {
+    &["Ctrl", "Alt", "Space"]
+};
+
+/// How the window names [`is_way_out`].
+const WAY_OUT_KEYS: &[&str] = if cfg!(target_os = "macos") {
+    &["⌃", "⌥", "Esc"]
+} else {
+    &["Ctrl", "Alt", "Esc"]
+};
+
 /// The window's own state for live sessions. What is happening comes from the host.
 #[derive(Default)]
 pub(crate) struct LiveState {

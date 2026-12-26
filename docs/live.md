@@ -13,7 +13,7 @@ A *live module* is one such addition: a small Morrow program with the same inter
 | Start from | Use it when | How |
 | --- | --- | --- |
 | Ask field | You want an agent to build something without leaving your file | Press `Ctrl+Alt+Space` |
-| Agent Studio | You already talk to an agent there | Click **Live off** below the message field, or press `Alt+E` |
+| Agent Studio | You already talk to an agent there | Click **Live off** below the message field, or press `Alt+E` (`Option+Cmd+E` on a Mac) |
 | Terminal | You want to write Morrow yourself | Run `zeile live` |
 | Claude Code, Codex or another agent outside Zeile | You work with that agent in its own window | Add `zeile mcp` to it |
 
@@ -176,7 +176,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
 | **End** | Disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
-`Ctrl+Alt+Escape` pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click or the command.
+`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click or the command.
 
 `:live end` ends at once, without a second question.
 

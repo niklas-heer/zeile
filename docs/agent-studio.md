@@ -90,7 +90,7 @@ An agent can change Zeile while you keep working: add a panel, a status item or 
 
 The first request starts a new thread with your default provider and lets that thread change the window. Later requests go to the same thread. If its agent is busy, Pi gets the request during its turn. Other agents get it after their turn.
 
-To allow it for a thread in Agent Studio, click **Live off** below the message field, or press `Alt+E` to step through the choices.
+To allow it for a thread in Agent Studio, click **Live off** below the message field, or press `Alt+E` (`Option+Cmd+E` on a Mac) to step through the choices.
 
 | Choice | What the agent may do |
 | --- | --- |

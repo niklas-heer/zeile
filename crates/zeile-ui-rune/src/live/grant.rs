@@ -9,7 +9,7 @@ use rune::tok::TextStyle;
 use rune::{El, Icon, Key, KeyEvent, Mods, Tx, col, el, icon, row, text};
 use zeile_protocol::live::LiveScope;
 
-use super::{LiveCmd, LiveGrantPrompt, plain, send};
+use super::{LiveCmd, LiveGrantPrompt, WAY_OUT_KEYS, plain, send};
 use crate::chrome::keycap;
 use crate::motion;
 use crate::overlay::{panel_card, scrim};
@@ -383,9 +383,7 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
                 .min_w(0.0)
                 .gap(4.0)
                 .center_y()
-                .child(keycap(t, "ctrl"))
-                .child(keycap(t, "alt"))
-                .child(keycap(t, "esc"))
+                .children(WAY_OUT_KEYS.iter().map(|k| keycap(t, &k.to_lowercase())))
                 .child(quiet("pauses it at any time.").pl(3.0)),
         )
         .child(motion::quick(

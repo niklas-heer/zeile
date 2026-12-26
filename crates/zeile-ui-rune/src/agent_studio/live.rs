@@ -62,7 +62,7 @@ pub(super) fn switch(t: &Theme, v: &AgentStudioView) -> El {
         v.live.scope.is_some() || v.live.menu,
         AgentStudioCmd::ToggleLiveMenu,
     )
-    .help_keys(vec!["alt".to_owned(), "e".to_owned()])
+    .help_keys(crate::option_key::alt_keys("e"))
 }
 
 fn note(content: impl Into<String>, color: Color) -> El {
