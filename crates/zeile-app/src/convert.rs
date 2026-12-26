@@ -154,6 +154,15 @@ pub fn lsp_edit(text: &DocumentText, e: &LspTextEdit) -> Edit {
     Edit::new(start, ByteOffset(end.0.max(start.0)), e.new_text.clone())
 }
 
+/// The Morrow server knows nothing of the `editor` module, which only Zeile has, unless a
+/// `morrow.toml` tells it. Without it, it takes most of a plugin for an error.
+#[must_use]
+pub fn lacks_editor_module(items: &[LspDiagnosticItem]) -> bool {
+    items
+        .iter()
+        .any(|item| item.message.contains("imported module `editor` not found"))
+}
+
 /// Inline diagnostics keyed by line, with line-local byte ranges.
 #[must_use]
 pub fn inline_diagnostics(
