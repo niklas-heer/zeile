@@ -127,6 +127,34 @@ printf '%s\n' '{"type":"result","subtype":"success","duration_ms":3}'
 }
 
 #[test]
+fn a_token_split_over_messages_is_redacted_however_the_turn_ends() {
+    let dir = Dir::new("live-split");
+    let (start, rest) = TOKEN.split_at(9);
+    for (end, goes_on) in [("exit 0", true), ("exit 3", true), ("exit 3", false)] {
+        let rest = if goes_on { rest } else { "" };
+        let agent = dir.script(&format!(
+            r#"
+say() {{ printf '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"%s"}}}}}}\n' "$1"; }}
+say 'I found {start}'
+say '{rest}'
+printf '%s\n' '{{"type":"result","subtype":"success","duration_ms":3}}'
+{end}
+"#
+        ));
+        let events = run(&dir.0, "claude", agent);
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentStreamEvent::Delta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let expected = if goes_on { "[redacted]" } else { start };
+        assert_eq!(text, format!("I found {expected}"), "{events:?}");
+    }
+}
+
+#[test]
 fn codex_learns_where_the_token_is_but_not_what_it_is() {
     let dir = Dir::new("live-codex");
     let agent = dir.script(

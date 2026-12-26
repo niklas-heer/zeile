@@ -1,5 +1,6 @@
 //! Background agent turns and child process lifecycle.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -98,7 +99,20 @@ impl AgentRun {
                 let mut secrets = configured_api_keys();
                 // An agent that looks for the token must not leave it in the history.
                 secrets.extend(req.live.as_ref().map(|link| link.token.clone()));
+                secrets.retain(|secret| !secret.is_empty());
+                let text = RefCell::new(TextRedactor::new(&secrets));
                 let emit = |mut event| {
+                    if let AgentStreamEvent::Delta(delta) = event {
+                        let delta = text.borrow_mut().push(delta);
+                        if !delta.is_empty() {
+                            send(AgentStreamEvent::Delta(delta));
+                        }
+                        return;
+                    }
+                    let held = text.borrow_mut().flush();
+                    if !held.is_empty() {
+                        send(AgentStreamEvent::Delta(held));
+                    }
                     redact_event(&mut event, &secrets);
                     send(event);
                 };
@@ -165,7 +179,6 @@ fn redact_event(event: &mut AgentStreamEvent, keys: &[String]) {
     };
     match event {
         AgentStreamEvent::Inventory(text)
-        | AgentStreamEvent::Delta(text)
         | AgentStreamEvent::Failed(text)
         | AgentStreamEvent::SessionId(text) => redact(text),
         AgentStreamEvent::ToolCall(call) => {
@@ -186,9 +199,99 @@ fn redact_event(event: &mut AgentStreamEvent, keys: &[String]) {
             redact(&mut approval.summary);
             redact(&mut approval.command_or_path);
         }
-        AgentStreamEvent::SteerAccepted
+        // Deltas continue each other, which is what [`TextRedactor`] is for.
+        AgentStreamEvent::Delta(_)
+        | AgentStreamEvent::SteerAccepted
         | AgentStreamEvent::Completed { .. }
         | AgentStreamEvent::Usage(_) => {}
+    }
+}
+
+/// So few bytes of a secret give nothing away. Text that merely ends like the start of one
+/// is never held back for them, or a word would miss its last letter while an agent thinks.
+const HARMLESS_START: usize = 3;
+
+/// Redacts text that arrives in pieces and is joined later: a secret may be split anywhere.
+/// The answer is the only such text. Everything else arrives whole, each time.
+struct TextRedactor<'a> {
+    secrets: &'a [String],
+    /// The end of the text so far, if a secret may start there.
+    open: String,
+    /// The bytes of `open` that are sent already.
+    sent: usize,
+}
+
+impl<'a> TextRedactor<'a> {
+    const fn new(secrets: &'a [String]) -> Self {
+        Self {
+            secrets,
+            open: String::new(),
+            sent: 0,
+        }
+    }
+
+    /// Returns what may be sent now that `delta` arrived.
+    fn push(&mut self, delta: String) -> String {
+        let text = if self.open.is_empty() {
+            delta
+        } else {
+            std::mem::take(&mut self.open) + &delta
+        };
+        let mut out = String::new();
+        let mut from = 0;
+        loop {
+            let rest = &text[from..];
+            let open = text.len() - self.start_at_end(rest);
+            let found = self
+                .secrets
+                .iter()
+                .filter_map(|secret| rest.find(secret.as_str()).map(|at| (at, secret.len())))
+                .min_by_key(|&(at, len)| (at, std::cmp::Reverse(len)))
+                // It may yet grow into a longer one.
+                .filter(|(at, _)| from + at < open);
+            let until = found.map_or(open, |(at, _)| from + at);
+            out.push_str(text.get(from.max(self.sent)..until).unwrap_or_default());
+            if let Some((_, len)) = found {
+                out.push_str("[redacted]");
+                from = until + len;
+                continue;
+            }
+            self.sent = self.sent.saturating_sub(open);
+            text[open..].clone_into(&mut self.open);
+            if self.open.len() <= HARMLESS_START {
+                out.push_str(&self.open[self.sent..]);
+                self.sent = self.open.len();
+            }
+            return out;
+        }
+    }
+
+    /// The length of the longest end of `text` that starts a secret without completing it.
+    fn start_at_end(&self, text: &str) -> usize {
+        let text = text.as_bytes();
+        self.secrets
+            .iter()
+            .filter_map(|secret| {
+                let secret = secret.as_bytes();
+                (1..secret.len().min(text.len() + 1))
+                    .rev()
+                    .find(|&len| text.ends_with(&secret[..len]))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns what was held back, before something else happens. A secret that goes on
+    /// after it still loses its rest.
+    fn flush(&mut self) -> String {
+        if self.secrets.iter().any(|secret| self.open.contains(secret)) {
+            self.open.clear();
+            self.sent = 0;
+            return "[redacted]".into();
+        }
+        let held = self.open[self.sent..].to_owned();
+        self.sent = self.open.len();
+        held
     }
 }
 
@@ -410,6 +513,7 @@ fn run_turn(
         run_acp(
             &mut process,
             req,
+            &live::acp_servers(connection.as_ref()),
             &cwd,
             cancelled,
             decisions,
@@ -418,6 +522,7 @@ fn run_turn(
         return Ok(None);
     }
 
+    let deadline = Instant::now() + TURN_TIMEOUT;
     let mut progress = TurnProgress::default();
     while let Some(line) = process.next_frame(deadline, cancelled)? {
         progress.accept(&req.provider_id, &line, emit)?;
@@ -512,7 +617,6 @@ impl TurnProgress {
             if call.file_path.is_none() {
                 call.file_path = previous.file_path;
             }
-            &live::acp_servers(connection.as_ref()),
             if call.status.is_empty() {
                 call.status = previous.status;
             }
@@ -522,7 +626,6 @@ impl TurnProgress {
         }
         call
     }
-    let deadline = Instant::now() + TURN_TIMEOUT;
 }
 
 struct AgentProcess {
@@ -715,11 +818,13 @@ static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
 fn run_acp(
     process: &mut AgentProcess,
     req: &AgentRunRequest,
+    servers: &Value,
     cwd: &Path,
     cancelled: &AtomicBool,
     decisions: &Receiver<ApprovalDecision>,
     emit: &impl Fn(AgentStreamEvent),
 ) -> Result<(), String> {
+    let deadline = Instant::now() + TURN_TIMEOUT;
     let cwd = cwd
         .to_str()
         .ok_or("ACP requires a UTF-8 working directory")?;
@@ -817,14 +922,12 @@ fn run_acp(
             continue;
         }
         if v["id"].as_u64() != Some(expected) {
-    servers: &Value,
             continue;
         }
         if !v["error"].is_null() {
             return Err(match expected {
                 ACP_INITIALIZE => "ACP initialization failed",
                 ACP_SESSION => {
-    let deadline = Instant::now() + TURN_TIMEOUT;
                     "ACP could not open a session. Check the harness login and session ID"
                 }
                 ACP_MODEL => "ACP could not select the requested model",
@@ -1133,6 +1236,89 @@ fn run_pi(
                 if let Err(e) = progress.accept("pi", &line, emit) {
                     failure = Some(e);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "5ecre7-5ecre8-0f-0ne-turn";
+
+    /// What the history joins together. `None` is an event of another kind.
+    fn joined(secrets: &[&str], deltas: &[Option<&str>]) -> String {
+        let secrets: Vec<String> = secrets.iter().map(|s| (*s).into()).collect();
+        let mut redactor = TextRedactor::new(&secrets);
+        let mut out = String::new();
+        for delta in deltas {
+            out += &match delta {
+                Some(delta) => redactor.push((*delta).into()),
+                None => redactor.flush(),
+            };
+        }
+        out + &redactor.flush()
+    }
+
+    #[test]
+    fn a_secret_split_anywhere_is_redacted() {
+        let text = format!("I found {TOKEN}, é.");
+        for at in (0..=text.len()).filter(|&at| text.is_char_boundary(at)) {
+            let (a, b) = text.split_at(at);
+            let inside = at.saturating_sub("I found ".len());
+            for between in [&[Some(a), Some(b)][..], &[Some(a), None, Some(b)]] {
+                let out = joined(&[TOKEN], between);
+                assert!(!out.contains(TOKEN), "{at}: {out}");
+                // Nothing of the secret remains but a start too short to matter, unless
+                // something else happened in its middle.
+                if between.len() == 2 {
+                    let start = if inside <= HARMLESS_START { inside } else { 0 };
+                    let expected = format!("I found {}[redacted], é.", &TOKEN[..start]);
+                    assert_eq!(out, expected, "{at}");
+                } else {
+                    assert!(out.ends_with("[redacted], é."), "{at}: {out}");
+                }
+            }
+        }
+        let letters: Vec<String> = text.chars().map(String::from).collect();
+        let letters: Vec<_> = letters.iter().map(|s| Some(s.as_str())).collect();
+        assert_eq!(joined(&[TOKEN], &letters), "I found 5ec[redacted], é.");
+    }
+
+    #[test]
+    fn text_that_only_looks_like_a_secret_arrives_whole() {
+        let text = "5ecre7-5ecre7-5ecre8-0f-0nE 5ecre7-5ecre8-0f-0ne-tur";
+        for at in 0..=text.len() {
+            for end in at..=text.len() {
+                let parts = [&text[..at], &text[at..end], &text[end..]].map(Some);
+                assert_eq!(joined(&[TOKEN], &parts), text);
+            }
+        }
+        // Ordinary text does not wait, not even for one letter.
+        let secrets = [TOKEN.to_owned()];
+        let mut redactor = TextRedactor::new(&secrets);
+        for word in ["Look at 5", "e", "c", "tion 5e"] {
+            assert_eq!(redactor.push(word.into()), word);
+        }
+    }
+
+    #[test]
+    fn secrets_that_start_alike_are_all_redacted() {
+        let secrets = ["key-12", "key-12-longer"];
+        for (text, expected) in [
+            ("a key-12-longer b", "a [redacted] b"),
+            ("a key-12-lost b", "a [redacted]-lost b"),
+            ("a key-12", "a [redacted]"),
+            ("key-12key-12", "[redacted][redacted]"),
+        ] {
+            assert_eq!(joined(&secrets, &[Some(text)]), expected);
+            for at in 0..=text.len() {
+                let (a, b) = text.split_at(at);
+                let out = joined(&secrets, &[Some(a), Some(b)]);
+                assert!(!out.contains("key-12"), "{at}: {out}");
+                let out = joined(&secrets, &[Some(a), None, Some(b)]);
+                assert!(!out.contains("key-12"), "{at}: {out}");
             }
         }
     }
