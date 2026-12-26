@@ -11,7 +11,7 @@ stage_file() {
 # Use explicit paths so a local draft cannot slip into a release.
 for file in plugins/{agent_studio,buffers,default_config,diagnostics,editing,editor,files,forge_reviews}.mr \
     plugins/{zeile_start,zeile_themes,zeile_keymaps,zeile_files,zeile_search,git_status,org_mode,outline,plugin_manager,projects,terminal_panel,vault_graph,wrapped}.mr \
-    presets/gallery.json plugins/README.md docs/{agent-studio,programming,layout,modules,motions,storage,sharing,drawing,projections,language-tools,workshop,inspect,events,documents,syntax-queries,languages,environments,chrome,accessibility,compatibility,editing-layers,split-apps,data-services}.md \
+    presets/gallery.json plugins/README.md docs/{agent-studio,live,programming,layout,modules,motions,storage,sharing,drawing,projections,language-tools,workshop,inspect,events,documents,syntax-queries,languages,environments,chrome,accessibility,compatibility,editing-layers,split-apps,data-services}.md \
     examples/csv_dashboard/sales.csv \
     examples/table_charts/report.md \
     examples/config_form/app.ini \

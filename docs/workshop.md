@@ -106,4 +106,6 @@ Open the file picker or global search. Turn on Inspect with `Ctrl+Shift+I` on Li
 
 The [file picker](../plugins/zeile_files.mr) and [global search](../plugins/zeile_search.mr) return rules through `editor.search_design`. Suffixes match the ends of paths. Exclusions match anywhere in a path. Both filters are case sensitive. Keep the total to 16 rules, each up to 128 bytes. Zeile applies the rules before limiting results. The design receives neither your query nor the matching paths.
 
+To write in your own files instead of the Inspector, [send a module to the open window](live.md) each time you save it.
+
 Inspect Git or Agent Studio to start from a working Morrow panel. Inspect Settings for a compact theme and keymap chooser. These templates cover a subset of the native tools. You can restore the built-in version from **Customize tools**.

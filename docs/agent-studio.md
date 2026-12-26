@@ -80,7 +80,7 @@ The approval button handles requests an ACP agent sends to Zeile. Each CLI also 
 
 ## Let an agent change the window
 
-An agent can change Zeile while you keep working: add a panel, a status item or a command, or restyle the window. Press `Ctrl+Alt+Space`, type what you want in one line, such as “Show a timer in the status bar”, and press Enter. The agent works in the background and tells you in a notification when it is done.
+An agent can change Zeile while you keep working: add a panel, a status item or a command, or restyle the window. Press `Ctrl+Alt+Space`, type what you want in one line, such as “Show the longest functions of this file”, and press Enter. The agent works in the background and tells you in a notification when it is done.
 
 The first request starts a new thread with your default provider and lets that thread change the window. Later requests go to the same thread. If its agent is busy, Pi gets the request during its turn. Other agents get it after their turn.
 
@@ -97,6 +97,8 @@ A line above the message field shows the choice for as long as it is on. It ends
 Live is separate from the permission mode. A read-only agent stays read-only in your project and gains only Zeile’s own tools. Your own MCP servers work as before.
 
 Live works with Claude Code, Codex, Pi, OpenCode and other ACP agents. Gemini CLI, API providers and Ollama cannot use it, and Zeile says so when you try.
+
+[Change Zeile while it runs](live.md) explains how to undo, pause and keep these changes, and how to connect an agent that runs outside Zeile.
 
 ## Work across projects
 

@@ -12,6 +12,7 @@ Start Zeile and choose **Make Zeile yours** to [edit the buffer switcher](worksh
 
 - [Navigate plugin controls with the keyboard](accessibility.md) or [check an older plugin](compatibility.md).
 - [Inspect a control](inspect.md), [move a panel](layout.md) or [try a complete setup](environments.md).
+- [Change an open window from a terminal or an agent](live.md), with a panel that updates each time you save its code.
 - [Turn text into an interactive document](documents.md) or [connect two plugins](events.md).
 - [Use the syntax tree](syntax-queries.md), [add completions](language-tools.md) or [configure a language server](languages.md).
 
