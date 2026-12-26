@@ -30,7 +30,7 @@ pub struct LiveUi {
     pub ask_refusal: Option<String>,
     /// What an agent had to say when it was done with a wish.
     pub news: Option<LiveNews>,
-    /// Grows with every [`LiveCmd::Ask`] that reached nobody. The field then gives the
+    /// Grows with every [`LiveCmd::Ask`] and [`LiveCmd::Answer`] that reached nobody. The field then gives the
     /// wish back.
     pub refused_asks: u64,
 }
@@ -73,6 +73,8 @@ pub struct LiveClientView {
 pub struct LiveNews {
     /// Grows with every answer.
     pub id: u64,
+    /// Whose words these are, for [`LiveCmd::Answer`].
+    pub thread: String,
     pub client: String,
     pub text: String,
     /// `text` asks the person something.
@@ -173,6 +175,11 @@ pub struct LiveModuleLayout {
 pub enum LiveCmd {
     /// Hand this wish to the agent.
     Ask(String),
+    /// Hand this one to the agent that [`LiveUi::news`] came from, and to nobody else.
+    Answer {
+        thread: String,
+        text: String,
+    },
     /// Look again for agents on this computer: there was none to ask.
     FindAgents,
     /// Stop the agent of a session. What it changed so far stays.

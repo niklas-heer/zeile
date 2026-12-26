@@ -1637,6 +1637,7 @@ fn stop_names_its_session_and_shows_only_for_agents_of_this_window() {
 fn news(text: &str) -> LiveNews {
     LiveNews {
         id: 3,
+        thread: "t1".into(),
         client: "Claude".into(),
         text: text.into(),
         modules: vec!["live_gone".into(), "live_timer".into()],
@@ -1698,6 +1699,64 @@ fn after_a_failure_the_wish_can_be_sent_again_as_it_was() {
     click(&mut rt, "live-news-ask");
     wait(&mut rt, 0.4);
     assert_eq!(field(&rt), "A timer");
+}
+
+#[test]
+fn a_reply_goes_to_who_the_card_is_from() {
+    let mut rt = runtime(LiveUi {
+        news: Some(LiveNews {
+            asks: true,
+            ..news("Which side?")
+        }),
+        ask_to: Some("Codex".into()),
+        ask_refusal: Some("Codex is busy".into()),
+        ..connected(1)
+    });
+    let reply = |text: &str| LiveCmd::Answer {
+        thread: "t1".into(),
+        text: text.into(),
+    };
+    click(&mut rt, "live-news-ask");
+    wait(&mut rt, 0.4);
+    let label = el(&rt, "live-ask-field").label.unwrap_or_default();
+    assert_eq!(label, "Reply to Claude");
+    assert!(
+        find(&rt, "live-ask-nobody").is_none(),
+        "Codex is not meant here"
+    );
+    type_text(&mut rt, "Left");
+    press(&mut rt, Key::Escape);
+    wait(&mut rt, 0.3);
+    // What was begun for one agent stays for that one, also when it had no room.
+    for _ in 0..2 {
+        open_ask(&mut rt);
+        wait(&mut rt, 0.4);
+        assert_eq!(el(&rt, "live-ask-hint").text.as_deref(), Some("to Claude"));
+        press(&mut rt, Key::Enter);
+        change_live(&mut rt, |l| l.refused_asks += 1);
+        wait(&mut rt, 0.4);
+    }
+    assert_eq!(live_commands(&rt), [reply("Left"), reply("Left")]);
+    // Once it is gone, the field says who gets it instead.
+    change_live(&mut rt, |l| {
+        l.ask_refusal = None;
+    });
+    open_ask(&mut rt);
+    wait(&mut rt, 0.4);
+    press(&mut rt, Key::Enter);
+    change_live(&mut rt, |l| {
+        l.refused_asks += 1;
+        l.news = None;
+    });
+    wait(&mut rt, 0.4);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.4);
+    assert_eq!(el(&rt, "live-ask-hint").text.as_deref(), Some("to Codex"));
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        live_commands(&rt).last(),
+        Some(&LiveCmd::Ask("Left".into()))
+    );
 }
 
 #[test]

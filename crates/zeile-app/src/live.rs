@@ -457,6 +457,7 @@ impl Controller {
             }
         }
         view.id = self.live.id();
+        thread.clone_into(&mut view.thread);
         self.live.news = Some(News {
             view,
             since: Instant::now(),
@@ -1427,13 +1428,29 @@ impl Controller {
         self.status(Severity::Info, "Live changes are on again");
     }
 
-    /// Hands a wish to an agent and says why when none took it.
-    fn wish(&mut self, text: String) -> bool {
-        let asked = self.ask_live_agent(text);
+    /// Hands a wish to an agent, or to the one of `thread`, and says why when none took it.
+    fn wish(&mut self, thread: Option<&str>, text: &str) -> bool {
+        let asked = match thread {
+            Some(thread) => self.answer_live_agent(thread, text),
+            None => self.ask_live_agent(text),
+        };
         if let Err(e) = &asked {
             self.toast("warning", "Could not ask", e);
         }
         asked.is_ok()
+    }
+
+    /// A wish from the Ask field, which keeps the text of one that reached nobody.
+    fn wish_of_field(&mut self, thread: Option<&str>, text: &str) {
+        if self.wish(thread, text) {
+            self.drop_news();
+            return;
+        }
+        if thread.is_some_and(|thread| !self.can_answer(thread)) {
+            self.drop_news();
+        }
+        self.live.refused_asks += 1;
+        self.live.changed();
     }
 
     /// What the window's own controls ask for. Nothing a plugin draws can send these.
@@ -1442,14 +1459,8 @@ impl Controller {
             return;
         }
         match cmd {
-            LiveCmd::Ask(text) => {
-                if self.wish(text) {
-                    self.drop_news();
-                } else {
-                    self.live.refused_asks += 1;
-                    self.live.changed();
-                }
-            }
+            LiveCmd::Ask(text) => self.wish_of_field(None, &text),
+            LiveCmd::Answer { thread, text } => self.wish_of_field(Some(&thread), &text),
             LiveCmd::FindAgents => self.find_agents(),
             LiveCmd::Stop { session } => {
                 let thread = self.live.sessions.thread(&session).map(str::to_owned);
@@ -1491,7 +1502,7 @@ impl Controller {
             "" | "ask" if rest.trim().is_empty() => self.live.ask_requested = true,
             "ask" => {
                 // Not a wish of the Ask field, so none goes back to it.
-                self.wish(rest.trim().to_owned());
+                self.wish(None, rest);
                 self.publish_live();
             }
             "edit" => {

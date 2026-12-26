@@ -64,6 +64,8 @@ pub(super) struct Ask {
     evaluated: Option<String>,
     /// What the person pointed at.
     about: Option<Reference>,
+    /// Who gets the wish, when it answers someone.
+    to: Option<Recipient>,
     /// Inspect mode is on to choose [`Self::about`]. The field is away until then.
     pointing: bool,
     sent: Option<Sent>,
@@ -83,8 +85,16 @@ pub(super) struct Ask {
 struct Sent {
     draft: String,
     about: Option<Reference>,
+    to: Option<Recipient>,
     /// [`LiveUi::refused_asks`](super::LiveUi::refused_asks) before it left.
     refused: u64,
+}
+
+/// The agent that [`LiveNews`](super::LiveNews) came from.
+#[derive(Clone)]
+pub(super) struct Recipient {
+    pub thread: String,
+    pub name: String,
 }
 
 /// An element of the window, by the names inspect mode gives it.
@@ -207,6 +217,10 @@ impl Ask {
 }
 
 pub(super) fn open(s: &mut UiState, tx: &mut Tx) {
+    open_for(s, None, tx);
+}
+
+fn open_for(s: &mut UiState, to: Option<Recipient>, tx: &mut Tx) {
     take_back(s);
     s.live.ask.sent = None;
     s.inspect.stop();
@@ -224,20 +238,22 @@ pub(super) fn open(s: &mut UiState, tx: &mut Tx) {
         ask.recalled = None;
         if ask.edit.text.is_empty() {
             ask.about = None;
+            ask.to = None;
         }
         // A draft left behind is still there, and typing replaces it.
         let len = ask.edit.text.len();
         ask.edit.set_selection(0, len);
     }
+    ask.to = to.or(ask.to.take());
     ask.settling = Some(tx.clock());
     tx.focus_when_shown(FIELD, false);
     find_ideas(s);
     look_for_agents(s);
 }
 
-/// Opens the field with the last wish in it, or empty to go on from there.
-pub(super) fn open_again(s: &mut UiState, last: bool, tx: &mut Tx) {
-    open(s, tx);
+/// Opens the field for `to`, with the last wish in it or empty to go on from there.
+pub(super) fn open_again(s: &mut UiState, last: bool, to: Recipient, tx: &mut Tx) {
+    open_for(s, Some(to), tx);
     let ask = &mut s.live.ask;
     if last
         && ask.edit.text.is_empty()
@@ -261,8 +277,10 @@ fn look_for_agents(s: &mut UiState) {
     }
 }
 
+/// Why nobody would get what is in the field.
 fn refusal(s: &UiState) -> Option<&str> {
-    let live = s.host.live()?;
+    // Whether that one can be reached turns out when it is sent.
+    let live = s.host.live().filter(|_| s.live.ask.to.is_none())?;
     live.ask_refusal.as_deref()
 }
 
@@ -378,16 +396,22 @@ fn submit(s: &mut UiState, tx: &mut Tx) {
     if !wish.is_empty() {
         s.live.ask.remember(wish);
         let about = s.live.ask.about.take();
+        let to = s.live.ask.to.take();
         let wish = match &about {
             Some(about) => format!("{wish}\n\n{}", about.sentence()),
             None => wish.to_owned(),
         };
+        let cmd = match to.clone() {
+            Some(Recipient { thread, .. }) => LiveCmd::Answer { thread, text: wish },
+            None => LiveCmd::Ask(wish),
+        };
         s.live.ask.sent = Some(Sent {
             draft,
             about,
+            to,
             refused: s.host.live().map_or(0, |l| l.refused_asks),
         });
-        send(s, LiveCmd::Ask(wish));
+        send(s, cmd);
         s.live.ask.edit = TextEdit::new("");
     }
     close(s, tx);
@@ -443,7 +467,11 @@ pub(super) fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> Option<bool> {
 
 /// Gives a wish back that reached nobody, for the next time the field opens.
 fn take_back(s: &mut UiState) {
-    let refused = s.host.live().map_or(0, |l| l.refused_asks);
+    let live = s.host.live();
+    let refused = live.map_or(0, |l| l.refused_asks);
+    // Without its card that agent cannot be reached any more, so the wish is for anyone.
+    let news = live.and_then(|l| l.news.as_ref());
+    let from = news.map(|news| news.thread.clone());
     let ask = &mut s.live.ask;
     let Some(sent) = ask.sent.take_if(|sent| refused > sent.refused) else {
         return;
@@ -451,6 +479,7 @@ fn take_back(s: &mut UiState) {
     if ask.edit.text.is_empty() {
         ask.edit = TextEdit::new(sent.draft);
         ask.about = sent.about;
+        ask.to = sent.to.filter(|to| from.as_ref() == Some(&to.thread));
     }
 }
 
@@ -489,7 +518,7 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
     let width = WIDTH.min(window_w - 24.0);
     let narrow = width < NARROW;
     let expr = expression(&ask.edit.text);
-    let refusal = live.ask_refusal.as_deref().filter(|_| expr.is_none());
+    let refusal = refusal(s).filter(|_| expr.is_none());
     let offered = if refusal.is_some() {
         &[]
     } else {
@@ -499,22 +528,24 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
     if expr.is_some() {
         style = style.mono();
     }
+    let to = ask.to.as_ref().map(|to| to.name.clone());
+    let asks = match &to {
+        _ if ask.about.is_some() => "What should change here?".to_owned(),
+        Some(name) => format!("Reply to {name}"),
+        None => "What should change in Zeile?".to_owned(),
+    };
     let input = rune::text_input(&ask.edit, style)
         .key(FIELD)
         .single_line()
         .max_len(MAX_CHARS)
-        .placeholder(
-            if ask.about.is_some() {
-                "What should change here?"
-            } else {
-                "What should change in Zeile?"
-            },
-            t.dim,
-        )
+        .placeholder(asks, t.dim)
         .caret(t.caret, t.selection)
         .color(t.text)
         .no_focus_ring()
-        .label("What should change in Zeile")
+        .label(to.as_ref().map_or_else(
+            || "What should change in Zeile".to_owned(),
+            |name| format!("Reply to {name}"),
+        ))
         .active_descendant(ask.pick.map_or_else(String::new, idea_key))
         .on_edit(rune::edit_access(|s: &mut UiState| &mut s.live.ask.edit))
         .on_submit(submit)
@@ -529,11 +560,12 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         })
         .grow(1.0)
         .min_w(0.0);
-    let to = live.ask_to.as_ref().map(|name| plain(name, 24));
+    let answers = to.is_some();
+    let to = to.or_else(|| live.ask_to.as_ref().map(|name| plain(name, 24)));
     let about = ask.about.as_ref().filter(|_| expr.is_none());
     let hint = if expr.is_some() || narrow || (about.is_some() && ask.edit.text.is_empty()) {
         None
-    } else if ask.edit.text.is_empty() && offered.is_empty() && refusal.is_none() {
+    } else if ask.edit.text.is_empty() && offered.is_empty() && refusal.is_none() && !answers {
         Some("= evaluates Morrow".to_owned())
     } else {
         to.filter(|n| !n.is_empty()).map(|n| format!("to {n}"))

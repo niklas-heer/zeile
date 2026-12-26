@@ -250,6 +250,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             let (asks, failed) = (scene == "question", scene == "failed");
             live.news = Some(LiveNews {
                 id: 1,
+                thread: "t1".to_owned(),
                 client: "Claude".to_owned(),
                 text: if asks {
                     "The timer is in the sidebar. Should it ring when it ends?"

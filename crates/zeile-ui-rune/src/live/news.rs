@@ -95,8 +95,12 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         LiveNews { asks: true, .. } => ("Answer", false),
         _ => ("Ask for more", false),
     };
+    let to = ask::Recipient {
+        thread: news.thread.clone(),
+        name: client.clone(),
+    };
     next = next.child(button(t, "live-news-ask", label, move |s, tx| {
-        ask::open_again(s, again, tx);
+        ask::open_again(s, again, to.clone(), tx);
     }));
     let (icon, tone) = if news.failed {
         (icons::glyph("alert", 12.0, t.on_warning), t.warning)
