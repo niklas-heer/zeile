@@ -1578,6 +1578,37 @@ fn a_question_outlives_the_changes_after_it() {
 }
 
 #[test]
+fn a_question_that_cannot_open_lets_the_window_sleep() {
+    let mut w = Window::open("live-question-idle");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    let sleeps = |w: &mut Window, why: &str| {
+        w.c.studio.last_input = Instant::now().checked_sub(Duration::from_secs(9));
+        w.frame();
+        w.frame();
+        let wakes = w.c.next_live_tick();
+        assert!(wakes.is_none_or(|at| at > Instant::now()), "{why}");
+    };
+    w.c.hold_questions(true);
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    sleeps(&mut w, "the Ask field is open");
+    w.press(LiveCmd::Pause);
+    sleeps(&mut w, "paused");
+    w.press(LiveCmd::Resume);
+    w.c.hold_questions(false);
+    w.c.live.denied_at = Some(Instant::now());
+    sleeps(&mut w, "after a no");
+    w.c.live.denied_at = None;
+    w.rest();
+    assert!(w.c.capability_prompt().is_some());
+    w.module(&mut agent, put("other", &edits, None, LivePlace::Right));
+    sleeps(&mut w, "another question is open");
+}
+
+#[test]
 fn a_prompt_goes_when_its_change_does() {
     let mut w = Window::open("live-prompt-gone");
     let mut agent = w.granted("Agent", LiveScope::Interface);

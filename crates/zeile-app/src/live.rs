@@ -518,9 +518,9 @@ impl Controller {
             .filter_map(|p| self.view_retry_at(&p.name));
         let quiet = self.studio.last_input.map(|at| at + PROMPT_QUIET);
         let denied = self.live.denied_at.map(|at| at + session::DENIED_FOR);
-        let prompt = (self.prompt.is_none() && self.live_prompt_waits())
-            .then(|| quiet.max(denied))
-            .flatten();
+        // One that cannot open yet has no time either: what it waits for wakes the window.
+        let opens = self.prompt.is_none() && !self.live.questions_held && self.live_prompt_waits();
+        let prompt = opens.then(|| quiet.max(denied)).flatten();
         let ready = self
             .prompt
             .as_ref()
