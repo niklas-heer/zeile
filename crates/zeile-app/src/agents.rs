@@ -1991,6 +1991,8 @@ impl Controller {
             }
         }
         self.end_agent_live(id);
+        self.agents.live.drop_wish(id);
+        self.forget_asked(id);
         self.agents.threads.retain(|x| x.id != id);
         if let Some(store) = &self.agents.store
             && let Err(e) = store.delete(id)

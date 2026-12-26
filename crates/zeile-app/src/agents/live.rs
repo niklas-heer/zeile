@@ -60,6 +60,11 @@ impl Live {
         self.asked.insert(thread.to_owned(), asked);
     }
 
+    /// `thread` is gone, and whatever its turn had to say.
+    pub(super) fn drop_wish(&mut self, thread: &str) {
+        self.asked.remove(thread);
+    }
+
     /// `thread` took another step after `said` bytes of text.
     pub(super) fn worked(&mut self, thread: &str, said: usize) {
         if let Some(asked) = self.asked.get_mut(thread) {
@@ -1467,6 +1472,18 @@ exit "$(cat end-$n)"
         assert_eq!(asked(&c, &a), "Left");
         assert_eq!(asked(&c, &b), "Restyle the tabs");
         assert_eq!(c.agents.threads.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_thread_forgets_the_wish_it_worked_on() {
+        let (dir, mut c) = studio("live-ask-delete");
+        c.ask_live_agent("Show a timer").unwrap();
+        let id = c.agents.threads[0].id.clone();
+        c.agent_command(DeleteThread(id));
+        assert!(c.agents.live.asked.is_empty());
+        assert!(c.agents.live.told.is_none());
+        assert!(c.ws.status().is_none_or(|s| !s.text.starts_with("Asked")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
