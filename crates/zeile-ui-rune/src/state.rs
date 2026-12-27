@@ -176,8 +176,6 @@ pub struct UiState {
     scroll_restored: RefCell<HashSet<PaneId>>,
     /// Code typography for the frame being built.
     metrics: Cell<CodeMetrics>,
-    /// The measured column width: font size bits, mono slot, font epoch, and the advance.
-    char_w: RefCell<Option<(u32, String, u64, f32)>>,
     /// The `(sans, mono)` families Rune's slots hold, as last applied.
     pub(crate) applied_families: RefCell<(String, String)>,
     /// The Git Workbench row under the pointer (its quick actions show).
@@ -236,7 +234,6 @@ impl UiState {
             scroll_probes: RefCell::new(HashMap::new()),
             scroll_restored: RefCell::new(HashSet::new()),
             metrics: Cell::new(CodeMetrics::default()),
-            char_w: RefCell::new(None),
             applied_families: RefCell::new((
                 crate::host::BUNDLED_UI_FAMILY.to_owned(),
                 crate::host::FALLBACK_MONO_FAMILY.to_owned(),
@@ -272,28 +269,18 @@ impl UiState {
         self.metrics.get()
     }
 
-    /// Reads the host's font size, line height, and ligatures for the next frame, measuring
-    /// the code font's column width again only when the size or the fonts changed.
+    /// Reads the host's font size, line height, and ligatures for the next frame.
+    ///
+    /// The column width is measured every frame. Rune draws the first frames before the code
+    /// font has loaded and does not announce the switch, so a width kept here would stay the
+    /// fallback font's. Rune caches the measurement itself.
     pub(crate) fn refresh_metrics(&self) {
         let prefs = self.host.view_prefs();
         let font = prefs.code_font_size();
-        let mono = self.applied_families.borrow().1.clone();
-        let epoch = rune::text::font_epoch();
-        let cached = self
-            .char_w
-            .borrow()
-            .as_ref()
-            .filter(|(size, m, e, _)| *size == font.to_bits() && *m == mono && *e == epoch)
-            .map(|c| c.3);
-        let char_w = cached.unwrap_or_else(|| {
-            let w = measure_column(font);
-            *self.char_w.borrow_mut() = Some((font.to_bits(), mono, epoch, w));
-            w
-        });
         self.metrics.set(CodeMetrics {
             font,
             line_h: prefs.row_height(),
-            char_w,
+            char_w: measure_column(font),
             ligatures: prefs.ligatures,
         });
     }
@@ -830,10 +817,9 @@ impl UiState {
 /// The advance of one column of the code font at `size` points, measured over a run of
 /// digits so rounding inside the shaper averages out. Falls back to the typical 0.6em.
 fn measure_column(size: f32) -> f32 {
-    const RUN: usize = 32;
-    let sample = "0".repeat(RUN);
-    let w =
-        rune::text::advance(&sample, rune::tok::TextStyle::new(size, 400.0).mono()) / RUN as f32;
+    const SAMPLE: &str = "00000000000000000000000000000000";
+    let w = rune::text::advance(SAMPLE, rune::tok::TextStyle::new(size, 400.0).mono())
+        / SAMPLE.len() as f32;
     if w.is_finite() && w > size * 0.3 && w < size * 1.2 {
         w
     } else {

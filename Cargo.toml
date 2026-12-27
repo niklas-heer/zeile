@@ -73,16 +73,6 @@ tree-sitter-go = "0.25"
 morrow = { package = "morrow-lang", version = "=1.5.0", default-features = false, features = ["compiler", "std-core", "std-json", "analysis", "debug", "snapshot", "symbolic"] }
 
 # Anomaly Rune UI (strictly isolated inside zeile-ui-rune and zeile-app)
-rune = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036", features = ["tooling"] }
-rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "9b4cae24cd9b2e14cee83f0573d31bd42f5417e1", features = ["tooling"] }
+rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "9b4cae24cd9b2e14cee83f0573d31bd42f5417e1" }
 
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }

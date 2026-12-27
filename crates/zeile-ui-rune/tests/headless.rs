@@ -3293,7 +3293,12 @@ mod wave2_v060 {
         rt.wheel(area[0] + 30., area[1] + 50., 280.);
         settle(&mut rt);
         assert!(offset(&rt) < bottom - 35.);
-        click(&mut rt, "agent-latest");
+        // `Runtime::click` first fast-forwards all motion, which returns a list that sticks to
+        // its end back to the end. A person's pointer does not.
+        let (x, y) = rt.find("agent-latest").expect("agent-latest is laid out");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
         settle(&mut rt);
         assert!(offset(&rt) >= bottom - 1.);
     }
