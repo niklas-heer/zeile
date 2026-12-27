@@ -2,9 +2,17 @@
 #![cfg(target_os = "macos")]
 
 unsafe extern "C" {
+    fn zeile_focus_at_launch();
     fn zeile_menu_poll(dirty: bool) -> u8;
     fn zeile_menu_check_updates();
     fn zeile_menu_install_cli();
+}
+
+/// Lets the first window come to the front even while another app, such as a second Zeile, is
+/// active. Call it once, before the event loop starts.
+pub fn focus_at_launch() {
+    // SAFETY: registers a one-time AppKit observer and takes no arguments.
+    unsafe { zeile_focus_at_launch() }
 }
 
 /// Called on the Rune event loop. AppKit checks the thread before touching the menu.

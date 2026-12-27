@@ -165,6 +165,10 @@ fn main() {
         scenes: scenes::SCENES.to_vec(),
         rune_args: None,
     };
+    #[cfg(target_os = "macos")]
+    if !scripted {
+        zeile_app::focus_at_launch();
+    }
     if let Err(e) = zeile_ui_rune::try_run(Box::new(c), launch) {
         eprintln!("zeile: {e}");
         std::process::exit(1);
