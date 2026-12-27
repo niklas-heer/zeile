@@ -927,6 +927,8 @@ fn mac_window_controls_stay_out_of_editor_content() {
 /// The configured Rune app for `host`.
 #[must_use]
 pub fn build_app(host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiState> {
+    // Matches packaging/zeile.desktop, so desktops find the icon and window rules apply.
+    rune::set_app_id("zeile");
     let mut names = launch.scenes;
     names.truncate(SCENE_SLOTS.len());
     let scenes: Vec<Scene> = names
