@@ -54,7 +54,7 @@ base64 = "0.22"
 png = "0.18"
 sha2 = "0.10"
 rustix = { version = "1.1", features = ["fs"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 portable-pty = "0.9"
 
 # Syntax highlighting
