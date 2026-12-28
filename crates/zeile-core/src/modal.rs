@@ -4728,7 +4728,7 @@ impl Workspace {
             Ok(report) => {
                 let msg = format!(
                     "written {} ({} bytes)",
-                    report.path.display(),
+                    self.short_path(&report.path),
                     report.bytes_written
                 );
                 self.set_status(Severity::Info, msg);
@@ -4757,7 +4757,7 @@ impl Workspace {
             Ok(report) => {
                 let msg = format!(
                     "written {} ({} bytes)",
-                    report.path.display(),
+                    self.short_path(&report.path),
                     report.bytes_written
                 );
                 self.set_status(Severity::Info, msg);

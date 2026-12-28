@@ -607,6 +607,7 @@ impl Controller {
             live: LiveState::default(),
         };
         c.live.work.reload_in_place = !c.opts.system;
+        c.ws.set_folders(Some(c.root.clone()), dirs::home_dir());
         for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
             if let Err(e) = c.plugins.load_builtin(name) {
                 c.ws.set_status(Severity::Error, format!("plugin {name}: {e}"));
@@ -2639,6 +2640,8 @@ impl Controller {
         self.workspace_epoch += 1;
         let clipboard = self.ws.has_system_clipboard();
         self.ws = Workspace::new();
+        self.ws
+            .set_folders(Some(self.root.clone()), dirs::home_dir());
         if clipboard {
             self.ws.use_system_clipboard();
         }

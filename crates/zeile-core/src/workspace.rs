@@ -4,7 +4,7 @@
 //! (`Workspace::execute_command` and `Workspace::handle_key`).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -1196,6 +1196,8 @@ pub struct Workspace {
     pub(crate) status: Option<StatusMessage>,
     pub(crate) viewport_lines: usize,
     pub(crate) indent_unit: String,
+    /// The project's folder and the person's home folder, left out of paths in messages.
+    folders: (Option<PathBuf>, Option<PathBuf>),
     pub(crate) quit_requested: bool,
     /// The person said to quit whatever is lost.
     pub(crate) quit_forced: bool,
@@ -1243,6 +1245,7 @@ impl Workspace {
             status: None,
             viewport_lines: 40,
             indent_unit: "    ".to_owned(),
+            folders: (None, None),
             quit_requested: false,
             quit_forced: false,
             mru: vec![buffer_id],
@@ -1857,6 +1860,34 @@ impl Workspace {
 
     pub fn set_indent_unit(&mut self, unit: impl Into<String>) {
         self.indent_unit = unit.into();
+    }
+
+    /// Tells messages how to shorten paths: relative to `project`, or from `~` in `home`.
+    pub fn set_folders(&mut self, project: Option<PathBuf>, home: Option<PathBuf>) {
+        self.folders = (project, home);
+    }
+
+    /// `path` as a message shows it.
+    pub(crate) fn short_path(&self, path: &Path) -> String {
+        let inside = |folder: &Option<PathBuf>| {
+            let folder = folder.as_deref()?;
+            let rest = path.strip_prefix(folder).map(Path::to_path_buf);
+            // A link on the way, such as `/tmp` on a Mac, spells the same folder differently.
+            let rest = rest.or_else(|_| {
+                let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.into());
+                real.strip_prefix(folder).map(Path::to_path_buf)
+            });
+            rest.ok().filter(|rest| !rest.as_os_str().is_empty())
+        };
+        let (project, home) = &self.folders;
+        if let Some(rest) = inside(project) {
+            rest.display().to_string()
+        } else if let Some(rest) = inside(home) {
+            Path::new("~").join(rest).display().to_string()
+        } else {
+            path.display().to_string()
+        }
     }
 
     /// True once a quit command succeeded.
