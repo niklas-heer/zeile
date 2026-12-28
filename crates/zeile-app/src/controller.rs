@@ -1773,10 +1773,7 @@ impl Controller {
         let Some(BufferKind::Text(doc)) = self.ws.buffer(id) else {
             return;
         };
-        let name = doc
-            .path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        let name = doc.path().map(|p| self.rel_path(p)).unwrap_or_default();
         let mut reloaded_lines = None;
         match self.ws.reload_buffer(id) {
             Ok(()) => {
