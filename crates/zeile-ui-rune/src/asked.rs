@@ -2,16 +2,19 @@
 //!
 //! A row that a plugin draws may say anything. So the first click on one never runs it, whoever
 //! chose the row before. It makes Zeile say what the row does, and only another click on the
-//! same thing, once that could be read, runs it. The palette, the context menu and the notices
-//! share this.
+//! same thing, once that could be read, runs it. It could be read when it was in the window and
+//! on top all the time, which [`poll`] looks at from frame to frame. The palette, the context
+//! menu and the notices share this.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use rune::Tx;
 use zeile_core::BufferId;
 use zeile_protocol::Action;
 
 use crate::host::{UiCommand, UiOverlay};
+use crate::sight::{self, Spot};
 use crate::state::UiState;
 
 /// How long a name has to stand there before a click counts. The second half of a double
@@ -54,6 +57,10 @@ pub(crate) struct Asked {
     since: Cell<Option<Instant>>,
     /// Whether the last frame showed the name. True until there is one.
     shown: Cell<bool>,
+    /// Where it showed it, when that is inside the window.
+    spot: Cell<Option<Spot>>,
+    /// The row of another click, which counts if the name is in sight.
+    again: Option<usize>,
 }
 
 /// What a click on row `index` of `surface` would do now, or `None` when that is nothing.
@@ -92,21 +99,21 @@ pub(crate) fn click(s: &mut UiState, surface: &'static str, index: usize) {
     let Some(deed) = deed(s, surface, index) else {
         return;
     };
-    let sure = s.asked.as_ref().is_some_and(|asked| {
-        let read = asked.since.get().is_some_and(|at| at.elapsed() >= READ);
-        asked.deed == deed && asked.shown.get() && read
-    });
-    if sure {
-        s.asked = None;
-        run(s, &deed, index);
-    } else {
-        // Clicks in quick succession are one that takes long, so each of them starts again.
-        s.asked = Some(Asked {
-            deed,
-            since: Cell::new(None),
-            shown: Cell::new(true),
-        });
+    if let Some(asked) = s.asked.as_mut().filter(|asked| asked.deed == deed)
+        && asked.shown.get()
+        && asked.since.get().is_some_and(|at| at.elapsed() >= READ)
+    {
+        asked.again = Some(index);
+        return;
     }
+    // Clicks in quick succession are one that takes long, so each of them starts again.
+    s.asked = Some(Asked {
+        deed,
+        since: Cell::new(None),
+        shown: Cell::new(true),
+        spot: Cell::new(None),
+        again: None,
+    });
 }
 
 fn run(s: &mut UiState, deed: &Deed, index: usize) {
@@ -124,24 +131,56 @@ pub(crate) fn is_asked(s: &UiState, deed: &Deed) -> bool {
 
 /// The view starts. A name counts as shown when it says so with [`shown`].
 pub(crate) fn begin_frame(s: &UiState) {
+    s.palette_drawn.set(false);
+    s.menu_drawn.set(false);
     if let Some(asked) = &s.asked {
         asked.shown.set(false);
     }
 }
 
-/// This frame shows the name of `deed`.
-pub(crate) fn shown(s: &UiState, deed: &Deed) {
+/// This frame shows the name of `deed`, at `spot` if that is inside the window.
+pub(crate) fn shown(s: &UiState, deed: &Deed, spot: Option<Spot>) {
     if let Some(asked) = s.asked.as_ref().filter(|asked| asked.deed == *deed) {
         asked.shown.set(true);
+        asked.spot.set(spot);
         if asked.since.get().is_none() {
             asked.since.set(Some(Instant::now()));
         }
     }
 }
 
-/// Forgets a click whose name went away in between.
-pub(crate) fn poll(s: &mut UiState) {
-    if s.asked.as_ref().is_some_and(|asked| !asked.shown.get()) {
+/// Looks whether the name was in sight in the last frame. If it was not, it has to be read
+/// again. If it was, another click on the row counts. Returns whether there was one.
+pub(crate) fn poll(s: &mut UiState, tx: &mut Tx) -> bool {
+    let Some(asked) = &mut s.asked else {
+        return false;
+    };
+    if !asked.shown.get() {
         s.asked = None;
+        return false;
     }
+    if asked.since.get().is_none() {
+        // The frame that shows it comes after this.
+        return false;
+    }
+    let again = asked.again.take();
+    let Some(spot) = asked.spot.get() else {
+        asked.since.set(Some(Instant::now()));
+        return again.is_some();
+    };
+    let of = asked.deed.clone();
+    sight::look(tx, &[spot], move |s, clear, _| {
+        let Some(asked) = s.asked.as_ref().filter(|asked| asked.deed == of) else {
+            return;
+        };
+        if !clear {
+            asked.since.set(Some(Instant::now()));
+        } else if let Some(index) = again
+            && deed(s, of.surface, index).is_some_and(|now| now == of)
+        {
+            s.asked = None;
+            run(s, &of, index);
+        }
+    });
+    again.is_some()
 }

@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune::tok::TextStyle;
-use rune::{Color, El, ScrollSpec, Span, Spring, Tx, col, el, row, text};
+use rune::{Color, Cx, El, ScrollSpec, Span, Spring, Tx, col, el, row, text};
 use zeile_core::{KeyInput, LogicalKey, PromptKind};
 use zeile_protocol::{
     Action, MAX_POPUP_ITEMS, POPUP_DISMISS, POPUP_PICK, Part, PartState, PartStyle, PopupData,
@@ -494,18 +494,108 @@ fn pick_command(s: &mut UiState, first: usize, index: usize) {
     asked::click(s, asked::PALETTE, index);
 }
 
-/// The real name of row `index` of a plugin's popup, for a click that is about to run it. It
-/// stands outside of whatever the plugin draws, and a click on it does the same as another one
-/// on the row.
-pub(crate) fn real_name(s: &UiState, deed: &asked::Deed, index: usize) -> El {
+/// How tall a real name is that fits on one line.
+pub(crate) const NAME_H: f32 = 28.0;
+/// Where the name of the chosen command starts, above a palette that a plugin draws.
+pub(crate) const NAME_TOP: f32 = 48.0;
+/// The keys of the name of the chosen command, and of a row that was clicked once.
+const CHOSEN: &str = "real-name-chosen";
+const CLICKED: &str = "real-name-clicked";
+/// How far a name stays away from the edges of the window.
+const NAME_EDGE: f32 = 6.0;
+
+/// Where something hangs from a height in the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Side {
+    /// It ends there.
+    Above(f32),
+    /// It starts there.
+    Below(f32),
+}
+
+/// The real names of the rows in plugins' popups that Enter or the next click runs. What a row
+/// runs is never up to the plugin to say, so a name has the theme without styles, lies over
+/// everything a plugin or a style can reach, and always stays inside the window. A click on it
+/// does the same as one on its row.
+pub(crate) fn real_names(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Vec<El> {
+    if s.trusted_prompt() || s.live.is_asking() {
+        return Vec::new();
+    }
+    let window = cx.window_size();
+    let mut names = Vec::new();
+    if s.palette_drawn.get()
+        && let Some(UiOverlay::Picker(p)) = s.host.overlay()
+        && let Some(row) = p.rows.get(p.selected)
+        && let Some(deed) = asked::deed(s, asked::PALETTE, p.selected)
+    {
+        let line = chosen_command(s, p.selected, row);
+        let x = (window.0 - 640.0) / 2.0;
+        let side = Side::Below(NAME_TOP);
+        names.push(name_layer(s, cx, CHOSEN, &deed, line, (x, 640.0, side)));
+    }
+    let clicked = if let Some((index, deed, x, side)) = crate::surface::asked_entry(s, t, window) {
+        Some((index, deed, (x, 320.0, side)))
+    } else if let Some((index, deed)) = crate::toast::asked_notice(s) {
+        // Above the notice, or over its top when there is no room.
+        let card = cx.window_layout(&format!("toast-{index}"));
+        let [x, y, w, _] = card.unwrap_or([window.0, window.1, 0.0, 0.0]);
+        let side = if y >= NAME_H + 2.0 * NAME_EDGE {
+            Side::Above(y - 4.0)
+        } else {
+            Side::Below(y)
+        };
+        let width = crate::toast::TOAST_W;
+        Some((index, deed, (x + w - width, width, side)))
+    } else {
+        None
+    };
+    if let Some((index, deed, place)) = clicked {
+        let line = clicked_name(s, &deed, index);
+        names.push(name_layer(s, cx, CLICKED, &deed, line, place));
+    }
+    names
+}
+
+/// Puts `line`, the name of `deed`, at `x` and `side`, `w` points wide, or as near to it as the
+/// window has room.
+fn name_layer(
+    s: &UiState,
+    cx: &Cx<UiState>,
+    key: &'static str,
+    deed: &asked::Deed,
+    line: El,
+    (x, w, side): (f32, f32, Side),
+) -> El {
+    let (win_w, win_h) = cx.window_size();
+    let w = w.min(win_w - 2.0 * NAME_EDGE).max(1.0);
+    let h = cx.layout_size(key).map_or(NAME_H, |[_, h]| h);
+    let y = match side {
+        Side::Above(y) => y - h,
+        Side::Below(y) => y,
+    };
+    let x = x.min(win_w - w - NAME_EDGE).max(NAME_EDGE);
+    let y = y.min(win_h - h - NAME_EDGE).max(0.0);
+    let rect = crate::sight::inside(cx, key);
+    asked::shown(s, deed, rect.map(|rect| crate::sight::Spot { rect, key }));
+    // What lies behind it may have any colour.
+    col()
+        .key(key)
+        .absolute(x, y)
+        .w(w)
+        .radius(7.0)
+        .fill(s.plain_theme().float)
+        .child(line)
+}
+
+fn clicked_name(s: &UiState, deed: &asked::Deed, index: usize) -> El {
     let t = &s.plain_theme();
-    asked::shown(s, deed);
     let surface = deed.surface;
-    let line = row()
+    row()
         .key(format!("popup-real-name-{surface}-{index}"))
         .w_full()
-        .h(NAME_H)
+        .min_h(NAME_H)
         .px(10.0)
+        .py(5.0)
         .gap(8.0)
         .radius(7.0)
         .center_y()
@@ -513,18 +603,39 @@ pub(crate) fn real_name(s: &UiState, deed: &asked::Deed, index: usize) -> El {
         .border(1.0, t.hairline_strong)
         .label(deed.name.clone())
         .on_press(move |s: &mut UiState| asked::click(s, surface, index))
-        .child(
-            text(deed.name.clone())
-                .font(TextStyle::new(12.0, 600.0))
-                .color(t.text)
-                .min_w(0.0)
-                .truncate(),
-        );
-    el().shrink_by(0.0).radius(7.0).fill(t.float).child(line)
+        .child(name_text(t, &deed.name, 12.0))
 }
 
-/// How tall [`real_name`] is.
-pub(crate) const NAME_H: f32 = 28.0;
+/// A name is never cut off, because its end may be what matters.
+fn name_text(t: &Theme, name: &str, size: f32) -> El {
+    text(name.to_owned())
+        .font(TextStyle::new(size, 600.0))
+        .color(t.text)
+        .w(0.0)
+        .grow(1.0)
+        .wrap_anywhere()
+}
+
+/// The real name and shortcut of the chosen command.
+fn chosen_command(s: &UiState, index: usize, r: &PickerRow) -> El {
+    let t = &s.plain_theme();
+    let keys = (!r.hint.is_empty()).then(|| keycaps(t, &r.hint, "picker-chosen-keys"));
+    row()
+        .key(format!("picker-row-{index}"))
+        .w_full()
+        .min_h(NAME_H)
+        .px(8.0)
+        .gap(9.0)
+        .radius(7.0)
+        .center_y()
+        .fill(t.accent_soft)
+        .role("option")
+        .a11y_selected(true)
+        .on_press(move |s: &mut UiState| asked::click(s, asked::PALETTE, index))
+        .child(keycap(t, "enter"))
+        .child(name_text(t, &r.label, 12.5))
+        .children(keys)
+}
 
 /// Does what a click on the native row does. The document only says which row it was, and
 /// may have shown it as something else. So a row that runs a command first gets its real name
@@ -558,44 +669,6 @@ fn act(s: &mut UiState, scope: String, action: Action) {
         // The native key hints and the `:` line have nothing to click.
         _ => {}
     }
-}
-
-/// The real name and shortcut of the chosen command, above a palette a plugin draws. What
-/// Enter runs is never up to the plugin to say, so it has the theme without styles, and stands
-/// outside the card, where no size of anything can move it.
-pub(crate) fn chosen_command(s: &UiState, index: usize, r: &PickerRow) -> El {
-    let t = &s.plain_theme();
-    if let Some(deed) = asked::deed(s, asked::PALETTE, index) {
-        asked::shown(s, &deed);
-    }
-    let line = row()
-        .key(format!("picker-row-{index}"))
-        .w_full()
-        .h(28.0)
-        .px(8.0)
-        .gap(9.0)
-        .radius(7.0)
-        .center_y()
-        .fill(t.accent_soft)
-        .role("option")
-        .a11y_selected(true)
-        .on_press(move |s: &mut UiState| asked::click(s, asked::PALETTE, index))
-        .child(keycap(t, "enter"))
-        .child(
-            text(r.label.clone())
-                .font(TextStyle::new(12.5, 600.0))
-                .color(t.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
-    let keys = (!r.hint.is_empty()).then(|| keycaps(t, &r.hint, "picker-chosen-keys"));
-    // The card behind it may have any colour.
-    col()
-        .w_full()
-        .radius(7.0)
-        .fill(t.float)
-        .child(line.children(keys))
 }
 
 /// What a plugin draws for the open `:` or `/` line. The field itself is always native.

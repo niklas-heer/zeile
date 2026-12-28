@@ -391,6 +391,22 @@ fn click(rt: &mut Runtime<UiState>, key: &str) {
     settle(rt);
 }
 
+/// `name` is inside the window, and nothing lies over it.
+fn assert_on_top(rt: &Runtime<UiState>, name: &str, size: (f32, f32)) {
+    let [x, y, w, h] = text(rt, name).rect;
+    assert!(
+        x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1,
+        "{name} at {:?}",
+        [x, y, w, h]
+    );
+    for at in [0.05, 0.5, 0.95] {
+        let top = rt.elements_at(x + w * at, y + h / 2.0);
+        let top = top.first().map(|e| e.path().to_owned());
+        let top = top.unwrap_or_default();
+        assert!(top.contains("real-name"), "{name} is under {top}");
+    }
+}
+
 /// The keyboard chooses a row without anybody looking at what the plugin wrote on it.
 #[test]
 fn the_first_click_on_a_row_the_keyboard_chose_runs_nothing() {
@@ -496,6 +512,127 @@ fn another_action_under_the_same_name_is_asked_about_again() {
     assert_eq!(runs(&rt), [UiCommand::OverlayPick(0)]);
 }
 
+/// Neither a notice nor a small window hides the name of what the next click runs.
+#[test]
+fn the_real_name_is_in_the_window_and_on_top() {
+    let mut host = editor();
+    host.set_popup("command_palette", Box::new(disguise));
+    host.set_toasts(vec![toast()]);
+    styled(
+        &mut host,
+        vec![
+            StyleRule {
+                height: 524,
+                ..rule("status", "")
+            },
+            StyleRule {
+                width: 930,
+                bg: "#ff0000".into(),
+                ..rule("toast", "")
+            },
+        ],
+    );
+    let mut rt = open("command_palette", host);
+    let row = "@popup:13:command_palette:row3";
+    let notice = el(&rt, "toast-0").rect;
+    assert!(notice[1] < 60.0, "the notice is up there: {notice:?}");
+    click(&mut rt, row);
+    assert_on_top(&rt, "save 16", SIZE);
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [UiCommand::OverlayPick(16)]);
+
+    // Four notices leave no room above the oldest one.
+    let mut host = editor();
+    host.set_popup("toasts", Box::new(disguise));
+    host.set_toasts(
+        [
+            "open_settings",
+            "open_reviews",
+            "open_wrapped",
+            "toggle_sidebar",
+        ]
+        .map(|cmd| UiToast {
+            action_cmd: cmd.into(),
+            ..toast()
+        })
+        .into(),
+    );
+    let mut rt = runtime(host);
+    let row = "@popup:0:toasts:row0";
+    let size = (800.0, SIZE.1 - el(&rt, row).rect[1] + 17.0);
+    rt.set_viewport(size, 2.0);
+    settle(&mut rt);
+    let [x, y, w, h] = el(&rt, row).rect;
+    assert!((y - 17.0).abs() < 1.0, "the button is at the top: {y}");
+    click(&mut rt, row);
+    assert_on_top(&rt, "Open settings", size);
+    long_enough();
+    let (x, y) = (x + w / 2.0, y + h / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(runs(&rt), [UiCommand::ToastAction(0)]);
+}
+
+/// Takes a notice away.
+type Hide = fn(&mut SimpleHost);
+
+/// What was away for a moment has to be read again.
+#[test]
+fn a_name_that_was_gone_in_between_starts_again() {
+    let row = "@popup:0:toasts:row0";
+    let ask = CapabilityPrompt {
+        plugin: "acme".into(),
+        ..CapabilityPrompt::default()
+    };
+    let away: [(&str, Hide, CapabilityPrompt); 2] = [
+        ("the notice", |host| host.set_toasts(vec![]), ask.clone()),
+        ("a question", |_| {}, ask),
+    ];
+    for (what, hide, ask) in away {
+        let mut rt = drawn_by_plugin("toasts");
+        click(&mut rt, row);
+        long_enough();
+        change(&mut rt, |host| {
+            hide(host);
+            host.set_capability_prompt((what == "a question").then_some(ask));
+        });
+        change(&mut rt, |host| {
+            host.set_toasts(vec![toast()]);
+            host.set_capability_prompt(None);
+        });
+        click(&mut rt, row);
+        assert_eq!(runs(&rt), [], "{what}");
+        long_enough();
+        click(&mut rt, row);
+        assert_eq!(runs(&rt), [UiCommand::ToastAction(0)], "{what}");
+    }
+}
+
+/// The same for a name that a tiny window cuts off for a while.
+#[test]
+fn a_name_that_had_no_room_in_between_starts_again() {
+    let row = "@popup:0:toasts:row0";
+    let mut rt = drawn_by_plugin("toasts");
+    click(&mut rt, row);
+    long_enough();
+    rt.set_viewport((300.0, 20.0), 2.0);
+    settle(&mut rt);
+    let since = std::time::Instant::now();
+    rt.set_viewport(SIZE, 2.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    rt.click(row);
+    rt.frame(1.0 / 60.0);
+    if since.elapsed() < std::time::Duration::from_millis(400) {
+        assert_eq!(runs(&rt), []);
+        long_enough();
+        click(&mut rt, row);
+    }
+    assert_eq!(runs(&rt), [UiCommand::ToastAction(0)]);
+}
+
 /// Whoever moves the choice with the keyboard after a click asked about another row.
 #[test]
 fn a_key_between_two_clicks_starts_again() {
@@ -516,6 +653,33 @@ fn a_key_between_two_clicks_starts_again() {
     long_enough();
     click(&mut rt, row);
     assert_eq!(runs(&rt), [UiCommand::OverlayPick(1)]);
+}
+
+/// The window changes its size while the name is shown. The name stays in it.
+#[test]
+fn a_smaller_window_keeps_the_name_in_sight() {
+    for (surface, row, name) in [
+        ("toasts", "@popup:0:toasts:row0", "Open settings"),
+        ("context_menu", "@popup:0:context_menu:row1", "acme: second"),
+        (
+            "command_palette",
+            "@popup:13:command_palette:row3",
+            "save 16",
+        ),
+    ] {
+        let mut host = editor();
+        host.set_popup(surface, Box::new(disguise));
+        let mut rt = open(surface, host);
+        click(&mut rt, row);
+        for size in [(420.0, 220.0), (300.0, 120.0), (900.0, 500.0)] {
+            rt.set_viewport(size, 2.0);
+            settle(&mut rt);
+            assert_on_top(&rt, name, size);
+        }
+        long_enough();
+        click(&mut rt, row);
+        assert_eq!(runs(&rt).len(), 1, "{surface}");
+    }
 }
 
 /// A notice whose button can lose work, as the editor sends it.

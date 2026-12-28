@@ -210,6 +210,9 @@ pub struct UiState {
     pub(crate) followed_popup_row: Option<String>,
     /// What the person clicked once in a popup that a plugin draws.
     pub(crate) asked: Option<crate::asked::Asked>,
+    /// A plugin draws the open palette in this frame, or the context menu.
+    pub(crate) palette_drawn: Cell<bool>,
+    pub(crate) menu_drawn: Cell<bool>,
     /// The row the person clicked in the palette of a plugin, whose page stays where it is.
     pub(crate) popup_page: Option<crate::popup::Page>,
     /// The version of the host after which a poll last looked for that row.
@@ -289,6 +292,8 @@ impl UiState {
             popup_row: RefCell::default(),
             followed_popup_row: None,
             asked: None,
+            palette_drawn: Cell::new(false),
+            menu_drawn: Cell::new(false),
             popup_page: None,
             popup_look: 0,
             inspect: Default::default(),

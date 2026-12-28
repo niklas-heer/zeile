@@ -297,6 +297,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     }
     root = root.children(question);
     root = root.children(crate::live::top_layer(s, &t, cx));
+    // Nothing of a plugin or a style comes after these.
+    root = root.children(crate::popup::real_names(s, &t, cx));
     let window = cx.window_size();
     let mut question = None;
     if let Some(p) = s.host.capability_prompt() {

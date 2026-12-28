@@ -33,6 +33,7 @@ mod reader;
 mod ruler;
 mod settings;
 mod shortcuts;
+mod sight;
 mod simple;
 mod start;
 mod state;
@@ -353,8 +354,9 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     for (pane, lines) in s.take_visible() {
         s.host.visible_lines(pane, lines);
     }
-    asked::poll(s);
-    let mut changed = s.host.poll(now) || switched;
+    // About the frame the person saw, so before anything changes.
+    let looked = asked::poll(s, tx);
+    let mut changed = s.host.poll(now) || switched || looked;
     changed |= shortcuts::poll(s, tx);
     changed |= pointer::tick(s, now, tx);
     changed |= live::poll(s, now, tx);
