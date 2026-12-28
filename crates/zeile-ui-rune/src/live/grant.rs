@@ -231,9 +231,15 @@ fn answer(s: &mut UiState, choice: usize) {
     );
 }
 
-/// Turns the client away when its prompt is up, as part of the way out.
+/// Turns the client away as part of the way out, also while its prompt still waits for a
+/// pause in typing.
 pub(super) fn refuse(s: &mut UiState) {
-    answer(s, 0);
+    if let Some(id) = waiting(s).map(|prompt| prompt.id) {
+        s.live.grant.answered = Some(id);
+        send(s, LiveCmd::Deny { id });
+    } else {
+        answer(s, 0);
+    }
 }
 
 /// The client that waits for a pause in typing before its prompt appears.

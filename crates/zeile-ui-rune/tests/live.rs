@@ -725,6 +725,21 @@ fn the_way_out_also_turns_the_client_away() {
 }
 
 #[test]
+fn the_way_out_turns_a_client_away_that_only_waits() {
+    let mut rt = runtime(LiveUi::default());
+    press(&mut rt, Key::Text("i".into()));
+    type_text(&mut rt, "a");
+    change_live(&mut rt, |l| *l = asking());
+    type_text(&mut rt, "b");
+    assert!(find(&rt, "live-bar-review").is_some());
+    way_out(&mut rt);
+    assert_eq!(live_commands(&rt), [LiveCmd::Deny { id: 7 }]);
+    wait(&mut rt, 5.0);
+    assert!(find(&rt, "live-grant-card").is_none());
+    assert!(find(&rt, "live-bar-review").is_none());
+}
+
+#[test]
 fn a_pulse_shows_once_and_lets_presses_through() {
     let mut rt = runtime_at(connected(1), SIZE, |h| h.set_sidebar(vec![panel()]));
     change_live(&mut rt, |l| {
