@@ -1278,7 +1278,8 @@ impl StyleTable {
             return (table, errors);
         }
         for part in Part::ALL {
-            for state in std::iter::once(None).chain(part.states().iter().copied().map(Some)) {
+            let states = part.states();
+            for state in std::iter::once(None).chain(states.iter().copied().map(Some)) {
                 let style = &mut table.styles[slot(*part, state)];
                 for (part, state) in cascade(*part, state) {
                     for rule in rules.get(&slot(part, state)).into_iter().flatten() {
@@ -1287,18 +1288,28 @@ impl StyleTable {
                 }
                 table.touched[*part as usize] |= *style != PartStyle::PLAIN;
             }
+            // Mirror the resting look into unsupported state slots so `get` is a single index.
+            let resting = table.styles[slot(*part, None)];
+            if resting != PartStyle::PLAIN {
+                for state in PartState::ALL {
+                    if !states.contains(state) {
+                        table.styles[slot(*part, Some(*state))] = resting;
+                    }
+                }
+            }
         }
         (table, errors)
     }
 
     /// The look of `part` in `state`. A state the part does not have answers its resting look.
+    #[inline]
     #[must_use]
     pub fn get(&self, part: Part, state: Option<PartState>) -> &PartStyle {
-        let state = state.filter(|s| part.states().contains(s));
         &self.styles[slot(part, state)]
     }
 
     /// Whether any rule reaches `part` in any state.
+    #[inline]
     #[must_use]
     pub fn touches(&self, part: Part) -> bool {
         self.touched[part as usize]
@@ -1381,6 +1392,11 @@ mod tests {
         assert_eq!(
             table.get(Part::CompletionRow, None).bg,
             Some(Rgba::from_rgb(0))
+        );
+        // A state the part does not declare still answers its resting look.
+        assert_eq!(
+            table.get(Part::CompletionRow, Some(PartState::Insert)),
+            table.get(Part::CompletionRow, None)
         );
         assert!(table.touches(Part::PaletteRow) && !table.touches(Part::Status));
 
