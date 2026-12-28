@@ -342,36 +342,31 @@ impl ExecutionSession {
             kind: RunErrorKind::Trap(trap.kind),
             rendered: render(&trap),
         };
+        let late = || {
+            let wall = control.wall_limit?;
+            let took = started.elapsed();
+            (took >= wall).then(|| RunError {
+                kind: RunErrorKind::WallTimeout,
+                rendered: format!(
+                    "error: `{export}` cancelled after {took:?} (wall limit {wall:?}); \
+                     queued writes were discarded"
+                ),
+            })
+        };
         let result = loop {
-            if let Some(wall) = control.wall_limit
-                && started.elapsed() >= wall
-            {
-                break Err(RunError {
-                    kind: RunErrorKind::WallTimeout,
-                    rendered: format!(
-                        "error: `{export}` cancelled after {:?} (wall limit {:?}); \
-                         queued writes were discarded",
-                        started.elapsed(),
-                        wall
-                    ),
-                });
+            if let Some(error) = late() {
+                break Err(error);
             }
-            match run.resume(&mut DeferAll, limits.slice_fuel) {
+            let step = run.resume(&mut DeferAll, limits.slice_fuel);
+            // The last slice may begin in time and end too late.
+            if step.is_ok()
+                && let Some(error) = late()
+            {
+                break Err(error);
+            }
+            match step {
                 Ok(Step::Done(outcome)) => break Ok(outcome.value),
                 Ok(Step::Yielded) => {
-                    if let Some(wall) = control.wall_limit
-                        && started.elapsed() >= wall
-                    {
-                        break Err(RunError {
-                            kind: RunErrorKind::WallTimeout,
-                            rendered: format!(
-                                "error: `{export}` cancelled after {:?} (wall limit {:?}); \
-                                 queued writes were discarded",
-                                started.elapsed(),
-                                wall
-                            ),
-                        });
-                    }
                     if telemetry.slices >= limits.max_slices {
                         break Err(RunError {
                             kind: RunErrorKind::SliceBudgetExhausted,
@@ -736,5 +731,57 @@ impl ReplayRing {
     pub fn clear(&mut self, plugin: &str) {
         self.entries.remove(plugin);
         self.runs.retain(|r| r.plugin != plugin);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeile_protocol::compile_module;
+
+    use super::*;
+    use crate::bridge::HostSnapshot;
+
+    #[test]
+    fn a_run_that_finishes_after_its_deadline_timed_out() {
+        // One slice does all of it, so no pause between slices can end the run early.
+        let source = r#"import editor
+pub fn count(to: Int) -> Int {
+    let _ = editor.set_status("counted")
+    let mut i = 0
+    while i < to { i = i + 1 }
+    i
+}"#;
+        let module = compile_module(source, false).unwrap();
+        let limits = PluginLimits {
+            slice_fuel: u64::MAX,
+            total_limits: Limits {
+                fuel: u64::MAX,
+                ..PluginLimits::default().total_limits
+            },
+            max_slices: 1,
+        };
+        let run = |to, wall| {
+            ExecutionSession::default().run_controlled(
+                &module,
+                "count",
+                &[HostValue::Int(to)],
+                &HostSnapshot::default(),
+                &PluginBrokerPolicy::default(),
+                &limits,
+                WriteAccess::Transactional,
+                morrow::TranscriptCapture::OnFailure,
+                RunControl {
+                    wall_limit: Some(wall),
+                    allow_original: false,
+                },
+            )
+        };
+        // Two million rounds take longer than this on any machine.
+        let late = run(2_000_000, Duration::from_millis(1));
+        assert_eq!(late.result.unwrap_err().kind, RunErrorKind::WallTimeout);
+        assert!(late.writes.is_empty());
+        let early = run(3, Duration::from_secs(3600));
+        assert_eq!(early.result, Ok(HostValue::Int(3)));
+        assert_eq!(early.writes.len(), 1);
     }
 }
