@@ -74,7 +74,7 @@ fn for_file(doc: &TextDocument) -> Vec<Idea> {
                 ideas.push(WORDS);
             }
         }
-        LanguageId::Json | LanguageId::Toml => {}
+        LanguageId::Json | LanguageId::Toml | LanguageId::Sql => {}
         LanguageId::Rust
         | LanguageId::Morrow
         | LanguageId::Python

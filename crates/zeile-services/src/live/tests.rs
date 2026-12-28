@@ -64,7 +64,8 @@ impl Editor {
 
     fn raw(&self) -> Raw {
         let stream = UnixStream::connect(self.server.socket()).unwrap();
-        stream.set_read_timeout(Some(SOON)).unwrap();
+        // macOS refuses when the editor hung up already. Then no read waits either.
+        let _ = stream.set_read_timeout(Some(SOON));
         Raw(BufReader::new(stream))
     }
 
@@ -311,7 +312,12 @@ fn an_endless_line_ends_the_connection() {
     let reply = raw.hear();
     assert_eq!((reply["id"].as_u64(), code(&reply)), (Some(0), "invalid"));
     assert!(raw.hung_up());
-    assert!(flood.join().unwrap() < MAX_LIVE_LINE_BYTES * 2);
+    let sent = flood.join().unwrap();
+    // Until the socket is closed for good, macOS takes what still arrives after the hang-up
+    // and throws it away. The amount says nothing there.
+    if !cfg!(target_os = "macos") {
+        assert!(sent < MAX_LIVE_LINE_BYTES * 2);
+    }
     assert!(matches!(editor.event(), LiveEvent::Closed(c) if c == conn));
 }
 
@@ -489,6 +495,16 @@ fn the_app_can_end_a_session() {
     assert!(matches!(editor.event(), LiveEvent::Closed(c) if c == conn));
 }
 
+/// A socket nobody accepts connections on, as a crashed editor leaves it.
+///
+/// Closing a listener is not enough: a process that another test starts at that moment has
+/// it open a little longer, and the socket still answers. This one never listened.
+fn abandoned_socket(path: &Path) {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, socket};
+    let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    bind(&socket, &SocketAddrUnix::new(path).unwrap()).unwrap();
+}
+
 #[test]
 fn what_a_crashed_editor_left_is_cleared() {
     let dir = TempDir::new("live");
@@ -497,22 +513,56 @@ fn what_a_crashed_editor_left_is_cleared() {
         dir.write(&format!("{pid}.json"), &sidecar);
         dir.path().join(format!("{pid}.sock"))
     };
-    let stale = write(4_000_001);
-    drop(UnixListener::bind(&stale).unwrap());
+    let stale = write(5_000_001);
+    abandoned_socket(&stale);
     assert!(stale.exists());
-    let alive = write(4_000_002);
+    let alive = write(5_000_002);
     let _listener = UnixListener::bind(&alive).unwrap();
 
     let found = live_instances(dir.path());
-    assert_eq!(found.iter().map(|i| i.pid).collect::<Vec<_>>(), [4_000_002]);
-    assert!(!stale.exists() && !dir.path().join("4000001.json").exists());
+    assert_eq!(found.iter().map(|i| i.pid).collect::<Vec<_>>(), [5_000_002]);
+    assert!(!stale.exists() && !dir.path().join("5000001.json").exists());
 
     // The same process id again: the old socket does not get in the way.
     let own = write(std::process::id());
-    drop(UnixListener::bind(&own).unwrap());
+    abandoned_socket(&own);
     let server = LiveServer::start(dir.path(), Path::new("/new"), "2.0.0", Arc::new(|| {}));
     let server = server.unwrap();
     assert!(UnixStream::connect(server.socket()).is_ok());
+}
+
+#[test]
+fn a_busy_editor_stays_in_the_list() {
+    let dir = TempDir::new("live-busy");
+    let pid = std::process::id();
+    let socket = dir.path().join(format!("{pid}.sock"));
+    let sidecar = json!({"pid":pid,"root":"/busy","zeile":"1.0.0"}).to_string();
+    dir.write(&format!("{pid}.json"), &sidecar);
+    let listener = UnixListener::bind(&socket).unwrap();
+    // More than macOS lets wait in line. It refuses the last ones.
+    let waiting: Vec<_> = (0..200).map(|_| UnixStream::connect(&socket)).collect();
+    if cfg!(target_os = "macos") {
+        assert!(waiting.iter().any(Result::is_err), "the line is full");
+    }
+    let editor = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        listener.set_nonblocking(true).unwrap();
+        while listener.accept().is_ok() {}
+        listener
+    });
+    let found = live_instances(dir.path());
+    assert_eq!(found.iter().map(|i| i.pid).collect::<Vec<_>>(), [pid]);
+    let _listener = editor.join().unwrap();
+    assert!(LiveClient::connect(&socket).is_ok());
+}
+
+#[test]
+fn what_a_running_process_left_is_kept_but_not_listed() {
+    let dir = TempDir::new("live-kept");
+    let socket = dir.path().join(format!("{}.sock", std::process::id()));
+    abandoned_socket(&socket);
+    assert!(live_instances(dir.path()).is_empty());
+    assert!(socket.exists());
 }
 
 #[test]

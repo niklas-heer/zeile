@@ -108,7 +108,7 @@ Each `editor.SyntaxNode` has:
 
 ## Languages
 
-Syntax queries work in files that Zeile parses with Tree-sitter: Rust, Python, JavaScript, Go, C, Bash, JSON and TOML. Markdown, Org, Morrow and plain text answer `no_tree`. A plugin that serves several languages can list the kinds of each in one `kinds` filter, as the example does for functions.
+Syntax queries work in files that Zeile parses with Tree-sitter: Rust, Python, JavaScript, Go, C, Bash, JSON and TOML. Markdown, Org, Morrow, SQL and plain text answer `no_tree`. A plugin that serves several languages can list the kinds of each in one `kinds` filter, as the example does for functions.
 
 ## Permissions
 

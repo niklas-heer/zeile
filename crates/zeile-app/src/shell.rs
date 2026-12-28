@@ -322,6 +322,7 @@ impl Controller {
             LanguageId::Org => "scratch.org",
             LanguageId::Toml => "scratch.toml",
             LanguageId::Json => "scratch.json",
+            LanguageId::Sql => "scratch.sql",
             _ => "",
         }
         .to_owned()

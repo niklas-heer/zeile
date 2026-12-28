@@ -21,7 +21,7 @@ pub(crate) const LANGUAGES_FILE: &str = "languages.toml";
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// Every built-in language, by the name `languages.toml` uses for it.
-const LANGUAGES: [LanguageId; 12] = [
+const LANGUAGES: [LanguageId; 13] = [
     LanguageId::Rust,
     LanguageId::Markdown,
     LanguageId::Org,
@@ -33,6 +33,7 @@ const LANGUAGES: [LanguageId; 12] = [
     LanguageId::Bash,
     LanguageId::C,
     LanguageId::Go,
+    LanguageId::Sql,
     LanguageId::Plain,
 ];
 

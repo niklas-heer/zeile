@@ -1871,8 +1871,21 @@ impl Workspace {
     }
 
     /// Tells messages how to shorten paths: relative to `project`, or from `~` in `home`.
+    /// Paths someone types start from the same folders.
     pub fn set_folders(&mut self, project: Option<PathBuf>, home: Option<PathBuf>) {
         self.folders = (project, home);
+    }
+
+    /// The file that `path`, typed after `:open` or `:w`, stands for. Without a project it
+    /// starts from the current directory.
+    pub(crate) fn typed_path(&self, path: &str) -> PathBuf {
+        let (project, home) = &self.folders;
+        let path = match (path.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => PathBuf::from(path),
+        };
+        // An absolute path replaces the folder.
+        normalize_path(&project.as_ref().map_or(path.clone(), |p| p.join(path)))
     }
 
     /// `path` as a message shows it.

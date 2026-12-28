@@ -2731,6 +2731,20 @@ fn terminal_restarts_in_a_new_cwd_and_closes_on_project_switch() {
 }
 
 #[test]
+fn a_typed_path_starts_in_the_project_that_is_open() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("typed-first")));
+    let second = std::fs::canonicalize(test_dir("typed-second")).unwrap();
+    for root in [c.root.clone(), second.clone()] {
+        std::fs::write(root.join("a.txt"), root.display().to_string()).unwrap();
+        c.switch_project(&root.display().to_string()).unwrap();
+        c.ws.execute_command_line("open a.txt");
+        let doc = c.ws.active_document().unwrap();
+        assert_eq!(doc.text().to_string(), root.display().to_string());
+    }
+    assert_eq!(c.root, second);
+}
+
+#[test]
 fn reloads_from_disk_do_not_count_as_typed_lines() {
     let (_, file) = workspace();
     let dir = file.parent().unwrap().parent().unwrap().to_path_buf();

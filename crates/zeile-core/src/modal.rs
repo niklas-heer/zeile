@@ -5081,10 +5081,12 @@ impl Workspace {
             },
             "vs" | "vsplit" => self.split(SplitAxis::Vertical),
             "hs" | "hsplit" | "sp" | "split" => self.split(SplitAxis::Horizontal),
-            "e" | "o" | "open" | "edit" if !arg.is_empty() => match self.open_file(arg) {
-                Ok(_) => CommandOutcome::Handled,
-                Err(e) => self.fail(e.to_string()),
-            },
+            "e" | "o" | "open" | "edit" if !arg.is_empty() => {
+                match self.open_file(self.typed_path(arg)) {
+                    Ok(_) => CommandOutcome::Handled,
+                    Err(e) => self.fail(e.to_string()),
+                }
+            }
             "reload" => self.reload_active(),
             "bc" | "bclose" | "buffer-close" => self.close_active_buffer(false),
             "bc!" | "bclose!" | "buffer-close!" => self.close_active_buffer(true),
@@ -5541,7 +5543,7 @@ impl Workspace {
     /// `force`.
     fn save_active_as(&mut self, path: &str, force: bool) -> CommandOutcome {
         let id = self.active_buffer_id();
-        let target = normalize_path(Path::new(path));
+        let target = self.typed_path(path);
         let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&id) else {
             return self.fail("buffer is read-only");
         };

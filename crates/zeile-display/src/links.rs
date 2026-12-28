@@ -367,7 +367,7 @@ mod tests {
     #[test]
     fn supported_code_paths_and_one_based_ranges() {
         for ext in [
-            "rs", "py", "js", "go", "c", "h", "bash", "sh", "mr", "json", "toml",
+            "rs", "py", "js", "go", "c", "h", "bash", "sh", "mr", "json", "toml", "sql",
         ] {
             let path = format!("src/source.{ext}");
             for fragment in ["L1", "L2-L15"] {

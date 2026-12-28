@@ -168,6 +168,7 @@ pub enum LanguageId {
     Bash,
     C,
     Go,
+    Sql,
     #[default]
     Plain,
 }
@@ -307,6 +308,7 @@ impl LanguageId {
             "sh" | "bash" | "zsh" => Self::Bash,
             "c" | "h" => Self::C,
             "go" => Self::Go,
+            "sql" | "ddl" | "psql" | "pgsql" => Self::Sql,
             _ => Self::Plain,
         }
     }
@@ -326,6 +328,7 @@ impl LanguageId {
             Self::Bash => "bash",
             Self::C => "c",
             Self::Go => "go",
+            Self::Sql => "sql",
             Self::Plain => "plaintext",
         }
     }
@@ -351,6 +354,7 @@ impl LanguageId {
             Self::Bash => "Bash",
             Self::C => "C",
             Self::Go => "Go",
+            Self::Sql => "SQL",
             Self::Plain => "Plain Text",
         }
     }
@@ -1128,6 +1132,11 @@ mod tests {
             LanguageId::from_path(Path::new("notes/Agenda.ORG")),
             LanguageId::Org
         );
+        assert_eq!(
+            LanguageId::from_path(Path::new("db/schema.sql")),
+            LanguageId::Sql
+        );
+        assert_eq!(LanguageId::Sql.display_name(), "SQL");
         assert_eq!(LanguageId::Org.as_str(), "org");
         assert_eq!(LanguageId::Org.display_name(), "Org");
         assert_eq!(

@@ -666,7 +666,7 @@ pub(crate) fn file_icon(name: &str) -> &'static str {
         "json" | "jsonc" | "json5" => "file-json",
         "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "c" | "h" | "cpp" | "hpp" | "sh" | "bash"
         | "zsh" | "fish" | "mr" | "lua" | "rb" | "java" | "kt" | "swift" | "zig" | "nix"
-        | "yaml" | "yml" | "html" | "css" => "file-code",
+        | "yaml" | "yml" | "html" | "css" | "sql" => "file-code",
         _ => "file",
     }
 }
