@@ -306,6 +306,34 @@ fn write_to_another_existing_path_needs_force() {
 }
 
 #[test]
+fn a_typed_path_starts_in_the_project() {
+    let dir = TempDir::new("typed-path");
+    let (home, project) = (dir.path().join("home"), dir.path().join("home/project"));
+    fs::create_dir_all(project.join("src")).expect("create");
+    fs::write(project.join("src/a.txt"), "in the project\n").expect("write");
+    fs::write(home.join("b.txt"), "at home\n").expect("write");
+    let mut ws = Workspace::new();
+    ws.set_folders(Some(project.clone()), Some(home.clone()));
+    let mut run = |line: &str| {
+        feed(&mut ws, &format!(":{line}<ret>"));
+        let doc = ws.active_document().expect("a file");
+        (
+            doc.path().expect("a path").to_path_buf(),
+            doc.text().to_string(),
+        )
+    };
+    let a = (project.join("src/a.txt"), "in the project\n".to_owned());
+    let b = (home.join("b.txt"), "at home\n".to_owned());
+    assert_eq!(run("open src/a.txt"), a);
+    assert_eq!(run("open ../b.txt"), b);
+    assert_eq!(run(&format!("open {}", a.0.display())), a);
+    assert_eq!(run("open ~/b.txt"), b);
+    assert_eq!(run("w src/c.txt").0, project.join("src/c.txt"));
+    assert_eq!(run("w ~/d.txt").0, home.join("d.txt"));
+    assert!(project.join("src/c.txt").is_file() && home.join("d.txt").is_file());
+}
+
+#[test]
 fn the_save_message_leaves_out_the_project_and_home_folders() {
     let dir = TempDir::new("save-message");
     let (home, project) = (dir.path().join("home"), dir.path().join("home/project"));
