@@ -15,7 +15,7 @@ test('public pages use the project domain and keep both registry hosts configure
     const routes = JSON.parse(read('wrangler.jsonc')).routes;
     for (const host of ['zeile.nheer.com','zeile.nheer.io'])
         assert.ok(routes.some(r => r.custom_domain && r.pattern === host));
-    for (const path of ['', 'watch/', 'gallery/', 'docs/', 'docs/v1.2.0/api/']) {
+    for (const path of ['', 'watch/', 'gallery/', 'changelog/', 'docs/', 'docs/v1.2.0/api/']) {
         const html = read('public/'+path+'index.html');
         assert.ok(html.includes('<link rel="canonical" href="https://zeile.nheer.io/'+path+'">'), path);
         assert.equal(html.includes('src="/metrics.js"'), path === '');
@@ -63,6 +63,23 @@ test('every release has a self-contained index with valid fragments and local im
     for (const file of readdirSync(new URL('../../docs/',import.meta.url)).filter(f => f.endsWith('.md'))) {
         assert(root.includes(base+file.slice(0,-3)+'/'),file);
     }
+});
+
+test('the changelog lists every release and leaves install steps to the download page', () => {
+    const page = new JSDOM(read('public/changelog/index.html')).window.document;
+    const tags = readdirSync(new URL('../public/docs/',import.meta.url)).filter(s => /^v\d/.test(s));
+    for (const tag of tags) assert(page.getElementById(tag), tag);
+    const notes = readdirSync(new URL('../../docs/releases/',import.meta.url)).map(f => f.slice(0,-3));
+    const entries = [...page.querySelectorAll('article')];
+    assert.deepEqual(entries.map(e => e.id).sort(), notes.sort());
+    assert.equal('/docs/'+entries[0].id+'/', base);
+    for (const entry of entries) {
+        assert(entry.querySelector('h2').textContent && entry.querySelector('.lead p'), entry.id);
+        assert(entry.querySelector('.notes h3'), entry.id);
+        assert.match(entry.querySelector('time').dateTime, /^\d{4}-\d\d-\d\d$/);
+        assert.doesNotMatch(entry.textContent, /Install or upgrade|SHA256SUMS/);
+    }
+    assert(read('public/index.html').includes('href="/changelog/#'+entries[0].id+'"'));
 });
 
 test('the first published reference, shortcuts and lesson downloads stay reachable', () => {

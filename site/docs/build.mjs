@@ -7,6 +7,7 @@ import {fileURLToPath} from 'node:url';
 import GithubSlugger from 'github-slugger';
 import {JSDOM} from 'jsdom';
 import {marked} from 'marked';
+import {changelog, changes} from './changelog.mjs';
 import {examples, reference} from './reference.mjs';
 import {gzipSync, gunzipSync} from 'node:zlib';
 
@@ -87,6 +88,7 @@ const versions = [stable, ...tags].map(tag => {
 });
 rmSync('site/public/docs', {recursive:true, force:true});
 for (const version of versions) build(version);
+write('/changelog/', changelog({tags:versions.map(v => v.tag), read, git, esc, header, footer, repo, site}));
 write('/docs/sitemap.xml', '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
     sitemap.map(path => `  <url><loc>${site}${path}</loc></url>`).join('\n') + '\n</urlset>\n');
 console.log(`Built ${versions.length} editions, ${versions[0].guides.size} current guides, ${data.api.length} API entries and ${data.keymaps.length} keymaps.`);
@@ -208,7 +210,7 @@ ${toc ? '<details open><summary>On this page</summary><nav aria-label="On this p
 ${current ? '' : `<div class="archive">Archived for ${tag}. <a href="/docs/">Read the latest docs</a></div>`}
 <div class="crumbs">${link('','Docs')} / ${esc(kind)} ${source ? `<a href="${blob}${source}">Source ↗</a>` : ''}</div>
 ${root.outerHTML}
-<div class="endlinks">${link('','Docs home')}<a href="${repo}/releases/tag/${tag}">Release notes ↗</a></div>
+<div class="endlinks">${link('','Docs home')}<a href="/changelog/#${changes[tag].title ? tag : 'earlier'}">What changed in ${tag}</a></div>
 </div></main>${footer}</body></html>`;
         write(url,html);
         if (current && !path) write('/docs/',html);
