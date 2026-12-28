@@ -77,6 +77,9 @@ pub(crate) fn rule_words(rule: &StyleRule) -> String {
             words.push_str(&format!(" {}={value}", prop.id()));
         }
     }
+    for name in &rule.clear {
+        words.push_str(&format!(" {name}=null"));
+    }
     words
 }
 
@@ -97,8 +100,11 @@ pub(crate) fn sheet_words(sheet: &StyleSheet) -> impl Iterator<Item = String> {
         .chain(sheet.rules.iter().map(rule_words))
 }
 
+/// The value that takes a property back.
+pub(crate) const TAKE_BACK: &str = "null";
+
 /// Builds a rule from the names a client wrote. Without properties it takes back what the
-/// client set for that part and state.
+/// client set for that part and state, and [`TAKE_BACK`] as a value does so for one property.
 pub(crate) fn rule_from<'a>(
     part: &str,
     state: &str,
@@ -122,7 +128,11 @@ pub(crate) fn rule_from<'a>(
         if value.trim().is_empty() {
             return Err(format!("`{name}` needs a value"));
         }
-        rule.set(prop, Some(&value)).map_err(|e| e.to_string())?;
+        if value.trim() == TAKE_BACK {
+            rule.take_back(prop);
+        } else {
+            rule.set(prop, Some(&value)).map_err(|e| e.to_string())?;
+        }
     }
     rule.validate().map_err(|e| e.to_string())?;
     Ok(rule)
@@ -412,6 +422,9 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{ editor.Plu
         let props = [("shape", "bar".to_owned()), ("width", "3".to_owned())];
         let rule = rule_from("editor.caret", "insert", props).unwrap();
         assert_eq!(rule_words(&rule), "editor.caret:insert width=3 shape=bar");
+        let props = [("width", "null".to_owned()), ("shape", "bar".to_owned())];
+        let rule = rule_from("editor.caret", "", props).unwrap();
+        assert_eq!(rule_words(&rule), "editor.caret shape=bar width=null");
         for (part, state, prop, value, hint) in [
             ("nowhere", "", "bg", "#000000", "no part `nowhere`"),
             ("editor.caret", "hover", "bg", "#000000", "choose one of"),

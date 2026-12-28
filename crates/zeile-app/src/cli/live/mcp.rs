@@ -24,7 +24,8 @@ use zeile_protocol::live::{
 use zeile_protocol::{Action, StyleSheet};
 use zeile_services::live::{Line, LineReader, LiveClientError, MAX_LIVE_CLIENT_NAME};
 
-use crate::styles::rule_from;
+use crate::live::check_look_setting;
+use crate::styles::{TAKE_BACK, rule_from};
 
 use super::picture::{self, Studio};
 use super::{
@@ -473,28 +474,33 @@ struct StyleArguments {
 
 impl StyleArguments {
     fn sheet(&self) -> Result<StyleSheet, String> {
-        // A property with `null` is one the agent leaves alone.
+        // `null` takes a property back, as at the prompt.
         let word = |value: &Value| match value {
-            Value::Null => None,
-            Value::String(text) => Some(text.clone()),
-            other => Some(other.to_string()),
+            Value::Null => TAKE_BACK.to_owned(),
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
         };
         let tokens = self.tokens.iter().map(|(name, color)| {
             let name = name.strip_prefix('$').unwrap_or(name);
             (name.to_owned(), color.clone().unwrap_or_default())
         });
         let rules = self.rules.iter().map(|rule| {
-            let text = |name: &str| rule.get(name).and_then(word).unwrap_or_default();
+            let text = |name: &str| {
+                let value = rule.get(name).filter(|value| !value.is_null());
+                value.map(word).unwrap_or_default()
+            };
             let props = rule
                 .iter()
                 .filter(|(name, _)| !matches!(name.as_str(), "part" | "state"))
-                .filter_map(|(name, value)| Some((name.as_str(), word(value)?)));
+                .map(|(name, value)| (name.as_str(), word(value)));
             rule_from(&text("part"), &text("state"), props)
         });
-        Ok(StyleSheet {
+        let sheet = StyleSheet {
             tokens: tokens.collect(),
             rules: rules.collect::<Result<_, _>>()?,
-        })
+        };
+        sheet.validate_patch().map_err(|e| e.to_string())?;
+        Ok(sheet)
     }
 }
 
@@ -573,6 +579,9 @@ fn request(tool: &str, arguments: Value) -> Result<LiveRequest, String> {
         "zeile_style" => {
             let style: StyleArguments = read(arguments)?;
             let sheet = style.sheet()?;
+            for id in style.settings.keys() {
+                check_look_setting(id)?;
+            }
             if style.settings.is_empty() && sheet.is_empty() {
                 return Err("wrong arguments: give settings, tokens or rules".into());
             }
@@ -752,9 +761,10 @@ fn tools() -> Vec<Value> {
             "Change how the window looks for this session. `settings` such as \
              {\"theme\": \"tokyo-night\", \"font_size\": 16}, where zeile_api with `setting` and \
              a word lists them. `tokens` change a colour everywhere. `rules` restyle one part, \
-             like CSS; zeile_api with `style` lists parts, states and properties. `null`, or a \
-             rule with only its part and state, restores what the person has. One mistake \
-             refuses the whole call. zeile_look without a name lists your style.",
+             like CSS; zeile_api with `style` lists parts, states and properties. `null` for a \
+             setting, a token or one property restores what the person has. A rule with only \
+             its part and state does so for all of its properties. One mistake refuses the \
+             whole call. zeile_look without a name lists your style.",
             (
                 json!({
                     "settings": {
@@ -771,7 +781,8 @@ fn tools() -> Vec<Value> {
                     "rules": {
                         "type": "array",
                         "description": "For example {\"part\": \"editor.caret\", \"state\": \
-                                        \"insert\", \"shape\": \"bar\", \"width\": 3}.",
+                                        \"insert\", \"shape\": \"bar\", \"width\": 3}. A \
+                                        property with null is taken back.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -882,6 +893,8 @@ mod tests {
             "rules": [
                 {"part": "editor.caret", "state": "insert", "shape": "bar", "width": 3, "bg": null},
                 {"part": "status"},
+                {"part": "status", "state": null, "bg": "#112233", "height": null},
+                {"part": "tabs", "height": null},
             ],
         })) else {
             panic!("refused");
@@ -893,7 +906,16 @@ mod tests {
             (sheet.rules[0].width, sheet.rules[0].shape.as_str()),
             (3, "bar")
         );
+        assert_eq!(sheet.rules[0].clear, ["bg"]);
         assert!(sheet.rules[1].is_empty(), "taken back");
+        assert_eq!(
+            (sheet.rules[2].bg.as_str(), &sheet.rules[2].clear[..]),
+            ("#112233", &["height".to_owned()][..])
+        );
+        assert!(
+            !sheet.rules[3].is_empty(),
+            "one property is not the whole part"
+        );
         for (arguments, hint) in [
             (json!({}), "settings, tokens or rules"),
             (
@@ -908,6 +930,12 @@ mod tests {
                 json!({"rules": [{"part": "status", "height": "tall"}]}),
                 "whole number",
             ),
+            (
+                json!({"rules": [{"part": "status", "colour": null}]}),
+                "has: fg, bg",
+            ),
+            (json!({"tokens": {"bad-name": null}}), "no token name"),
+            (json!({"settings": {"font_sise": 16}}), "`font_size`"),
             (json!({"sheet": {}}), "unknown field"),
         ] {
             let e = style(arguments).unwrap_err();

@@ -13,7 +13,7 @@ zeile live style editor.caret:insert shape=bar width=3
 zeile live style '$accent' '#ff8800'
 ```
 
-Zeile asks you before the first change. Undo a change with **Undo** in the bar at the bottom. **Keep** writes your changes to `config.mr`.
+Zeile asks you before the first change. Take back one property with `null`, as in `zeile live style editor.caret:insert width=null`. Undo a change with **Undo** in the bar at the bottom. **Keep** writes your changes to `config.mr`.
 
 ## Write it in config.mr
 
@@ -55,7 +55,7 @@ A rule names a part and only what changes. Everything else stays as it is.
 
 `inactive` means that another window in the split has the keyboard.
 
-If you name a part, a state or a property that does not exist, Zeile refuses the change and says which names fit.
+If you name a part, a state or a property that does not exist, Zeile refuses the change and says which names fit. For a part it names the closest ones.
 
 ## Colours
 

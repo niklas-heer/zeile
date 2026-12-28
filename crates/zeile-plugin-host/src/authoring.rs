@@ -121,7 +121,7 @@ use morrow::{
     Analysis, CompileOptions, Diagnostic, FuzzOptions, Program, Severity, SourceSet, Span, Trap,
     compile_with_sources,
 };
-use zeile_core::CommandId;
+use zeile_core::Keymap;
 use zeile_protocol::{
     CapabilitySummary, CompiledModule, Extensions, HostCodec, ModuleProvider, NoModules,
     PLUGIN_EXPORTS, PluginEvent, PluginView, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, StateEnvelope,
@@ -129,6 +129,7 @@ use zeile_protocol::{
 };
 
 use crate::bridge::{HostDataProvider, HostSnapshot, PluginBrokerPolicy, QueuedWrite, WriteAccess};
+use crate::overrides::{KeyReview, advised_command, review_keys};
 use crate::runner::{ExecutionSession, PluginLimits, RunOutput};
 
 /// Largest source [`check_source`] compiles, in bytes.
@@ -242,10 +243,32 @@ pub fn check_source_with_modules(
     run_tests: bool,
     modules: &dyn ModuleProvider,
 ) -> AuthoringReport {
+    check_source_over(source, run_tests, modules, KeysOver::Anyone)
+}
+
+/// Which keymap the `keys` of a plugin are tried on.
+#[derive(Clone, Copy, Debug)]
+pub enum KeysOver<'a> {
+    /// The plugin is for whoever installs it. Keys that no keymap takes are an error, and
+    /// those that only some take a warning.
+    Anyone,
+    /// The same, and keys that the keymap of this person does not take are an error.
+    Person(&'a Keymap),
+    /// Not here: the editor lays them on what is there when the module runs, and says so.
+    Running,
+}
+
+/// [`check_source_with_modules`] with a say in what the `keys` of the plugin are tried on.
+pub fn check_source_over(
+    source: &str,
+    run_tests: bool,
+    modules: &dyn ModuleProvider,
+    keys: KeysOver<'_>,
+) -> AuthoringReport {
     // A compiler bug must not take the editor down while the user is mid-edit.
-    catch_unwind(AssertUnwindSafe(|| check(source, run_tests, modules))).unwrap_or_else(|_| {
-        failure("internal error: the Morrow toolchain panicked while checking this source")
-    })
+    catch_unwind(AssertUnwindSafe(|| check(source, run_tests, modules, keys))).unwrap_or_else(
+        |_| failure("internal error: the Morrow toolchain panicked while checking this source"),
+    )
 }
 
 fn failure(text: &str) -> AuthoringReport {
@@ -273,8 +296,13 @@ fn note(text: impl Into<String>, error: bool) -> AuthoringMessage {
     }
 }
 
-fn check(source: &str, run_tests: bool, modules: &dyn ModuleProvider) -> AuthoringReport {
-    check_and_compile(source, run_tests, modules).0
+fn check(
+    source: &str,
+    run_tests: bool,
+    modules: &dyn ModuleProvider,
+    keys: KeysOver<'_>,
+) -> AuthoringReport {
+    check_and_compile(source, run_tests, modules, keys).0
 }
 
 /// [`check_source_with_modules`], also handing back the compiled program, `test` blocks
@@ -283,6 +311,7 @@ pub(crate) fn check_and_compile(
     source: &str,
     run_tests: bool,
     modules: &dyn ModuleProvider,
+    keys: KeysOver<'_>,
 ) -> (AuthoringReport, Option<(Arc<Program>, SourceSet)>) {
     if source.len() > MAX_AUTHORING_SOURCE_BYTES {
         let report = failure(&format!(
@@ -368,7 +397,7 @@ pub(crate) fn check_and_compile(
         };
         let summary = contract_messages(program, extensions.as_ref(), &mut report.messages);
         if let Some(extensions) = &extensions {
-            check_advice_targets(extensions, &mut report.messages);
+            check_overrides(extensions, keys, &mut report.messages);
         }
         if run_tests && !has_errors(&report) {
             tests_skipped = run_inline_tests(program, &analysis, source, &mut report);
@@ -496,19 +525,35 @@ fn contract_messages(
     summary
 }
 
-/// Report advice entries targeting unknown or sealed built-in commands.
-fn check_advice_targets(extensions: &Extensions, messages: &mut Vec<AuthoringMessage>) {
+/// Report keys and advice that the editor would not put in force.
+fn check_overrides(
+    extensions: &Extensions,
+    keys: KeysOver<'_>,
+    messages: &mut Vec<AuthoringMessage>,
+) {
+    let keys = match keys {
+        KeysOver::Anyone => review_keys(extensions, None),
+        KeysOver::Person(keymap) => review_keys(extensions, Some(keymap)),
+        KeysOver::Running => KeyReview::default(),
+    };
+    for why in keys.refused {
+        messages.push(note(
+            format!("Zeile would use none of the `keys`, because of {why}"),
+            true,
+        ));
+    }
+    for why in keys.elsewhere {
+        messages.push(AuthoringMessage {
+            kind: MessageKind::Warning,
+            ..note(
+                format!("warning keys: Zeile would use none of them in these keymaps: {why}"),
+                false,
+            )
+        });
+    }
     for advice in &extensions.advice {
-        match CommandId::from_name(&advice.command) {
-            None => messages.push(note(
-                format!("advice targets unknown command `{}`", advice.command),
-                true,
-            )),
-            Some(cmd) if cmd.is_sealed() => messages.push(note(
-                format!("advice cannot change sealed command `{}`", advice.command),
-                true,
-            )),
-            Some(_) => {}
+        if let Err(why) = advised_command(advice) {
+            messages.push(note(format!("advice: {why}"), true));
         }
     }
 }

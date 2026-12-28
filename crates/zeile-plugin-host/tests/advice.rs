@@ -6,7 +6,10 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use common::{TempDir, snapshot, supervisor};
-use zeile_plugin_host::authoring::{PreviewSession, check_source};
+use zeile_core::{Keymap, KeymapPreset};
+use zeile_plugin_host::authoring::{
+    AuthoringMessage, KeysOver, MessageKind, PreviewSession, check_source, check_source_over,
+};
 use zeile_plugin_host::{
     ADVICE_FAULT_LIMIT, ADVICE_FUEL, ADVICE_WALL, AdviceLimits, ApprovalStatus, CapabilityLockfile,
     LiveCommit, PluginBrokerPolicy, PluginStatus, PluginSupervisor, PolicyViolation, QueuedWrite,
@@ -651,8 +654,17 @@ fn authoring_reports_declared_capabilities_and_unknown_or_sealed_advice() {
     assert!(!report.ok, "{report:#?}");
     assert!(
         report.messages.iter().any(|m| m.error
-            && m.text.contains("unknown command")
+            && m.text.contains("There is no command")
             && m.text.contains("totally_unknown_cmd")),
+        "{report:#?}"
+    );
+
+    // So is one with an argument, although a key may run it.
+    let argument = ADVICE_SRC.replace("delete_line", "open_plugin_buffer:files");
+    let report = check_source(&argument, false);
+    let told = |m: &AuthoringMessage| m.error && m.text.contains("open_plugin_buffer:files");
+    assert!(
+        !report.ok && report.messages.iter().any(told),
         "{report:#?}"
     );
 
@@ -871,4 +883,42 @@ fn adding_one_more_advice_entry_asks_for_approval_and_shows_in_impact() {
         added.externs,
         BTreeSet::from(["advice:before:move_down".to_owned()])
     );
+}
+
+#[test]
+fn a_check_refuses_keys_that_the_editor_would_not_use() {
+    let with = |key: &str, value: &str| {
+        ADVICE_SRC.replace(r#""g a""#, &format!(r#"{key:?}: {value:?}, "g a""#))
+    };
+    assert_ne!(with("g x", "move_down"), ADVICE_SRC, "the source has keys");
+    assert!(check_source(&with("g x", "move_down"), false).ok);
+    for (key, value, hint) in [
+        ("esc", "move_down", "Choose another key"),
+        ("u", "move_down", "always works"),
+        ("C-nonsense", "move_down", "Write keys as in"),
+        ("g x", "nonsense", "api bind"),
+    ] {
+        let report = check_source(&with(key, value), false);
+        assert!(!report.ok, "{key} {value}: {report:#?}");
+        let errors: Vec<_> = report.messages.iter().filter(|m| m.error).collect();
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(errors[0].text.contains(hint), "{}", errors[0].text);
+        assert!(errors[0].text.contains(key), "{}", errors[0].text);
+    }
+
+    // Only some keymaps save with it: an error for who has one of those, or else a warning.
+    let saves = with("insert:C-s", "move_down");
+    let warned = |m: &AuthoringMessage| m.kind == MessageKind::Warning && m.text.contains("C-s");
+    let report = check_source(&saves, false);
+    assert!(
+        report.ok && report.messages.iter().any(warned),
+        "{report:#?}"
+    );
+    assert!(report.summary.contains("1 warning"), "{}", report.summary);
+    for (home, ok) in [(KeymapPreset::Helix, true), (KeymapPreset::VsCode, false)] {
+        let keymap = Keymap::for_preset(home);
+        let keys = KeysOver::Person(&keymap);
+        let report = check_source_over(&saves, false, &zeile_protocol::NoModules, keys);
+        assert_eq!(report.ok, ok, "{home}: {report:#?}");
+    }
 }

@@ -555,6 +555,10 @@ fn parts_and_colours_are_restyled_and_taken_back() {
     ] {
         assert!(out.contains(line), "{out}");
     }
+    cli(&env, &["style", "status", "height=30", "gap=4"]);
+    cli(&env, &["style", "status", "height=null", "bg=null"]);
+    let (_, out, _) = cli(&env, &["status"]);
+    assert!(out.contains("style status gap=4\n"), "{out}");
     cli(&env, &["style", "status", "null"]);
     cli(&env, &["style", "$accent", "null"]);
     let (_, out, _) = cli(&env, &["status"]);
@@ -571,6 +575,19 @@ fn parts_and_colours_are_restyled_and_taken_back() {
         (&["style", "status", "red"], "PROPERTY=VALUE"),
         (&["style", "$accent", "#ff8800", "x"], "one colour"),
         (&["style", "status"], "style"),
+        (
+            &["style", "nonexistent", "height=30"],
+            "zeile live api style",
+        ),
+        (&["style", "statusbar", "height=30"], "`status`"),
+        (&["style", "nonexistent", "null"], "zeile live api style"),
+        (&["style", "nonexistent", "5"], "zeile live api style"),
+        (&["style", "font_sise", "18"], "`font_size`"),
+        (&["style", "agent_command", "x"], "only change how"),
+        (&["style", "$bad-name", "#ff8800"], "no token name"),
+        (&["style", "$bad-name", "null"], "no token name"),
+        (&["style", "$mine", "orange"], "#RRGGBB"),
+        (&["style", "status", "colour=null"], "has: fg, bg"),
     ] {
         let (code, _, err) = cli(&env, args);
         assert_eq!(code, USAGE, "{args:?}");
@@ -586,6 +603,10 @@ fn parts_and_colours_are_restyled_and_taken_back() {
     );
     let (_, out, _) = cli(&env, &["api", "style", "editor.caret:insert"]);
     assert!(out.starts_with("editor.caret"), "{out}");
+    let (_, help, _) = cli(&env, &["help"]);
+    assert!(help.contains("api bind [WORD]"), "{help}");
+    let (_, out, _) = cli(&env, &["api", "bind", "save"]);
+    assert!(out.contains("(sealed)"), "{out}");
     let (_, out, _) = cli(&env, &["api", "style", "zzz"]);
     assert!(out.contains("These exist: "), "{out}");
 }

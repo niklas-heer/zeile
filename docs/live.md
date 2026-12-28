@@ -188,7 +188,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Edit code** | Opens the code of a module in a tab, so that you can [change it yourself](#edit-the-code-yourself). | `:live edit todos` |
 | **Pause** | Hides and stops all live modules, look changes and keys, and refuses new ones. Your files are not affected. | `:live pause` |
 | **Resume** | Brings them back. | `:live resume` |
-| **Keep** | Turns live modules into plugins after you approve them. Nothing is written to your plugins folder before that. If only the look changed, it writes that to `config.mr`. | `:live keep` |
+| **Keep** | Turns live modules into plugins after you approve them. Nothing is written to your plugins folder before that. If only the look changed, it writes that to `config.mr`, and if only keys changed, it writes those. | `:live keep` |
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
 | **Keep the keys** | Writes the keys a client bound to `keybindings` in `config.mr`. A key that does not work now, or would not do the same from there, is left out, and Zeile names it. Click a change of keys in the bar to find this button. | `:live keep keys` |
 | **End** | Stops the agents, disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
@@ -215,7 +215,7 @@ zeile> :bind insert:C-j move_down
 zeile> :bind C-y null
 ```
 
-A key counts in normal mode unless you put `insert:` or `select:` in front. The command is one you could write in `keybindings`, or `MODULE:COMMAND` for a command of a live module. `null` gives the key back. `:api bind` followed by a word searches the commands.
+A key counts in normal mode unless you put `insert:` or `select:` in front. The command is one you could write in `keybindings`, or `MODULE:COMMAND` for a command of a live module. `null` gives the key back. `:api bind` followed by a word searches the commands and says which ones are sealed.
 
 A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. The shortcuts for copy, cut and paste count too. Your yes holds until you undo the change or end the session. If you hand the work to another agent, the keys go.
 
@@ -306,7 +306,7 @@ zeile live style status height=30 'bg=$accent/20'
 zeile live style '$accent' '#ff8800'
 ```
 
-The part comes first, with a state behind the colon if you want only that one. `$accent` is the accent colour of your theme, and `$accent/20` is the same at 20 % opacity. `null` takes a part or a colour back: `zeile live style status null`. `zeile live api style` lists every part with its states and what you can change, and `zeile live look` shows what this client restyled. If one part of a request is wrong, nothing changes and the answer says what to fix.
+The part comes first, with a state behind the colon if you want only that one. `$accent` is the accent colour of your theme, and `$accent/20` is the same at 20 % opacity. `null` takes something back: one property with `zeile live style status height=null`, everything you set for a part with `zeile live style status null`, or a colour with `zeile live style '$accent' null`. What you take back looks as it did without your change. `zeile live api style` lists every part with its states and what you can change, and `zeile live look` shows what this client restyled. If one part of a request is wrong, nothing changes and the answer says what to fix.
 
 Styles stack. The theme comes first, then `config.mr`, then plugins as `config.mr` lists them, then live sessions in the order they changed the look, then what you change yourself in the [Style view](inspect.md#change-how-a-part-looks). The later one wins. A rule for a state, such as `editor.caret:insert`, wins over one for the part in general.
 

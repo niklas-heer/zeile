@@ -76,7 +76,8 @@ pub struct Advice {
     /// Name of a built-in command, as in `keybindings`.
     pub command: String,
     pub kind: AdviceKind,
-    /// An action of the plugin. Its `text_arg` is the command and its `int_arg` the count.
+    /// An action of the plugin. Its `text_arg` is the command. Its `int_arg` is always 1,
+    /// because keys have no repeat counts.
     pub action: String,
 }
 record_codec!(Advice, "editor.Advice", [0 => command, 1 => kind, 2 => action]);

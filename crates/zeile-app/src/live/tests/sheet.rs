@@ -342,3 +342,72 @@ fn a_live_module_brings_its_rules_and_takes_them_along() {
     w.frame();
     assert!(w.layers().is_empty());
 }
+
+#[test]
+fn one_property_is_taken_back_alone_and_an_undo_restores_it() {
+    let mut w = Window::open("live-sheet-property");
+    let mut cfg = w.c.config.config().clone();
+    cfg.style.rules = vec![rule("status", "", "height=28")];
+    assert!(w.c.use_config(&cfg));
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.call(
+        &mut agent,
+        restyle(&[], &[rule("status", "", "height=30 gap=4")]),
+    )
+    .unwrap();
+    let back = |props: &str| restyle(&[], &[rule("status", "", props)]);
+    w.call(&mut agent, back("height=null bg=#112233")).unwrap();
+    assert_eq!(w.top(), ["status bg=#112233 gap=4"]);
+    // What the person has counts again, and no rule remembers what went.
+    let height = |w: &Window| {
+        let layers = w.c.style().layers;
+        let sheets: Vec<_> = layers.iter().map(|l| &*l.sheet).collect();
+        let (table, _) = zeile_protocol::StyleTable::resolve(&sheets, &|_| None);
+        table.get(zeile_protocol::Part::Status, None).height
+    };
+    assert_eq!(height(&w), Some(28));
+    assert_eq!(
+        w.status(&mut agent).sheet.rules,
+        [rule("status", "", "bg=#112233 gap=4")]
+    );
+    w.call(&mut agent, back("bg=null gap=null")).unwrap();
+    assert_eq!(w.top(), ["status height=28"], "only the config is left");
+    let notes: Vec<_> = w.ui().changes.iter().map(|c| c.note.clone()).collect();
+    assert_eq!(
+        notes[1..],
+        ["status bg=#112233 height=null", "status bg, gap as before",]
+    );
+    // What is not there cannot go, and that is no change.
+    w.call(&mut agent, back("gap=null")).unwrap();
+    assert_eq!(w.ui().changes.len(), 3);
+
+    for (left, tall) in [
+        ("status bg=#112233 gap=4", Some(28)),
+        ("status gap=4 height=30", Some(30)),
+    ] {
+        w.call(&mut agent, LiveRequest::Undo { name: None })
+            .unwrap();
+        assert_eq!((w.top(), height(&w)), (vec![left.to_owned()], tall));
+    }
+    w.call(&mut agent, restyle(&[], &[rule("status", "", "")]))
+        .unwrap();
+    assert_eq!(w.top(), ["status height=28"], "the whole rule still goes");
+}
+
+#[test]
+fn what_cannot_be_taken_back_is_refused() {
+    let mut w = Window::open("live-sheet-no-property");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let mut wrong = rule("status", "", "height=30");
+    wrong.clear = vec!["shape".into()];
+    for (request, hint) in [
+        (restyle(&[], &[wrong]), "`shape`"),
+        (restyle(&[("bad-name", "")], &[]), "no token name"),
+    ] {
+        let e = w.refused(&mut agent, request);
+        assert!(e.message.contains(hint), "{}", e.message);
+    }
+    assert!(w.layers().is_empty());
+    let e = w.style(&mut agent, json!({"font_sise": 20})).unwrap_err();
+    assert!(e.message.contains("`font_size`"), "{}", e.message);
+}

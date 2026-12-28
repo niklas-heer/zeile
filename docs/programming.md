@@ -188,11 +188,11 @@ pub pure fn extensions() -> editor.Extensions {
 }
 ```
 
-The value in `keys` is one of your own `commands`, or a command as in `keybindings`. A key counts in normal mode unless it starts with `insert:` or `select:`. Your keys lie over those of `config.mr` and of the plugins listed before yours. If one of them is wrong, Zeile uses none of them and tells the user why.
+The value in `keys` is one of your own `commands`, or a command as in `keybindings`. A key counts in normal mode unless it starts with `insert:` or `select:`. Your keys lie over those of `config.mr` and of the plugins listed before yours. If one of them is wrong, Zeile uses none of them and tells the user why. `zeile plugin check` tells you before that.
 
-`Before` and `After` run your action next to the command. `Instead` runs it in place of the command. If several plugins declare `Instead` for one command, the last one in the `plugins` list counts. The action gets the name of the command in `text_arg` and 1 in `int_arg`. It runs however the user starts the command: with a key, from the palette, on the `:` line or with a button.
+`Before` and `After` run your action next to the command. `Instead` runs it in place of the command. If several plugins declare `Instead` for one command, the last one in the `plugins` list counts. The action gets the name of the command in `text_arg` and always 1 in `int_arg`, because Zeile has no repeat counts. It runs however the user starts the command: with a key, from the palette, on the `:` line or with a button.
 
-Call `editor.call_original()` in an `Instead` action to run the built-in command as well. It runs once, after the edits your action proposed. One undo takes back your edits and those of the command.
+Call `editor.call_original()` in an `Instead` action to run the built-in command as well. It runs once, after your function has returned and Zeile has made the edits it proposed. Put work that comes after the command into an `After` action, as in [this example](overrides.md#change-a-built-in-command). One undo takes back your edits and those of the command.
 
 The action runs while the user waits for the key press, so it gets 50,000 units of fuel and 2 milliseconds. If it fails or takes longer, Zeile drops its edits and the built-in command runs as usual. Zeile also checks all writes of the action before it makes the first one. If one is not possible, it makes none of them and runs the built-in command. Zeile switches the advice of a plugin off after three failures within five seconds. In such an action you can request a timer or `zeile.compute`, but no other work.
 

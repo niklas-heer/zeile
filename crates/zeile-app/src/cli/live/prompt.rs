@@ -41,11 +41,13 @@ Commands:
   :remove NAME                   take a module away
   :style SETTING VALUE           change a setting for this session, `null` restores it
   :style PART[:STATE] PROPERTY=VALUE...   restyle a part, such as
-                                 :style editor.caret:insert shape=bar width=3
+                                 :style editor.caret:insert shape=bar width=3;
+                                 `width=null` takes one property back, `null` alone all
   :style $NAME COLOUR            change a colour everywhere, such as :style $accent #ff8800
   :bind KEY COMMAND              give a key another meaning, `null` gives it back
   :api [WORDS]                   search the plugin interface; without words, the guide
   :api style [WORD]              parts, states and properties that :style knows
+  :api bind [WORD]               commands that a key can run and a plugin can change
   :source NAME                   source of a live module or a built-in tool
   :status                        modules, scope and overrides
   :quit                          leave (or Ctrl+D)
@@ -388,6 +390,7 @@ mod tests {
 
     #[test]
     fn the_help_covers_every_command() {
+        assert!(HELP.contains(":api bind [WORD]") && HELP.contains(":api style [WORD]"));
         for command in COMMANDS {
             assert!(
                 command == "help" || HELP.contains(&format!(":{command}")),

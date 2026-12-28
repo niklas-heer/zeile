@@ -9,6 +9,7 @@
 //! - [`prepare`](mod@prepare): compiling, starting and first rendering of a change on a worker.
 //! - [`live`]: modules a live session creates and changes while the editor runs.
 //! - [`outline`]: a plugin view as bounded text.
+//! - [`overrides`]: the keys and commands a plugin takes over.
 //! - [`config`]: pure `config.mr` evaluation with last-known-good fallback.
 //! - [`themes`]: pure standalone theme files (`~/.config/zeile/themes/*.mr`).
 //! - [`playground`]: pure expression evaluation, `editor` API discovery, and node-id jumps.
@@ -30,6 +31,7 @@ pub mod impact;
 mod kept;
 pub mod live;
 pub mod outline;
+pub mod overrides;
 pub mod playground;
 pub mod popup;
 pub mod prepare;
@@ -64,6 +66,7 @@ pub use live::{
     ROLLBACK_WINDOW, eval_live,
 };
 pub use outline::{MAX_OUTLINE_BYTES, MAX_OUTLINE_NODES, outline_view};
+pub use overrides::{advised_command, binding_command, binding_target, plugin_layer};
 pub use popup::{POPUP_FUEL, POPUP_TIME, PopupRunner};
 pub use prepare::{PrepareError, PrepareJob, Prepared, prepare};
 pub use profiling::{

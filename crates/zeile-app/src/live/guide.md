@@ -19,7 +19,7 @@ When you are done, start your last message with one short sentence: what is new 
 
 ## Only the look
 
-A colour, the caret, a height or a font size needs no module. `zeile_style` takes `settings`, `tokens` for colours that count everywhere, and `rules` for one part, such as `{"part": "editor.caret", "state": "insert", "shape": "bar", "width": 3}`. `zeile_api` with `style`, or `style` and a word, lists the parts. Name colours of the theme, such as `$accent` or `$accent/40`, where you can: they follow when the person changes the theme. A module can bring its own rules in `extensions`, as `style: editor.StyleSheet(...)`.
+A colour, the caret, a height or a font size needs no module. `zeile_style` takes `settings`, `tokens` for colours that count everywhere, and `rules` for one part, such as `{"part": "editor.caret", "state": "insert", "shape": "bar", "width": 3}`. `zeile_api` with `style`, or `style` and a word, lists the parts. Name colours of the theme, such as `$accent` or `$accent/40`, where you can: they follow when the person changes the theme. `null` takes back a colour or one property. A module can bring its own rules in `extensions`, as `style: editor.StyleSheet(...)`.
 
 ## A complete module
 

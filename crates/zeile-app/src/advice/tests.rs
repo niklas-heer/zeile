@@ -176,7 +176,7 @@ fn the_command_runs_after_the_writes_of_an_action_that_asks_for_it_and_once() {
 }
 
 #[test]
-fn the_action_knows_the_command_and_the_count() {
+fn the_action_knows_the_command_and_always_gets_one() {
     let mut e = Editor::open("advice-args", "abc");
     e.advise("told", &[advice("move_right", "Before", "told")]);
     e.keys("l");
@@ -648,4 +648,23 @@ fn one_write_that_cannot_be_made_drops_them_all() {
     assert_eq!(e.c.ws.layout().panes().len(), 2);
     let selections = &e.c.ws.active_pane().selections;
     assert_eq!(selections.primary().start().0, 6);
+}
+
+/// The example of the guide does what the text around it says.
+#[test]
+fn work_after_the_original_belongs_in_an_after_action() {
+    let guide = include_str!("../../../../docs/overrides.md");
+    let example = guide
+        .split("```morrow\n")
+        .filter_map(|block| block.split("```").next())
+        .find(|code| code.contains("call_original()"))
+        .unwrap();
+    let mut e = Editor::open("advice-guide", "one\ntwo\nthree");
+    let rest = "pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }\n\
+                pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }\n";
+    e.install("guide", &format!("import editor\n{example}\n{rest}"));
+    e.c.run_command(CommandId::DeleteLine);
+    assert_eq!(e.text(), "two\nthree");
+    let said = e.c.ws.status().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(said.contains("3 lines before, 2 after"), "{said}");
 }

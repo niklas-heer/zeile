@@ -13,11 +13,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::thread;
 use std::time::Duration;
 
-use zeile_core::{BufferId, DocumentText, LanguageId, LineIdx, Revision, Severity};
+use zeile_core::{BufferId, DocumentText, Keymap, LanguageId, LineIdx, Revision, Severity};
 use zeile_display::{DiagSeverity, InlineDiagnostic};
 use zeile_plugin_host::authoring::{
-    AuthoringReport, MAX_AUTHORING_SOURCE_BYTES, PreviewSession, PreviewStep,
-    check_source_with_modules,
+    AuthoringReport, KeysOver, MAX_AUTHORING_SOURCE_BYTES, PreviewSession, PreviewStep,
+    check_source_over,
 };
 use zeile_plugin_host::bridge::{OpenBufferInfo, PaneInfo, WorkspaceLayout};
 use zeile_plugin_host::{HostSnapshot, PluginBrokerPolicy};
@@ -63,6 +63,7 @@ fn check_and_start(
     source: &DocumentText,
     tests: bool,
     modules: Option<&std::path::Path>,
+    keymap: &Keymap,
 ) -> (AuthoringReport, Started) {
     if source.len_bytes() > MAX_AUTHORING_SOURCE_BYTES {
         let reason = "Plugin checks accept files up to 1 MiB";
@@ -75,13 +76,15 @@ fn check_and_start(
         None => &zeile_protocol::NoModules,
     };
     (
-        check_source_with_modules(&source, tests, provider),
+        check_source_over(&source, tests, provider, KeysOver::Person(keymap)),
         PreviewSession::start_with_modules(&source, provider),
     )
 }
 
 struct Request {
     modules: Option<std::path::PathBuf>,
+    /// The person's own, which the keys of the plugin would lie on.
+    keymap: Keymap,
     key: Snapshot,
     source: DocumentText,
     tests: bool,
@@ -112,8 +115,12 @@ impl Worker {
                             Err(RecvTimeoutError::Timeout) => break,
                         }
                     }
-                    let (report, preview) =
-                        check_and_start(&job.source, job.tests, job.modules.as_deref());
+                    let (report, preview) = check_and_start(
+                        &job.source,
+                        job.tests,
+                        job.modules.as_deref(),
+                        &job.keymap,
+                    );
                     if done.send((job.key, job.tests, report, preview)).is_err() {
                         break;
                     }
@@ -445,10 +452,11 @@ impl Controller {
             return;
         };
         let source = doc.text().clone();
+        let keymap = self.own_keymap(self.ws.keymap().preset()).0;
         if self.offline {
             // Scenes freeze background work: do the job here, with nothing to go stale.
             let (report, preview) =
-                check_and_start(&source, tests, self.plugins.shared_modules_dir());
+                check_and_start(&source, tests, self.plugins.shared_modules_dir(), &keymap);
             self.show_authoring_report(report);
             self.adopt_preview(key, preview);
             return;
@@ -472,6 +480,7 @@ impl Controller {
         let worker = self.authoring.worker.as_ref().unwrap();
         let job = Request {
             modules: self.plugins.shared_modules_dir().map(ToOwned::to_owned),
+            keymap,
             key,
             source,
             tests,

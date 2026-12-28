@@ -51,6 +51,26 @@ impl LiveUi {
         self.paused || !self.clients.is_empty() || !self.changes.is_empty()
     }
 
+    /// What **Keep** does now: the modules, or without any the look, or else the keys. `None`
+    /// when nothing here can be kept.
+    #[must_use]
+    pub fn to_keep(&self) -> Option<LiveCmd> {
+        let any = |fits: fn(&LiveChangeView) -> bool| {
+            let mut changes = self.changes.iter();
+            changes.any(|c| c.state == LiveChangeState::Applied && fits(c))
+        };
+        let module = if any(|c| c.of_module().is_some()) {
+            None
+        } else if any(|c| c.module.is_empty()) {
+            Some(String::new())
+        } else if any(LiveChangeView::is_keys) {
+            Some(LIVE_KEYS.to_owned())
+        } else {
+            return None;
+        };
+        Some(LiveCmd::Keep { module })
+    }
+
     /// Who last changed `module`, by plugin name.
     #[must_use]
     pub fn author(&self, module: &str) -> Option<&str> {
