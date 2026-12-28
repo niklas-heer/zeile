@@ -308,7 +308,7 @@ The part comes first, with a state behind the colon if you want only that one. `
 
 Styles stack. The theme comes first, then `config.mr`, then plugins as `config.mr` lists them, then live sessions in the order they changed the look, then what you change yourself in the [Style view](inspect.md#change-how-a-part-looks). The later one wins. A rule for a state, such as `editor.caret:insert`, wins over one for the part in general.
 
-Clients connect through a socket in a private folder that only your user account can open. It is not reachable over the network. A program that already runs as you can still ask, so check the name and the code before you allow a client. If a new client uses the name of an earlier one, the window says which modules it would take over. It also names everything you allowed them before, with the modules in brackets, such as “Already allowed: change your text (mark, notes), read your terminal (log).” A yes leaves that allowed. Code you wrote yourself stays safe: the new client has to read it before it can replace it.
+Clients connect through a socket in a private folder that only your user account can open. It is not reachable over the network. A program that already runs as you can still ask, so check the name and the code before you allow a client. If a new client uses the name of an earlier one, the window says which modules it would take over. It also names everything you allowed them before, with the modules in brackets, such as “Already allowed: change your text (mark, notes), read your terminal (log).” For keys, the brackets name the keys. A yes leaves that allowed. Code you wrote yourself stays safe: the new client has to read it before it can replace it.
 
 ## When something goes wrong
 

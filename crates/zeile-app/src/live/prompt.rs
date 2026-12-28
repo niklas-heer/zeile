@@ -19,7 +19,7 @@ use super::{keys, side_of};
 use crate::controller::Controller;
 
 /// A capability after "wants to".
-const fn wish(kind: CapabilityKind) -> &'static str {
+pub(super) const fn wish(kind: CapabilityKind) -> &'static str {
     match kind {
         CapabilityKind::ReadBuffer => "read the open file",
         CapabilityKind::ReadWorkspaceMetadata => "read file names, Git status and problems",

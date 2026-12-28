@@ -16,9 +16,9 @@ use zeile_core::{
     KeymapPreset, Mode, Severity, parse_binding,
 };
 use zeile_plugin_host::ApprovalRequest;
-use zeile_protocol::CapabilitySummary;
 use zeile_protocol::live::{LiveAnswer, LiveError, LiveErrorCode, live_plugin_name};
 use zeile_protocol::overrides::{MAX_LAYER_KEY_BYTES, MAX_LAYER_KEYS};
+use zeile_protocol::{CapabilityKind, CapabilitySummary};
 use zeile_ui_rune::{CapabilityAsk, LIVE_KEYS, LiveChangeState, LivePulseTarget};
 
 use super::work::bare;
@@ -111,6 +111,20 @@ fn agree(agreed: &mut Vec<Displaced>, lost: Vec<Displaced>) -> Vec<Displaced> {
         }
     }
     new
+}
+
+/// Adds the keys a session may take, because the person agreed, to what its client `keeps`.
+pub(super) fn add_agreed_keys(keeps: &mut Vec<(String, Vec<String>)>, agreed: &[Displaced]) {
+    if agreed.is_empty() {
+        return;
+    }
+    let keys: BTreeSet<String> = agreed.iter().map(|lost| lost.key.clone()).collect();
+    let wish = prompt::wish(CapabilityKind::BindKeys);
+    if let Some((_, whose)) = keeps.iter_mut().find(|(may, _)| may == wish) {
+        whose.extend(keys);
+    } else {
+        keeps.push((wish.to_owned(), keys.into_iter().collect()));
+    }
 }
 
 fn spoken(lost: &[Displaced]) -> Vec<String> {

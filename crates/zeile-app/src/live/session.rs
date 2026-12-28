@@ -233,11 +233,15 @@ impl Controller {
             mine.filter(|m| m.session == *id).map(|m| m.name).collect()
         });
         let modules: Vec<String> = modules.unwrap_or_default();
+        let mut keeps = self.keeps(&modules);
+        if let Some(i) = session {
+            super::keys::add_agreed_keys(&mut keeps, &sessions.list[i].allowed);
+        }
         Some(LiveGrantPrompt {
             id: knock.id,
             client: knock.client.clone(),
             code: knock.code.clone(),
-            keeps: self.keeps(&modules),
+            keeps,
             continues: modules,
         })
     }

@@ -823,6 +823,26 @@ fn a_kept_module_takes_its_answers_along() {
 }
 
 #[test]
+fn a_client_that_comes_back_shows_which_keys_it_may_take() {
+    let mut w = Window::open("keys-back");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.binds(&mut agent, &[("d", Some("move_down"))]);
+    w.say_yes();
+    w.frame();
+    drop(agent);
+    w.frame();
+    w.until("it to leave", |w| {
+        w.c.live.sessions.list.iter().all(|s| !s.is_connected())
+    });
+    let mut next = w.client();
+    next.send(hello("Agent", None)).unwrap();
+    w.until("the question", |w| w.ui().grant.is_some());
+    let keeps = w.ui().grant.clone().unwrap().keeps;
+    let keys = ("change what some keys do".to_owned(), vec!["d".to_owned()]);
+    assert_eq!(keeps, [keys]);
+}
+
+#[test]
 fn an_agent_learns_which_key_of_its_module_is_off() {
     let mut w = Window::open("keys-module-told");
     let mut agent = w.granted("Agent", INTERFACE);
