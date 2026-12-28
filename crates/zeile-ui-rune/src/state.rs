@@ -495,7 +495,10 @@ impl UiState {
         let active = pane_id == ws.active_pane_id();
         let ime = if active { ws.ime_preedit() } else { None };
         let options = ProjectionOptions {
-            insert_mode: active && ws.mode() == Mode::Insert,
+            // Editors that always type keep the bar at the end of a selection.
+            insert_mode: active
+                && (ws.mode() == Mode::Insert
+                    || (ws.mode() == Mode::Select && ws.resting_mode() == Mode::Insert)),
             char_width_px: self.metrics().char_w,
             markdown: (!active && pane.projection == ProjectionKind::MarkdownRich).then_some(
                 zeile_display::MarkdownOptions {

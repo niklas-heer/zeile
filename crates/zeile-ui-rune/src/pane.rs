@@ -869,8 +869,9 @@ pub(crate) fn text_key(pane: PaneId, row: usize) -> String {
 
 /// A clip box for monospace text scrolled `sx` points to the left. Long lines fade out at
 /// the right edge, and at the left once scrolled. `under` paints beneath the text (indent
-/// guides and the caret layer), already shifted by `sx`.
-fn hscrolled(body: El, sx: f32, under: Vec<El>) -> El {
+/// guides and a block caret) and `over` on top (a bar caret, which a selection would cover),
+/// both already shifted by `sx`.
+fn hscrolled(body: El, sx: f32, under: Vec<El>, over: Option<El>) -> El {
     row()
         .grow(1.0)
         .shrink()
@@ -881,6 +882,7 @@ fn hscrolled(body: El, sx: f32, under: Vec<El>) -> El {
         .clip_fade_x_edges(if sx > 0.0 { 14.0 } else { 0.0 }, 22.0)
         .children(under)
         .child(body.ml(-sx))
+        .children(over)
 }
 
 /// The caret's shape on a row.
@@ -891,9 +893,8 @@ enum CaretShape {
     Underline,
 }
 
-/// The caret layer: an amber block, bar, or underline under the text, glowing softly, that
-/// glides between cells when `glide` is on. The glyph inside a block caret takes `on_caret`
-/// from the composer.
+/// The caret layer: an amber block, bar, or underline, glowing softly, that glides between
+/// cells when `glide` is on. The glyph inside a block caret takes `on_caret` from the composer.
 fn caret_layer(
     t: &Theme,
     m: CodeMetrics,
@@ -1009,6 +1010,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     if prefs.indent_guides && !s.zen.get() {
         under.extend(indent_guides(t, m, &spec, meta.indent_width, sx));
     }
+    let mut over = None;
     let caret_col = caret.and_then(|_| caret_column(&spec));
     if let (Some(c), Some(col)) = (caret, caret_col) {
         let shape = if c.is_insert {
@@ -1018,7 +1020,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
         } else {
             CaretShape::Block
         };
-        under.push(caret_layer(
+        let layer = caret_layer(
             t,
             m,
             pane_id,
@@ -1026,7 +1028,12 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
             shape,
             focused,
             prefs.caret_glide,
-        ));
+        );
+        if shape == CaretShape::Bar {
+            over = Some(layer);
+        } else {
+            under.push(layer);
+        }
     }
     let mut r = row().w_full().h(m.line_h).center_y().fill(bg).clip_x();
     // Plugin gutter marks and inline chips show on the active source pane only.
@@ -1047,7 +1054,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
             plugin_lines,
         ));
     }
-    r = r.child(hscrolled(body, sx, under));
+    r = r.child(hscrolled(body, sx, under, over));
     if let Some(d) = diag {
         let tone = t.severity_color(d.severity);
         r = r.child(
@@ -1227,7 +1234,7 @@ fn generated_row(
         .fill(bg)
         .clip_x()
         .child(el().w(indent).shrink_by(0.0))
-        .child(hscrolled(body, sx, Vec::new()))
+        .child(hscrolled(body, sx, Vec::new(), None))
         .child(chevron_el);
     if caret_row
         && focused

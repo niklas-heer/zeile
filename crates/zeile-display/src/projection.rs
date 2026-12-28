@@ -66,8 +66,9 @@ pub struct BufferDecorations {
 /// Options that do not come from the buffer or pane.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProjectionOptions {
-    /// Draw bar carets at selection heads (Insert mode) instead of block
-    /// carets on the cursor grapheme.
+    /// Draw bar carets at selection heads (Insert mode, and Select mode in
+    /// editors without Normal mode) instead of block carets on the cursor
+    /// grapheme.
     pub insert_mode: bool,
     /// Width of one column, used for hanging indents.
     pub char_width_px: f32,

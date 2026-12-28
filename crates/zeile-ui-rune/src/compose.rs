@@ -190,9 +190,15 @@ pub(crate) fn compose_row(
             pad_fg = Some(theme.bg);
         }
     }
+    // The layered block caret lies under the text, so no background may cover its cell.
+    let caret_cell = row
+        .carets
+        .iter()
+        .find(|c| style.focused && !c.is_insert && layered(c.is_primary))
+        .map(|c| floor_char_boundary(text, c.byte_offset.min(len)));
     // A selection that runs over the line break shows as a selected pad cell.
     for sel in &row.selections {
-        if sel.end > len && pad_bg.is_none() {
+        if sel.end > len && pad_bg.is_none() && caret_cell != Some(len) {
             pad_bg = Some(if sel.is_primary {
                 theme.selection
             } else {
@@ -323,21 +329,12 @@ pub(crate) fn compose_row(
         }
     }
 
-    // 2b. The bracket pair at the caret: a quiet fill and a bolder weight. Skip the fill on
-    // a cell under the focused layered block caret so its background doesn't mask the caret.
-    let layered_caret_at = |pos: usize| {
-        style.focused
-            && row.carets.iter().any(|c| {
-                !c.is_insert
-                    && layered(c.is_primary)
-                    && floor_char_boundary(text, c.byte_offset.min(len)) == pos
-            })
-    };
+    // 2b. The bracket pair at the caret: a quiet fill and a bolder weight.
     for b in &row.bracket_marks {
         let (bs, be) = (clamp(b.start), clamp(b.end));
         if bs < be {
             let (s, e) = map.range(bs, be);
-            let sp = if layered_caret_at(bs) {
+            let sp = if caret_cell == Some(bs) {
                 span(s, e).weight(700.0)
             } else {
                 span(s, e).bg(theme.bracket_match, 0.0).weight(700.0)
@@ -349,16 +346,22 @@ pub(crate) fn compose_row(
     // 3. Selections.
     for sel in &row.selections {
         let (ss, se) = (clamp(sel.start), clamp(sel.end));
-        if ss < se {
-            let (s, e) = map.range(ss, se);
-            let mut sp = span(s, e);
-            sp.bg = Some(if sel.is_primary {
-                theme.selection
-            } else {
-                theme.selection_secondary
-            });
-            sp.bg_pad = 0.0;
-            spans.push(sp);
+        let parts = match caret_cell.filter(|at| (ss..se).contains(at)) {
+            Some(at) => [(ss, at), (next_char_end(text, at), se)],
+            None => [(ss, se), (se, se)],
+        };
+        for (ss, se) in parts {
+            if ss < se {
+                let (s, e) = map.range(ss, se);
+                let mut sp = span(s, e);
+                sp.bg = Some(if sel.is_primary {
+                    theme.selection
+                } else {
+                    theme.selection_secondary
+                });
+                sp.bg_pad = 0.0;
+                spans.push(sp);
+            }
         }
     }
 
@@ -683,6 +686,47 @@ mod tests {
             is_insert: false,
         };
         assert_eq!(compose_row(&r, &t, 13.0, layered).text, "fn main");
+    }
+
+    #[test]
+    fn a_selection_leaves_the_cell_of_a_layered_caret_free() {
+        let t = theme();
+        let layered = CaretStyle {
+            layer: true,
+            ..FOCUSED
+        };
+        let mut r = row("fn main");
+        r.carets.push(RowCaret {
+            byte_offset: 3,
+            is_primary: true,
+            is_insert: false,
+        });
+        let selected = |r: &RowSpec, style| {
+            let c = compose_row(r, &t, 13.0, style);
+            let cells: Vec<_> = c
+                .spans
+                .iter()
+                .filter(|s| s.bg == Some(t.selection))
+                .map(|s| (s.start, s.end))
+                .collect();
+            (cells, c.text)
+        };
+        let select = |start, end| RowSelection {
+            start,
+            end,
+            is_primary: true,
+        };
+        r.selections = vec![select(1, 4)];
+        assert_eq!(selected(&r, layered).0, [(1, 3)]);
+        r.selections = vec![select(3, 6)];
+        assert_eq!(selected(&r, layered).0, [(4, 6)]);
+        r.selections = vec![select(0, 7)];
+        assert_eq!(selected(&r, layered).0, [(0, 3), (4, 7)]);
+        assert_eq!(selected(&r, FOCUSED).0, [(0, 7)]);
+        // On the line break the caret takes the place of the selected pad cell.
+        r.carets[0].byte_offset = 7;
+        r.selections = vec![select(0, 8)];
+        assert_eq!(selected(&r, layered), (vec![(0, 7)], "fn main".to_owned()));
     }
 
     #[test]
