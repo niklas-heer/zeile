@@ -73,16 +73,24 @@ pub(super) fn rows(s: &UiState) -> Vec<Line> {
     let mut names: Vec<Rc<str>> = THEME_TOKENS.iter().map(|name| Rc::from(*name)).collect();
     names.extend(added(s).iter().map(|name| Rc::from(name.as_str())));
     // One that was just taken back stays while its editor is open.
-    if let Some(Slot::Token(open)) = &*s.inspect.style.open.borrow()
+    let open = match &*s.inspect.style.open.borrow() {
+        Some(Slot::Token(open)) => Some(open.clone()),
+        _ => None,
+    };
+    if let Some(open) = &open
         && !names.contains(open)
     {
         names.push(open.clone());
     }
+    // One found by its value stays while that value changes under the search.
+    let by_value = !names.iter().any(|known| known.contains(name));
     let known = names.iter().any(|known| **known == *name);
     let colours = colours(s);
     names.retain(|known| {
         let value = colours.get(known).map(|c| c.to_string());
-        known.contains(name) || value.is_some_and(|value| value.contains(name))
+        known.contains(name)
+            || (by_value && open.as_ref() == Some(known))
+            || value.is_some_and(|value| value.contains(name))
     });
     let mut rows: Vec<Line> = names.into_iter().map(Line::Token).collect();
     let good = |name: &str| {

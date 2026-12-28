@@ -980,3 +980,22 @@ fn what_the_keyboard_reaches_is_in_sight_in_a_small_window() {
         "{reached:?}"
     );
 }
+
+#[test]
+fn a_colour_found_by_its_value_stays_while_the_value_changes() {
+    let mut rt = styling();
+    host_mut(&mut rt).set_style(vec![StyleLayer {
+        owner: StyleOwner::Config,
+        sheet: Arc::new(StyleSheet {
+            tokens: [("brand".to_owned(), "#123456".to_owned())].into(),
+            ..StyleSheet::default()
+        }),
+    }]);
+    press(&mut rt, Key::Text("c".into()));
+    type_in(&mut rt, "#123456");
+    press(&mut rt, Key::Enter);
+    clear_field(&mut rt);
+    type_in(&mut rt, "#ff8800");
+    press(&mut rt, Key::Enter);
+    assert_eq!(edits(&rt).last(), Some(&token("brand", "#ff8800")));
+}
