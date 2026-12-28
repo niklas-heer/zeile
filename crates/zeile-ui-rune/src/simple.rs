@@ -73,6 +73,7 @@ pub struct SimpleHost {
     pane_replacement: Option<String>,
     live: Option<LiveUi>,
     live_ask: bool,
+    paste_request: Option<CommandId>,
     typed: usize,
     live_layouts: Vec<(u64, Vec<LiveModuleLayout>)>,
 }
@@ -926,8 +927,33 @@ impl EditorHost for SimpleHost {
 
     fn handle_key(&mut self, key: KeyInput) -> bool {
         let out = self.ws.handle_key(key);
+        if let CommandOutcome::Host(req) = &out
+            && matches!(req.command, CommandId::PasteAfter | CommandId::PasteBefore)
+        {
+            self.paste_request = Some(req.command.clone());
+        }
         self.version += 1;
         !matches!(out, CommandOutcome::Unhandled)
+    }
+
+    fn use_system_clipboard(&mut self) {
+        self.ws.use_system_clipboard();
+    }
+
+    fn take_clipboard_copy(&mut self) -> Option<String> {
+        self.ws.take_clipboard_copy()
+    }
+
+    fn take_paste_request(&mut self) -> Option<CommandId> {
+        self.paste_request.take()
+    }
+
+    fn paste(&mut self, command: Option<CommandId>, text: Option<&str>) {
+        match command {
+            Some(command) => self.ws.paste_clipboard(command, text),
+            None => self.ws.paste_clipboard_at_caret(text),
+        };
+        self.version += 1;
     }
 
     fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
@@ -945,6 +971,10 @@ impl EditorHost for SimpleHost {
         if free && self.ws.mode() == Mode::Insert && !text.is_empty() {
             self.ws
                 .execute_command(CommandId::InsertText(text.to_owned()));
+        } else if free && self.ws.mode() == Mode::CommandLine {
+            for c in text.chars() {
+                self.ws.handle_key(KeyInput::char(c));
+            }
         }
         self.version += 1;
     }

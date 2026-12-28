@@ -363,6 +363,8 @@ pub struct Controller {
     /// survive restarts, and cleared when `config.mr` is reloaded.
     pub(crate) chosen_theme: Option<String>,
     pub(crate) shortcuts_requested: bool,
+    /// A paste that waits for the system clipboard.
+    paste_request: Option<CommandId>,
     pub(crate) chosen_keymap: Option<KeymapPreset>,
     /// The cursor line the outline last rendered for.
     outline_cursor: Option<(BufferId, usize)>,
@@ -545,6 +547,7 @@ impl Controller {
             last_session: None,
             chosen_theme: None,
             shortcuts_requested: false,
+            paste_request: None,
             chosen_keymap: None,
             outline_cursor: None,
             offline: false,
@@ -2302,6 +2305,9 @@ impl Controller {
             return;
         }
         match &req.command {
+            CommandId::PasteAfter | CommandId::PasteBefore => {
+                self.paste_request = Some(req.command.clone());
+            }
             CommandId::Save => self.save_live_tab(req.buffer_id, false),
             CommandId::SaveAll => {
                 // The files were written first, and saving the tabs has news of its own.
@@ -2604,7 +2610,11 @@ impl Controller {
     pub(crate) fn reset_workspace_state(&mut self) {
         let preset = self.ws.keymap().preset();
         self.workspace_epoch += 1;
+        let clipboard = self.ws.has_system_clipboard();
         self.ws = Workspace::new();
+        if clipboard {
+            self.ws.use_system_clipboard();
+        }
         self.live_notes = Default::default();
         self.live.forget_tabs();
         self.extensions = Default::default();
@@ -3584,6 +3594,39 @@ impl EditorHost for Controller {
         self.sync_start_page();
         self.bump();
         used
+    }
+
+    fn use_system_clipboard(&mut self) {
+        self.ws.use_system_clipboard();
+    }
+
+    fn take_clipboard_copy(&mut self) -> Option<String> {
+        self.ws.take_clipboard_copy()
+    }
+
+    fn take_paste_request(&mut self) -> Option<CommandId> {
+        self.paste_request.take()
+    }
+
+    fn paste(&mut self, command: Option<CommandId>, text: Option<&str>) {
+        self.note_input();
+        let out = match command {
+            Some(command) => self.ws.paste_clipboard(command, text),
+            None => self.ws.paste_clipboard_at_caret(text),
+        };
+        self.handle_outcome(out);
+        self.note_focus();
+        self.sync();
+        self.refresh_inspector();
+        self.sync_start_page();
+        self.bump();
+    }
+
+    fn field_takes_text(&self) -> bool {
+        self.overlay_takes_text()
+            || (self.overlay.is_none()
+                && ((self.studio.drawer.visible && self.studio.drawer.focused)
+                    || self.ws.mode() == Mode::CommandLine))
     }
 
     fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {

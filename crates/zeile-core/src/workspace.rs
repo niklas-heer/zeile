@@ -1163,6 +1163,10 @@ pub struct Workspace {
     pub(crate) command_line: Option<CommandLineState>,
     pub(crate) yank_register: Vec<String>,
     pub(crate) yank_kind: RegisterKind,
+    /// The host owns a system clipboard: paste commands go through it.
+    pub(crate) system_clipboard: bool,
+    /// The register changed since the host last copied it out.
+    pub(crate) register_changed: bool,
     /// True when the last command was a kill (`C-k`), so the next kill in
     /// the Emacs home appends to the register instead of replacing it.
     pub(crate) last_was_kill: bool,
@@ -1209,6 +1213,8 @@ impl Workspace {
             command_line: None,
             yank_register: Vec::new(),
             yank_kind: RegisterKind::Charwise,
+            system_clipboard: false,
+            register_changed: false,
             last_was_kill: false,
             last_search: None,
             ime_preedit: None,
@@ -1666,16 +1672,73 @@ impl Workspace {
     /// every value ends with a line break, otherwise charwise. Use
     /// [`Workspace::set_yank_register_with_kind`] to set it explicitly.
     pub fn set_yank_register(&mut self, values: Vec<String>) {
-        self.yank_kind = RegisterKind::infer(&values);
-        self.yank_register = values;
-        self.last_was_kill = false;
+        let kind = RegisterKind::infer(&values);
+        self.set_yank_register_with_kind(values, kind);
     }
 
     /// Replaces the yank register with an explicit paste shape.
     pub fn set_yank_register_with_kind(&mut self, values: Vec<String>, kind: RegisterKind) {
+        self.write_register(values, kind);
+        self.last_was_kill = false;
+    }
+
+    /// Stores yanked or deleted text for the next paste, here and in the system clipboard.
+    pub(crate) fn write_register(&mut self, values: Vec<String>, kind: RegisterKind) {
         self.yank_register = values;
         self.yank_kind = kind;
-        self.last_was_kill = false;
+        self.register_changed = true;
+    }
+
+    /// Ties the yank register to a system clipboard the host owns. Paste commands then come
+    /// back as a [`HostRequest`], so the host can read the clipboard first and call
+    /// [`Workspace::paste_clipboard`]; [`Workspace::take_clipboard_copy`] says what to copy.
+    pub fn use_system_clipboard(&mut self) {
+        self.system_clipboard = true;
+        self.register_changed = false;
+    }
+
+    #[must_use]
+    pub fn has_system_clipboard(&self) -> bool {
+        self.system_clipboard
+    }
+
+    /// The register as clipboard text, once for each time a command wrote it.
+    pub fn take_clipboard_copy(&mut self) -> Option<String> {
+        (self.system_clipboard && std::mem::take(&mut self.register_changed))
+            .then(|| self.register_text())
+            .filter(|text| !text.is_empty())
+    }
+
+    /// The register as one text with `\n` line breaks; several selections go on lines of
+    /// their own.
+    fn register_text(&self) -> String {
+        let text = if self.yank_kind == RegisterKind::Linewise {
+            self.yank_register.concat()
+        } else {
+            self.yank_register.join("\n")
+        };
+        unix_breaks(&text)
+    }
+
+    /// Takes clipboard text into the register. Text that Zeile copied itself leaves the
+    /// register alone, so whole lines and several selections paste as they were yanked.
+    pub(crate) fn load_clipboard(&mut self, text: &str) {
+        let text = unix_breaks(text);
+        if text.is_empty() || text == self.register_text() {
+            return;
+        }
+        let text = match self.active_text().map(|t| t.line_ending().as_str()) {
+            Some(le) if le != "\n" => text.replace('\n', le),
+            _ => text,
+        };
+        let values = vec![text];
+        self.yank_kind = if self.resting_mode() == Mode::Insert {
+            RegisterKind::Charwise
+        } else {
+            RegisterKind::infer(&values)
+        };
+        self.yank_register = values;
+        self.register_changed = false;
     }
 
     #[must_use]
@@ -1974,6 +2037,11 @@ impl Workspace {
             }
         }
     }
+}
+
+/// `text` with every line break as `\n`, the form other apps expect in the clipboard.
+fn unix_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 #[cfg(test)]

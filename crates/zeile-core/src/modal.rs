@@ -4070,12 +4070,64 @@ impl Workspace {
         let continuing_kill = std::mem::take(&mut self.last_was_kill);
         let outcome = if cmd == CommandId::KillToLineEnd {
             self.kill_to_line_end(continuing_kill)
+        } else if self.system_clipboard
+            && matches!(cmd, CommandId::PasteAfter | CommandId::PasteBefore)
+        {
+            return self.host(cmd);
         } else {
             self.dispatch(cmd.clone())
         };
         if !self.keymap.preset().selection_first() {
             self.settle_cursor_motion(&cmd, mode_before);
         }
+        self.finish_command();
+        outcome
+    }
+
+    /// Runs a paste command the host was asked for, with what the system clipboard holds
+    /// (`None` when it has no text, which pastes the register as it is).
+    pub fn paste_clipboard(&mut self, cmd: CommandId, text: Option<&str>) -> CommandOutcome {
+        self.load_clipboard(text.unwrap_or_default());
+        let linked = std::mem::take(&mut self.system_clipboard);
+        let outcome = self.execute_command(cmd);
+        self.system_clipboard = linked;
+        outcome
+    }
+
+    /// Pastes the way the desktop's own shortcut (`Cmd+V`) does in every keymap home: at the
+    /// caret while typing, over a selection someone made, and before the cursor otherwise.
+    /// The caret ends up behind the text, so pasting again continues there.
+    pub fn paste_clipboard_at_caret(&mut self, text: Option<&str>) -> CommandOutcome {
+        let resting = self.mode == Mode::Normal;
+        if self.mode == Mode::CommandLine || (resting && self.keymap.preset().selection_first()) {
+            return self.paste_clipboard(CommandId::PasteBefore, text);
+        }
+        self.load_clipboard(text.unwrap_or_default());
+        self.last_was_kill = false;
+        if self.yank_register.is_empty() {
+            return self.fail("nothing to paste");
+        }
+        if !self.active_is_editable() {
+            return self.fail("buffer is read-only");
+        }
+        let values = self.yank_register.clone();
+        let over = self.mode == Mode::Select;
+        let linewise = resting && self.yank_kind == RegisterKind::Linewise;
+        let outcome = self.edit(|t, s, _| {
+            let mut s = s.clone();
+            if !over && !resting {
+                s.transform(|r| SelectionRange::point(r.head));
+            }
+            paste_plan(t, &s, &values, linewise, true, !resting)
+        });
+        if over {
+            self.mode = self.resting_mode();
+        }
+        let _ = self.reselect(|_, s, _| {
+            let mut s = s.clone();
+            s.transform(|r| SelectionRange::point(r.end()));
+            Some(s)
+        });
         self.finish_command();
         outcome
     }
@@ -4420,12 +4472,12 @@ impl Workspace {
         if values.iter().any(|v| !v.is_empty()) {
             // Emacs regions are always charwise; Helix and Vim treat a
             // selection that ends in a line break as whole lines.
-            self.yank_kind = if self.resting_mode() == Mode::Insert {
+            let kind = if self.resting_mode() == Mode::Insert {
                 RegisterKind::Charwise
             } else {
                 RegisterKind::infer(&values)
             };
-            self.yank_register = values;
+            self.write_register(values, kind);
         }
         n
     }
@@ -4851,8 +4903,7 @@ impl Workspace {
         let values = Self::line_values(text, &pane.selections);
         let lines = lines_of(text, &pane.selections).len();
         if !values.is_empty() {
-            self.yank_register = values;
-            self.yank_kind = RegisterKind::Linewise;
+            self.write_register(values, RegisterKind::Linewise);
         }
         lines
     }
@@ -4958,9 +5009,9 @@ impl Workspace {
             for (reg, v) in self.yank_register.iter_mut().zip(&values) {
                 reg.push_str(v);
             }
+            self.register_changed = true;
         } else {
-            self.yank_register = values;
-            self.yank_kind = RegisterKind::Charwise;
+            self.write_register(values, RegisterKind::Charwise);
         }
         self.last_was_kill = true;
         self.edit(|_, sel, _| {

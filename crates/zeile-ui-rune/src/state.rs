@@ -192,6 +192,7 @@ pub struct UiState {
     pub(crate) surface_menu: Option<crate::surface::SurfaceMenu>,
     /// Inspect mode: the hover highlight and the keyboard's region cursor.
     pub(crate) guide: crate::shortcuts::Guide,
+    pub(crate) clipboard: crate::clipboard::Clipboard,
     pub(crate) inspect: crate::inspect::Inspect,
     /// Session rail geometry: a dragged size and the floating panel's position.
     pub(crate) dock: crate::dock::DockState,
@@ -247,6 +248,7 @@ impl UiState {
             surface_menu: None,
             inspect: Default::default(),
             guide: Default::default(),
+            clipboard: Default::default(),
             dock: crate::dock::DockState::default(),
             extra_docks: Default::default(),
             windows: Default::default(),

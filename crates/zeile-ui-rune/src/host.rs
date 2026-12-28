@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zeile_core::{
-    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, PaneId, ProjectionKind, SplitAxis,
+    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, Mode, PaneId, ProjectionKind, SplitAxis,
     Workspace,
 };
 use zeile_display::{
@@ -276,6 +276,31 @@ pub trait EditorHost: std::any::Any {
     fn binds_key(&self, key: KeyInput) -> bool {
         let ws = self.workspace();
         !ws.keymap().is_pending() && ws.keymap().lookup(ws.mode(), &[key]).is_some()
+    }
+
+    /// The window has a system clipboard: yanks go there, and pastes read it first.
+    fn use_system_clipboard(&mut self) {}
+
+    /// Text a command yanked since the last call, for the system clipboard.
+    fn take_clipboard_copy(&mut self) -> Option<String> {
+        None
+    }
+
+    /// The paste command that waits for the system clipboard. [`EditorHost::paste`] runs it.
+    fn take_paste_request(&mut self) -> Option<CommandId> {
+        None
+    }
+
+    /// Pastes `text` from the system clipboard, or the yanked text when it has none. `None`
+    /// for `command` pastes at the caret, as `Cmd+V` does everywhere on a Mac.
+    fn paste(&mut self, command: Option<CommandId>, text: Option<&str>) {
+        let _ = (command, text);
+    }
+
+    /// Whether [`EditorHost::ime_commit`] goes to a field other than the document: a picker,
+    /// the `:` line, or the terminal prompt.
+    fn field_takes_text(&self) -> bool {
+        self.workspace().mode() == Mode::CommandLine
     }
 
     /// The input method's current composition (empty `text` ends it).

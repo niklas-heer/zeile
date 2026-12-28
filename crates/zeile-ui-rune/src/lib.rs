@@ -9,6 +9,7 @@
 
 mod agent_studio;
 mod chrome;
+mod clipboard;
 mod compose;
 mod dock;
 mod git_workbench;
@@ -366,6 +367,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         }
     }
     s.now.set(now);
+    clipboard::sync(s, tx);
     follow_caret(s, tx);
     sync_pane_scroll(s, tx);
     follow_canvas_selection(s, tx);
@@ -415,6 +417,15 @@ fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
 }
 
 fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if clipboard::hold_key(s, ev) {
+        return true;
+    }
+    let used = route_key(s, ev, tx);
+    clipboard::sync(s, tx);
+    used
+}
+
+fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // On a Mac, Option is also held to type, in the Ask field too.
     if cfg!(target_os = "macos") {
         shortcuts::end_peek(s);
@@ -440,6 +451,7 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let option = OptionKey::read(ev, tx.key_base()).filter(|_| mac);
     let keys: Vec<_> = match option.and_then(|key| option_key(s, key)) {
         Some(key) => vec![key],
+        None if ev.key == rune::Key::Insert => clipboard::insert_key(ev).into_iter().collect(),
         None => key_inputs(ev)
             .into_iter()
             .map(|k| mac_command_as_ctrl(k, preset, mac))
@@ -447,6 +459,9 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     };
     if keys.is_empty() {
         return false;
+    }
+    if clipboard::paste_into_field(s, &keys, tx) {
+        return true;
     }
     // Inspect mode comes first: its toggle works everywhere, and while it is on it owns
     // plain keys (it never starts or stays on over a trusted prompt).
@@ -606,6 +621,8 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let routed = s.host.terminal_drawer().and_then(|d| terminal_key(d, k));
         if let Some(cmd) = routed {
             s.host.command(cmd);
+            used = true;
+        } else if clipboard::editor_shortcut(s, k, tx) {
             used = true;
         } else {
             used |= s.host.handle_key(k);
@@ -797,6 +814,9 @@ fn plugin_focus(tx: &Tx) -> bool {
 }
 
 fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
+    if clipboard::hold_ime(s, ev) {
+        return true;
+    }
     if let Some(used) = live::on_ime(s, ev, tx) {
         return used;
     }
@@ -926,9 +946,10 @@ fn mac_window_controls_stay_out_of_editor_content() {
 
 /// The configured Rune app for `host`.
 #[must_use]
-pub fn build_app(host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiState> {
+pub fn build_app(mut host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiState> {
     // Matches packaging/zeile.desktop, so desktops find the icon and window rules apply.
     rune::set_app_id("zeile");
+    host.use_system_clipboard();
     let mut names = launch.scenes;
     names.truncate(SCENE_SLOTS.len());
     let scenes: Vec<Scene> = names
