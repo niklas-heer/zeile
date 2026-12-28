@@ -1898,7 +1898,7 @@ fn conversation(t: &Theme, plain: &Theme, v: &AgentStudioView, ui: &StudioUi, he
                 main = main.child(approval_card(plain, a));
             }
         }
-        None => main = main.child(empty_state(t, v)),
+        None => main = main.child(empty_state(t, v, height)),
     }
     if !v.settled {
         if v.thread.is_none() {
@@ -2054,7 +2054,7 @@ fn thread_header(t: &Theme, th: &AgentThreadDetail, settled: bool) -> El {
         )
 }
 
-fn empty_state(t: &Theme, v: &AgentStudioView) -> El {
+fn empty_state(t: &Theme, v: &AgentStudioView, height: f32) -> El {
     use AgentStudioCmd::*;
     let (heading, copy, button, action) = if v.settled {
         (
@@ -2078,15 +2078,16 @@ fn empty_state(t: &Theme, v: &AgentStudioView) -> El {
             BeginField(AgentField::Search),
         )
     };
-    col()
-        .key("agent-empty")
+    // In a low window the heading and the button stay, and what still has no room scrolls.
+    let low = height < 520.0;
+    let says = col()
         .w_full()
         .grow(1.0)
-        .min_h(0.0)
-        .gap(10.0)
+        .shrink_by(0.0)
+        .gap(if low { 6.0 } else { 10.0 })
         .center()
         .px(16.0)
-        .child(icons::glyph("bot", 28.0, t.dim))
+        .children((!low).then(|| icons::glyph("bot", 28.0, t.dim)))
         .child(
             text(heading)
                 .font(TextStyle::new(16.0, 650.0))
@@ -2107,7 +2108,14 @@ fn empty_state(t: &Theme, v: &AgentStudioView) -> El {
             button,
             true,
             action,
-        ))
+        ));
+    col()
+        .key("agent-empty")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(says)
 }
 
 fn shown_turn<'a>(

@@ -5,8 +5,8 @@ use rune::{ElementInfo, Env, Runtime};
 use zeile_core::{KeyInput, Workspace};
 use zeile_protocol::{Action, NodeKind, PopupData, UiDocument, UiNode};
 use zeile_ui_rune::{
-    CompletionOverlay, CompletionRow, EditorHost, LaunchSpec, PickerKind, PickerOverlay, PickerRow,
-    SettingsView, SimpleHost, UiOverlay, UiState,
+    AgentStudioView, CompletionOverlay, CompletionRow, EditorHost, LaunchSpec, PickerKind,
+    PickerOverlay, PickerRow, SettingsView, SimpleHost, UiOverlay, UiState,
 };
 
 type Size = (f32, f32);
@@ -303,5 +303,55 @@ fn the_header_of_settings_never_overlaps_itself() {
                 name.rect
             );
         }
+    }
+}
+
+#[test]
+fn an_empty_agent_studio_keeps_its_parts_apart() {
+    let mut host = host();
+    host.set_agent_studio(Some(AgentStudioView {
+        draft_path: "~/Projects/github.com/niklas-heer/zeile".into(),
+        ..studio()
+    }));
+    let mut rt = runtime(host, SMALLEST);
+    for size in [
+        SMALLEST,
+        (420.0, 460.0),
+        (420.0, 700.0),
+        (720.0, 400.0),
+        (1280.0, 800.0),
+    ] {
+        resize(&mut rt, size);
+        let all = rt.elements();
+        let button = el(&all, "agent-empty-action");
+        assert_seen(&button, size);
+        let place = el(&all, "agent-empty");
+        assert_apart(
+            &[
+                place,
+                el(&all, "agent-choose-project"),
+                el(&all, "agent-draft-path"),
+            ],
+            size,
+        );
+        assert_apart(
+            &[
+                button,
+                text(&all, "Start a thread"),
+                el(&all, "agent-choose-project"),
+                el(&all, "agent-draft-path"),
+            ],
+            size,
+        );
+    }
+}
+
+fn studio() -> AgentStudioView {
+    AgentStudioView {
+        providers: vec![zeile_ui_rune::AgentProviderView {
+            available: true,
+            ..zeile_ui_rune::AgentProviderView::default()
+        }],
+        ..AgentStudioView::default()
     }
 }
