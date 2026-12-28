@@ -922,7 +922,7 @@ fn a_live_status_line_stands_in_and_gives_way() {
             "x",
             &tally("x", 1),
             None,
-            LivePlace::Replace("prompt".into()),
+            LivePlace::Replace("permission".into()),
         ),
     );
     assert_eq!(e.code, LiveErrorCode::NotFound);

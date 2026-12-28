@@ -12,6 +12,8 @@
 //! approvals, the quit confirmation, the command palette, the plugin manager, and every
 //! privileged action keep their own paths, and `Escape`, the toggle that opened a
 //! replacement, or hiding the sidebar closes it again.
+//!
+//! Popups, such as the completion list, are drawn by a plugin in [`crate::popup`].
 
 use zeile_core::{CommandId, KeyInput, LogicalKey, Severity};
 use zeile_plugin_host::PluginStatus;

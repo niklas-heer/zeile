@@ -392,6 +392,8 @@ pub(crate) fn document(
         .min_w(0.0)
         .max_h(max_h.max(40.0))
         .scroll(ScrollSpec::default())
+        // Room for the ring around a focused row, which the scroll area would cut.
+        .padding(2.0)
         .child(crate::panel::render_popup(t, &scope, doc, act))
 }
 
