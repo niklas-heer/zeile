@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use zeile_core::{CommandId, KeyAction, KeyInput, KeymapPreset, LanguageId, LogicalKey, Mode};
+use zeile_core::{
+    CommandId, KeyAction, KeyInput, Keymap, KeymapPreset, LanguageId, LogicalKey, Mode,
+};
 use zeile_ui_rune::{EditorHost as _, PasteRequest, UiCommand};
 
 use crate::controller::{Controller, ControllerOptions};
@@ -181,6 +183,25 @@ fn the_action_knows_the_command_and_always_gets_one() {
     e.advise("told", &[advice("move_right", "Before", "told")]);
     e.keys("l");
     assert_eq!(e.text(), "move_right:1 abc");
+}
+
+/// No keymap reads digits as a count. If one starts to, the action has to get the number.
+#[test]
+fn a_digit_before_a_command_is_no_count_that_the_action_could_get() {
+    for preset in KeymapPreset::ALL {
+        let bound = (1..=9).any(|digit| {
+            let key = KeyInput::parse(&digit.to_string()).unwrap();
+            Keymap::for_preset(preset)
+                .lookup(Mode::Normal, &[key])
+                .is_some()
+        });
+        assert!(!bound, "{preset:?}");
+    }
+    let mut e = Editor::open("advice-count", "a\nb\nc\nd\n");
+    e.c.set_keymap_preset(KeymapPreset::Neovim);
+    e.advise("told", &[advice("delete_line", "After", "told")]);
+    e.keys("3dd");
+    assert_eq!(e.text(), "delete_line:1 b\nc\nd\n");
 }
 
 #[test]
