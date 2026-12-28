@@ -662,7 +662,7 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             for k in keys {
                 let routed = s.host.git_workbench().and_then(|g| git_key(g, k));
                 match routed {
-                    Some(cmd) => s.host.command(cmd),
+                    Some(cmd) => git_workbench::run(s, tx, cmd),
                     // Unclaimed chords with Ctrl or Super (the palette, quit) still reach
                     // the editor; plain keys stop here.
                     None if k.ctrl || k.super_key => {

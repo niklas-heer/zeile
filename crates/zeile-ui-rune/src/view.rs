@@ -295,10 +295,10 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if let Some(toasts) = toast_stack(s, &t, lift, news) {
         root = root.child(toasts);
     }
-    root = root.children(question);
     root = root.children(crate::live::top_layer(s, &t, cx));
     // Nothing of a plugin or a style comes after these.
     root = root.children(crate::popup::real_names(s, &t, cx));
+    root = root.children(question);
     let window = cx.window_size();
     let mut question = None;
     if let Some(p) = s.host.capability_prompt() {

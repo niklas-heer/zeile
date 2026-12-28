@@ -5,16 +5,14 @@
 //! approve a command that Zeile does not show, so [`approve`] looks at the window first: all of
 //! the command was in sight for this question, and nothing lies over it or over the button.
 
-use std::mem::{Discriminant, discriminant};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rune::tok::TextStyle;
 use rune::{Cx, El, ScrollSpec, Tx, WakeKey, col, el, row, text};
-use zeile_protocol::UiToast;
 
 use super::{AgentApprovalView, AgentStudioCmd, AgentStudioView, StudioUi};
-use crate::host::{UiCommand, UiOverlay};
-use crate::sight::{self, Spot};
+use crate::host::UiCommand;
+use crate::sight::{self, Seen, Spot};
 use crate::state::UiState;
 use crate::theme::Theme;
 use crate::{icons, motion};
@@ -33,9 +31,6 @@ const LEAST_W: f32 = 420.0;
 const INSET: f32 = 12.0;
 /// How much of what was read stays in sight when the key goes on through a long command.
 const OVERLAP: f32 = 18.0;
-/// What goes is drawn a little longer, where no look at the window finds it. Styles can make
-/// that last 0.6 s.
-const LEAVING: Duration = Duration::from_millis(1500);
 /// How long after a frame a window at rest looks whether more of the command came into sight.
 const LOOK: Duration = Duration::from_millis(100);
 const LOOK_KEY: WakeKey = WakeKey::new(4);
@@ -59,50 +54,6 @@ pub(crate) struct Question {
     read: f32,
     /// The window was drawn since [`poll`] last looked at it.
     drawn: bool,
-    /// What there is that can lie over it, and when some of that went.
-    over: Over,
-    left: Option<Instant>,
-}
-
-/// Everything besides the studio that the window draws while that is open.
-#[derive(Default)]
-struct Over {
-    /// What the window shows while the studio is closed.
-    editor: bool,
-    notices: Vec<UiToast>,
-    overlay: Option<Discriminant<UiOverlay>>,
-    command_line: bool,
-    questions: [bool; 3],
-}
-
-impl Over {
-    /// Goes on to what there is now. Returns whether something is gone.
-    fn follow(&mut self, s: &UiState) -> bool {
-        let notices = s.host.toasts();
-        let now = Self {
-            editor: s.host.agent_studio().is_none(),
-            notices: Vec::new(),
-            overlay: s.host.overlay().map(discriminant),
-            command_line: s.host.workspace().command_line().is_some(),
-            questions: [
-                s.host.capability_prompt().is_some(),
-                s.host.quit_confirm().is_some(),
-                s.live.is_asking(),
-            ],
-        };
-        let went = self.editor && !now.editor
-            || self.notices.len() > notices.len()
-            || self.notices.iter().any(|n| !notices.contains(n))
-            || self.overlay.is_some() && self.overlay != now.overlay
-            || self.command_line && !now.command_line
-            || (0..3).any(|i| self.questions[i] && !now.questions[i]);
-        let mut old = std::mem::replace(self, now).notices;
-        if old != notices {
-            old = notices.to_vec();
-        }
-        self.notices = old;
-        went
-    }
 }
 
 impl Question {
@@ -126,12 +77,6 @@ impl Question {
             self.read = self.read.max(to);
         }
     }
-
-    /// Whether something that goes may still be drawn over the question. The sheet lies above
-    /// all of that.
-    fn clears(&self) -> bool {
-        !self.sheet && self.left.is_some_and(|at| at.elapsed() < LEAVING)
-    }
 }
 
 fn asked(v: &AgentStudioView) -> Option<(&str, &AgentApprovalView)> {
@@ -147,26 +92,15 @@ fn place_key(question: &AgentApprovalView) -> String {
 /// message field.
 pub(crate) fn watch(s: &UiState, cx: &Cx<UiState>) {
     let mut state = s.studio_ui.question.borrow_mut();
-    if state.over.follow(s) {
-        state.left = Some(Instant::now());
-    }
     let Some((v, (thread, question))) = s.host.agent_studio().and_then(|v| Some((v, asked(v)?)))
     else {
-        if state.about.is_some() {
-            *state = Question {
-                over: std::mem::take(&mut state.over),
-                left: state.left,
-                ..Question::default()
-            };
-        }
+        *state = Question::default();
         return;
     };
     let same = state.about.as_ref();
     if !same.is_some_and(|(id, about)| id == thread && about == question) {
         *state = Question {
             about: Some((thread.to_owned(), question.clone())),
-            over: std::mem::take(&mut state.over),
-            left: state.left,
             ..Question::default()
         };
     }
@@ -194,7 +128,7 @@ pub(crate) fn watch(s: &UiState, cx: &Cx<UiState>) {
 /// Remembers what of the command the last frame showed.
 pub(crate) fn poll(s: &UiState, tx: &mut Tx) {
     let mut state = s.studio_ui.question.borrow_mut();
-    if state.about.is_none() || state.is_read() || state.clears() {
+    if state.about.is_none() || state.is_read() {
         return;
     }
     // Without another frame the answer would be the same.
@@ -207,10 +141,18 @@ pub(crate) fn poll(s: &UiState, tx: &mut Tx) {
     let new = part.0 <= state.read + 1.0 && part.1 > state.read;
     if new {
         let (about, read) = (state.about.clone(), state.read);
-        sight::look(tx, &[spot], move |s, clear, tx| {
+        sight::look(tx, &[spot], move |s, seen, tx| {
             let mut state = s.studio_ui.question.borrow_mut();
-            if clear && state.about == about && state.read == read {
-                state.saw(part);
+            if state.about != about || state.read != read {
+                return;
+            }
+            match seen {
+                Seen::Clear => state.saw(part),
+                Seen::Fading => {
+                    state.drawn = true;
+                    tx.wake_after_key(LOOK_KEY, LOOK);
+                }
+                Seen::Covered => {}
             }
             // The hint goes at the end, and nothing else shows how far it is.
             if !state.is_read() {
@@ -229,9 +171,7 @@ pub(crate) fn wake(s: &UiState, tx: &mut Tx) {
     let same = state.about.as_ref();
     let same = same.is_some_and(|(id, about)| id == thread && about == question);
     if !same || !state.is_read() && state.drawn {
-        let left = state.left.map_or(LEAVING, |at| at.elapsed());
-        let fades = LEAVING.saturating_sub(left);
-        tx.wake_after_key(LOOK_KEY, if state.sheet { LOOK } else { fades.max(LOOK) });
+        tx.wake_after_key(LOOK_KEY, LOOK);
     }
 }
 
@@ -240,8 +180,7 @@ pub(crate) fn wake(s: &UiState, tx: &mut Tx) {
 pub(crate) fn approve(s: &mut UiState, tx: &mut Tx) {
     let state = s.studio_ui.question.borrow();
     let about = state.about.clone();
-    let (Some((spot, part)), Some(button), false) = (state.part(), state.button, state.clears())
-    else {
+    let (Some((spot, part)), Some(button)) = (state.part(), state.button) else {
         drop(state);
         return call(s, about.as_ref());
     };
@@ -250,7 +189,7 @@ pub(crate) fn approve(s: &mut UiState, tx: &mut Tx) {
         key: APPROVE,
     };
     drop(state);
-    sight::look(tx, &[spot, button], move |s, clear, tx| {
+    sight::look(tx, &[spot, button], move |s, seen, tx| {
         let now = s.host.agent_studio().and_then(asked);
         let same = now.is_some_and(|(id, question)| {
             about
@@ -260,7 +199,7 @@ pub(crate) fn approve(s: &mut UiState, tx: &mut Tx) {
         if !same {
             return;
         }
-        if !clear {
+        if seen != Seen::Clear {
             return call(s, about.as_ref());
         }
         let mut state = s.studio_ui.question.borrow_mut();

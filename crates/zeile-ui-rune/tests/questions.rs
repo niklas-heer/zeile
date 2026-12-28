@@ -9,9 +9,9 @@ use zeile_core::Workspace;
 use zeile_protocol::{StyleRule, StyleSheet, UiToast};
 use zeile_ui_rune::{
     AgentApprovalView, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadState,
-    ConflictBanner, GitPromptKind, GitPromptState, GitWorkbenchView, LaunchSpec, LiveChangeState,
-    LiveChangeView, LiveClientView, LiveCmd, LiveUi, PickerKind, PickerOverlay, PickerRow,
-    SimpleHost, StyleLayer, StyleOwner, UiCommand, UiOverlay, UiState,
+    ConflictBanner, EditorHost, GitPromptKind, GitPromptState, GitWorkbenchCmd, GitWorkbenchView,
+    LaunchSpec, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveUi, PickerKind,
+    PickerOverlay, PickerRow, SimpleHost, StyleLayer, StyleOwner, UiCommand, UiOverlay, UiState,
 };
 
 const WINDOW: (f32, f32) = (1280.0, 800.0);
@@ -236,11 +236,14 @@ fn a_notice_over_the_button_alone_holds_the_answer_back() {
     let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
     host.set_agent_studio(Some(studio()));
     host.set_toasts(vec![notice("Saved")]);
-    let mut rt = open(host, vec![], WINDOW);
-    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
-    host.set_toasts(vec![]);
-    rt.invalidate();
+    let tall = vec![rule("toast", |r| (r.width, r.pad_y) = (200, 64))];
+    let mut rt = open(host, tall, WINDOW);
+    assert!(covered(&rt, "agent-approve"));
+    let [x, y, w, h] = el(&rt, "toast-0-close").rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
     rt.frame(1.0 / 60.0);
+    assert!(rt.elements().iter().any(|e| e.exiting && e.opacity > 0.3));
     alt_a(&mut rt);
     assert!(!approved(&rt), "the notice fades out over it");
     alt_a(&mut rt);
@@ -263,28 +266,105 @@ fn palette() -> UiOverlay {
     })
 }
 
+/// Clicks beside the palette. It fades out, as nothing does that the host takes away.
+fn click_away(rt: &mut Runtime<UiState>) {
+    rt.pointer_down(5.0, 495.0);
+    rt.pointer_up(5.0, 495.0);
+    rt.frame(1.0 / 60.0);
+    let fades = |e: &ElementInfo| e.exiting && e.opacity > 0.3;
+    assert!(rt.elements().iter().any(fades), "it is still drawn");
+}
+
 /// What closes is still drawn for a moment, and no look at the window finds it there.
 #[test]
 fn a_palette_that_fades_out_over_the_question_holds_the_answer_back() {
-    for what in ["over the studio", "before the studio opens"] {
-        let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
-        if what == "over the studio" {
-            host.set_agent_studio(Some(studio()));
+    let size = (750.0, 500.0);
+    let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+    host.set_agent_studio(Some(studio()));
+    host.set_overlay(Some(palette()));
+    let mut rt = open(host, vec![], size);
+    click_away(&mut rt);
+    alt_a(&mut rt);
+    assert!(!approved(&rt));
+    assert_readable(&rt, size, "after the key");
+    alt_a(&mut rt);
+    assert!(approved(&rt));
+}
+
+/// The question may lie over the window already when the palette opens over it.
+#[test]
+fn a_palette_that_fades_out_over_the_sheet_holds_the_answer_back() {
+    let size = (750.0, 500.0);
+    let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+    host.set_agent_studio(Some(studio()));
+    host.set_toasts(vec![notice("Saved"); 5]);
+    let mut rt = open(host, vec![], size);
+    alt_a(&mut rt);
+    assert!(!approved(&rt) && rt.find("agent-approval-sheet").is_some());
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    host.set_overlay(Some(palette()));
+    rt.invalidate();
+    settle(&mut rt);
+    click_away(&mut rt);
+    alt_a(&mut rt);
+    assert!(!approved(&rt));
+    alt_a(&mut rt);
+    assert!(approved(&rt));
+}
+
+fn enter(rt: &mut Runtime<UiState>) {
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    settle(rt);
+}
+
+fn thrown_away(rt: &Runtime<UiState>) -> bool {
+    commands(rt).contains(&UiCommand::Git(GitWorkbenchCmd::ConfirmDiscard))
+}
+
+/// The same for changes to throw away, also when the question comes up under what fades out.
+#[test]
+fn a_palette_that_fades_out_holds_a_discard_back() {
+    for already in [true, false] {
+        let mut host = discard();
+        let mut view = host.git_workbench().unwrap().clone();
+        if !already {
+            view.prompt = None;
+            host.set_git_workbench(Some(view.clone()));
         }
         host.set_overlay(Some(palette()));
-        let mut rt = open(host, vec![], (750.0, 500.0));
-        let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
-        host.set_overlay(None);
-        host.set_agent_studio(Some(studio()));
-        rt.invalidate();
-        for _ in 0..3 {
+        let mut rt = open(host, vec![], WINDOW);
+        click_away(&mut rt);
+        if !already {
+            view.prompt = discard().git_workbench().unwrap().prompt.clone();
+            let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+            host.set_git_workbench(Some(view));
+            rt.invalidate();
             rt.frame(1.0 / 60.0);
         }
-        alt_a(&mut rt);
-        assert!(!approved(&rt), "{what}: the palette is still drawn");
-        assert_readable(&rt, (750.0, 500.0), what);
-        alt_a(&mut rt);
-        assert!(approved(&rt), "{what}");
+        enter(&mut rt);
+        assert!(!thrown_away(&rt), "{already}");
+        enter(&mut rt);
+        assert!(thrown_away(&rt), "{already}");
+    }
+}
+
+/// The button is no way around it, and one press is enough when all is in sight.
+#[test]
+fn a_discard_in_sight_is_confirmed_at_once() {
+    for size in [WINDOW, (545.0, 450.0), (240.0, 200.0)] {
+        for key in [true, false] {
+            let mut rt = open(discard(), vec![], size);
+            if key {
+                enter(&mut rt);
+            } else {
+                rt.click("git-prompt-confirm");
+                settle(&mut rt);
+            }
+            assert!(thrown_away(&rt), "{size:?}");
+        }
     }
 }
 

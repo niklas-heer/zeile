@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{Cx, Picked, Tx};
+use rune::{Cx, ElementInfo, Picked, Tx};
 
 use crate::state::UiState;
 
@@ -26,38 +26,77 @@ const MOST: f32 = 64.0;
 /// Where the last frame drew the element `key`, when that is whole inside the window.
 pub(crate) fn inside(cx: &Cx<UiState>, key: &str) -> Option<[f32; 4]> {
     let rect = cx.window_layout(key)?;
-    let [x, y, w, h] = rect;
-    let (win_w, win_h) = cx.window_size();
-    let within = x >= -0.5 && y >= -0.5 && x + w <= win_w + 0.5 && y + h <= win_h + 0.5;
-    (within && w >= 1.0 && h >= 1.0).then_some(rect)
+    within(rect, cx.window_size()).then_some(rect)
 }
 
-/// Calls `then` with whether nothing lies over any of `spots`. The answer comes after the
+/// Whether something can be seen at `rect`, and all of it is inside the `window`.
+pub(crate) fn within([x, y, w, h]: [f32; 4], window: (f32, f32)) -> bool {
+    let inside = x >= -0.5 && y >= -0.5 && x + w <= window.0 + 0.5 && y + h <= window.1 + 0.5;
+    inside && w >= 1.0 && h >= 1.0
+}
+
+/// What [`look`] found at the places it was asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// The person sees all of them.
+    Clear,
+    /// Something that is gone still fades out over one of them.
+    Fading,
+    /// Something lies over one of them.
+    Covered,
+}
+
+/// Calls `then` with whether something lies over any of `spots`. The answer comes after the
 /// handler that asks, about the frame the person sees. Unless `then` says
 /// [`live_only`](Tx::live_only), the window is drawn again after it.
 pub(crate) fn look(
     tx: &mut Tx,
     spots: &[Spot],
-    then: impl FnOnce(&mut UiState, bool, &mut Tx) + 'static,
+    then: impl FnOnce(&mut UiState, Seen, &mut Tx) + 'static,
 ) {
     let mut points = spots.iter().flat_map(|spot| {
         let points = points(spot.rect);
         points.into_iter().map(|at| (at, spot.key))
     });
-    let clear = Rc::new(Cell::new(!spots.is_empty()));
     let Some(((x, y), key)) = points.next() else {
         return;
     };
+    let seen = Rc::new(Cell::new(Seen::Clear));
+    let rects: Vec<_> = spots.iter().map(|spot| spot.rect).collect();
+    let found = seen.clone();
+    // Nothing that fades out is on top anywhere, although it is still drawn.
+    tx.read_elements(move |_: &mut UiState, all, tx| {
+        if all
+            .iter()
+            .any(|e| rects.iter().any(|at| fades_over(e, *at)))
+        {
+            found.set(Seen::Fading);
+        }
+        tx.live_only();
+    });
     for ((x, y), key) in points {
-        let clear = clear.clone();
+        let seen = seen.clone();
         tx.elements_at(x, y, move |_: &mut UiState, stack, tx| {
-            clear.set(clear.get() && is_top(&stack, key));
+            if !is_top(&stack, key) {
+                seen.set(Seen::Covered);
+            }
             tx.live_only();
         });
     }
     tx.elements_at(x, y, move |s: &mut UiState, stack, tx| {
-        then(s, clear.get() && is_top(&stack, key), tx);
+        let last = is_top(&stack, key);
+        then(s, if last { seen.get() } else { Seen::Covered }, tx);
     });
+}
+
+fn fades_over(e: &ElementInfo, [x, y, w, h]: [f32; 4]) -> bool {
+    let [ex, ey, ew, eh] = e.rect;
+    e.exiting
+        && e.opacity * e.layer_opacity > 0.02
+        && ex < x + w
+        && x < ex + ew
+        && ey < y + h
+        && y < ey + eh
 }
 
 fn is_top(stack: &[Picked], key: &str) -> bool {

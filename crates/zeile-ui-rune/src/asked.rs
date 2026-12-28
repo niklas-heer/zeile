@@ -14,7 +14,7 @@ use zeile_core::BufferId;
 use zeile_protocol::Action;
 
 use crate::host::{UiCommand, UiOverlay};
-use crate::sight::{self, Spot};
+use crate::sight::{self, Seen, Spot};
 use crate::state::UiState;
 
 /// How long a name has to stand there before a click counts. The second half of a double
@@ -169,9 +169,9 @@ pub(crate) fn poll(s: &mut UiState, tx: &mut Tx) -> bool {
         return again.is_some();
     };
     let of = asked.deed.clone();
-    sight::look(tx, &[spot], move |s, clear, tx| {
+    sight::look(tx, &[spot], move |s, seen, tx| {
         let same = s.asked.as_ref().filter(|asked| asked.deed == of);
-        if let Some(asked) = same.filter(|_| !clear) {
+        if let Some(asked) = same.filter(|_| seen != Seen::Clear) {
             asked.since.set(Some(Instant::now()));
         } else if same.is_some()
             && let Some(index) = again
