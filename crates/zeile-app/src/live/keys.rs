@@ -113,18 +113,27 @@ fn agree(agreed: &mut Vec<Displaced>, lost: Vec<Displaced>) -> Vec<Displaced> {
     new
 }
 
-/// Adds the keys a session may take, because the person agreed, to what its client `keeps`.
-pub(super) fn add_agreed_keys(keeps: &mut Vec<(String, Vec<String>)>, agreed: &[Displaced]) {
-    if agreed.is_empty() {
+/// Adds the keys a client may take, because the person agreed, to what it `keeps`.
+///
+/// The window shortens the names in brackets but never the permission, so every key is part
+/// of that.
+pub(super) fn add_agreed_keys<'a>(
+    keeps: &mut Vec<(String, Vec<String>)>,
+    agreed: impl Iterator<Item = &'a Displaced>,
+) {
+    let keys: BTreeSet<_> = agreed.map(|lost| (lost.mode, &lost.key)).collect();
+    if keys.is_empty() {
         return;
     }
-    let keys: BTreeSet<String> = agreed.iter().map(|lost| lost.key.clone()).collect();
-    let wish = prompt::wish(CapabilityKind::BindKeys);
-    if let Some((_, whose)) = keeps.iter_mut().find(|(may, _)| may == wish) {
-        whose.extend(keys);
-    } else {
-        keeps.push((wish.to_owned(), keys.into_iter().collect()));
-    }
+    let (these, do_, count) = match keys.len() {
+        1 => ("this key", "does", "1 key".to_owned()),
+        n => ("these keys", "do", format!("{n} keys")),
+    };
+    let keys: Vec<_> = keys.iter().map(|(m, key)| spoken_key(*m, key)).collect();
+    let may = format!("change what {these} {do_}: {}", keys.join(", "));
+    // It says more than the names of the modules.
+    keeps.retain(|(may, _)| may != prompt::wish(CapabilityKind::BindKeys));
+    keeps.push((may, vec![count]));
 }
 
 fn spoken(lost: &[Displaced]) -> Vec<String> {
@@ -527,6 +536,12 @@ impl Controller {
         keys.denied.retain(|no| !lost.contains(no));
         agree(&mut keys.agreed, lost);
         self.live.keys.rev += 1;
+    }
+
+    /// What the person agreed to lose to the keys of live module `name`.
+    pub(super) fn agreed_keys(&self, name: &str) -> &[Displaced] {
+        let keys = self.live.keys.modules.get(name);
+        keys.map_or(&[], |keys| &keys.agreed)
     }
 
     /// Live module `name` is gone, or belongs to another agent.

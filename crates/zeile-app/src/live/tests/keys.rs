@@ -838,8 +838,8 @@ fn a_client_that_comes_back_shows_which_keys_it_may_take() {
     next.send(hello("Agent", None)).unwrap();
     w.until("the question", |w| w.ui().grant.is_some());
     let keeps = w.ui().grant.clone().unwrap().keeps;
-    let keys = ("change what some keys do".to_owned(), vec!["d".to_owned()]);
-    assert_eq!(keeps, [keys]);
+    let keys = "change what this key does: `d`".to_owned();
+    assert_eq!(keeps, [(keys, vec!["1 key".to_owned()])]);
 }
 
 #[test]
@@ -882,6 +882,36 @@ fn a_new_loss_asks_about_the_whole_key_again() {
         w.bound("C-y").as_deref(),
         Some("plugin_command:live_binder:mark")
     );
+}
+
+#[test]
+fn a_client_that_comes_back_shows_every_key_of_its_modules_too() {
+    let mut w = Window::open("keys-back-module");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let source = binder(r#""C-y": "mark""#);
+    w.module(&mut agent, put("binder", &source, None, LivePlace::Right));
+    write_config(&mut w, r#""C-y": "move_up""#);
+    w.say_yes();
+    w.frame();
+    assert_eq!(
+        w.bound("C-y").as_deref(),
+        Some("plugin_command:live_binder:mark")
+    );
+    let keys = ["d", "x", "insert:C-v", "C-v"].map(|key| (key, Some("move_down")));
+    w.binds(&mut agent, &keys);
+    w.say_yes();
+    w.frame();
+    drop(agent);
+    w.until("it to leave", |w| {
+        w.c.live.sessions.list.iter().all(|s| !s.is_connected())
+    });
+    let mut next = w.client();
+    next.send(hello("Agent", None)).unwrap();
+    w.until("the question", |w| w.ui().grant.is_some());
+    // The window cuts what is in brackets, so no key may be there.
+    let keeps = w.ui().grant.clone().unwrap().keeps;
+    let all = "change what these keys do: `C-v`, `C-y`, `d`, `x`, `C-v` in insert mode";
+    assert_eq!(keeps, [(all.to_owned(), vec!["5 keys".to_owned()])]);
 }
 
 #[test]
