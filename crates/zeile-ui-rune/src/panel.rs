@@ -1141,13 +1141,26 @@ fn text_input_widget<S: 'static>(
     wrapper.child(el().grow(1.0).shrink().min_w(0.0).child(field))
 }
 
+/// How far from the edge something 4 points below the top lies inside a corner of `radius`.
+fn beside_corner(radius: Option<u16>) -> f32 {
+    // The corners of a row are at most half as high as the row, which is 26 points as built.
+    let radius = f32::from(radius.unwrap_or(0).min(13));
+    let below = (radius - 4.0).max(0.0);
+    radius.max(4.0) - (radius.max(4.0).powi(2) - below.powi(2)).sqrt()
+}
+
 /// The mark at the left of a chosen row, `top` points down. In a row that a rule makes taller
 /// it takes the whole height.
 fn chosen_mark(look: &Look, top: f32) -> El {
     let mark = if look.is_plain() {
         el().absolute(0.0, top).h(16.0)
     } else {
-        el().pin(Some(0.0), Some(4.0), None, Some(4.0))
+        el().pin(
+            Some(beside_corner(look.now().radius)),
+            Some(4.0),
+            None,
+            Some(4.0),
+        )
     };
     mark.w(2.0).radius(1.0)
 }
@@ -3018,6 +3031,18 @@ mod tests {
         let _ = render_canvas(&t, "wrapped", &doc);
         assert_eq!(humanize("vault:open_file"), "Open file");
         assert_eq!(humanize(""), "");
+    }
+
+    #[test]
+    fn the_mark_of_a_chosen_row_stays_inside_round_corners() {
+        assert_eq!(beside_corner(None), 0.0);
+        assert_eq!(beside_corner(Some(4)), 0.0);
+        for radius in 5..=13_u16 {
+            let (x, r) = (beside_corner(Some(radius)), f32::from(radius));
+            let from_centre = ((r - x).powi(2) + (r - 4.0).powi(2)).sqrt();
+            assert!((from_centre - r).abs() < 0.01, "{radius}: {x}");
+        }
+        assert!(beside_corner(Some(400)) < 4.0);
     }
 
     /// Builds a rich multi-widget document used across sidebar and full-canvas interactive tests.
