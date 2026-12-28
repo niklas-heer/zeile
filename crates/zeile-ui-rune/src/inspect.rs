@@ -324,7 +324,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if styling {
         root = style::draw(s, root, cx);
     }
-    root.child(banner(s, &t))
+    root.child(banner(s, &t, window.0))
 }
 
 /// The transparent layer that takes every pointer press while inspecting. The wheel still
@@ -419,7 +419,7 @@ fn tag(t: &Theme, hit: &Hit, (win_w, win_h): (f32, f32)) -> El {
 }
 
 /// The floating hint that says how to use and leave the mode.
-fn banner(s: &UiState, t: &Theme) -> El {
+fn banner(s: &UiState, t: &Theme, win_w: f32) -> El {
     let styling = s.inspect.style.on();
     let hint = if styling {
         "Click a part, or Tab and Enter · Esc to close"
@@ -468,6 +468,9 @@ fn banner(s: &UiState, t: &Theme) -> El {
         .child(
             row()
                 .key("inspect-banner")
+                .max_w((win_w - 16.0).max(0.0))
+                .flex_wrap()
+                .justify_center()
                 .px(12.0)
                 .py(6.0)
                 .gap(8.0)

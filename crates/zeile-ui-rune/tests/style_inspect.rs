@@ -1044,3 +1044,29 @@ fn a_search_that_hides_the_open_colour_closes_it_with_its_preview() {
     assert!(shown(&rt, "inspect-style-colour-brand"));
     assert!(!shown(&rt, "inspect-style-field"));
 }
+
+#[test]
+fn the_hint_fits_into_the_smallest_window() {
+    let host = SimpleHost::new(Workspace::with_text(RUST));
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime((420.0, 400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+    let inside = |rt: &Runtime<UiState>, keys: &[&str]| {
+        for key in keys {
+            let [x, y, w, h] = rect(rt, key);
+            assert!(x >= 0.0 && x + w <= 420.0, "{key}: x {x}, width {w}");
+            assert!(y >= 0.0 && y + h <= 400.0, "{key}: y {y}, height {h}");
+        }
+    };
+    chord(&mut rt);
+    let views = ["inspect-view-source", "inspect-view-style"];
+    inside(&rt, &["inspect-banner"]);
+    inside(&rt, &views);
+    press(&mut rt, Key::Text("s".into()));
+    inside(
+        &rt,
+        &["inspect-banner", "inspect-all-parts", "inspect-colours"],
+    );
+    inside(&rt, &views);
+}
