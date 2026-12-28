@@ -1195,6 +1195,7 @@ fn code_row(
             shape: caret_shape,
             caret_bg: t.has_styles.then_some(caret_bg),
             caret_fg: t.has_styles.then_some(caret_fg),
+            bar_width: None,
         },
     );
     let map = composed.map.clone();
@@ -1454,6 +1455,7 @@ fn generated_row(
             shape: caret_shape,
             caret_bg,
             caret_fg,
+            bar_width: c_style.width,
             ..CaretStyle::default()
         },
     );
@@ -1629,6 +1631,7 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
             shape: caret_shape,
             caret_bg,
             caret_fg,
+            bar_width: c_style.width,
         },
     );
     let map = composed.map.clone();

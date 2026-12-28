@@ -45,6 +45,8 @@ pub(crate) struct CaretStyle {
     pub caret_bg: Option<Color>,
     /// Override glyph color inside a primary block caret.
     pub caret_fg: Option<Color>,
+    /// How wide a rule makes the primary bar caret, in points.
+    pub bar_width: Option<u16>,
 }
 
 /// Everything one row's text element needs.
@@ -188,6 +190,8 @@ pub(crate) fn compose_row(
 ) -> ComposedText {
     let text = row.text.as_str();
     let len = text.len();
+    // About how wide the hair space of a bar caret is.
+    let hair = base_size * 0.08;
     let mut inserts: Vec<Insertion> = Vec::new();
     let mut pad_bg: Option<Color> = None;
     let mut pad_fg: Option<Color> = None;
@@ -543,7 +547,11 @@ pub(crate) fn compose_row(
             InsertKind::Bar { primary } => {
                 let mut sp = span(range.start, range.end).color(caret_colors(*primary));
                 sp.bg = Some(caret_colors(*primary));
-                sp.bg_pad = BAR_PAD;
+                // The hair space is about as wide as its padding on both sides.
+                sp.bg_pad = match style.bar_width.filter(|_| *primary) {
+                    Some(width) => ((f32::from(width) - hair) * 0.5).max(0.0),
+                    None => BAR_PAD,
+                };
                 spans.push(sp);
             }
         }
@@ -640,6 +648,7 @@ mod tests {
         shape: None,
         caret_bg: None,
         caret_fg: None,
+        bar_width: None,
     };
 
     #[test]
@@ -672,6 +681,31 @@ mod tests {
                 .iter()
                 .any(|s| s.start == 2 && s.end == 3 && s.bg.is_some())
         );
+    }
+
+    #[test]
+    fn a_rule_sets_how_wide_the_primary_bar_caret_is() {
+        let mut r = row("ab");
+        for (byte_offset, is_primary) in [(1, true), (2, false)] {
+            r.carets.push(RowCaret {
+                byte_offset,
+                is_primary,
+                is_insert: true,
+            });
+        }
+        let pads = |bar_width| -> Vec<f32> {
+            let style = CaretStyle {
+                bar_width,
+                ..FOCUSED
+            };
+            let c = compose_row(&r, &theme(), 15.0, style);
+            assert_eq!(c.text, format!("a{BAR_CARET}b{BAR_CARET}"), "no text moves");
+            c.spans.iter().map(|s| s.bg_pad).collect()
+        };
+        assert_eq!(pads(None), [BAR_PAD, BAR_PAD]);
+        let wide = pads(Some(6));
+        assert!(wide[0] > 2.0 && wide[0] < 3.0, "{wide:?}");
+        assert_eq!(wide[1], BAR_PAD, "only the primary caret has a style");
     }
 
     #[test]
