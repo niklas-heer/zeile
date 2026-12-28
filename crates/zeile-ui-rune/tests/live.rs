@@ -2786,3 +2786,30 @@ fn the_connection_prompt_can_be_read_and_answered_in_a_small_window() {
         }
     }
 }
+
+/// The answer that Enter gives is always named in view, and never one that was paged away.
+#[test]
+fn enter_never_gives_an_answer_that_scrolled_away() {
+    let find_text = |rt: &Runtime<UiState>, want: &str| {
+        let mut all = rt.elements().into_iter();
+        all.any(|e| e.text.as_deref() == Some(want))
+    };
+    let mut rt = runtime_at(asking(), (420.0, 300.0), |_| {});
+    wait(&mut rt, 4.0);
+    press(&mut rt, Key::Function(6));
+    press(&mut rt, Key::Tab);
+    wait(&mut rt, 1.0);
+    assert!(find_text(&rt, "for “Allow the interface only”,"));
+    press(&mut rt, Key::PageUp);
+    wait(&mut rt, 1.0);
+    assert!(find_text(&rt, "for “Deny”,"));
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.5);
+    let sent = host(&rt).commands();
+    assert!(
+        !sent
+            .iter()
+            .any(|c| matches!(c, UiCommand::Live(LiveCmd::Grant { .. }))),
+        "{sent:?}"
+    );
+}

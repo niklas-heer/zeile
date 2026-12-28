@@ -30,6 +30,12 @@ const INTERFACE: &str = "live-grant-interface";
 const EDIT: &str = "live-grant-edit";
 /// Focus order. Deny comes first and has focus when the prompt opens.
 const CHOICES: [&str; 3] = [DENY, INTERFACE, EDIT];
+/// What each of [`CHOICES`] says.
+const ANSWERS: [&str; 3] = [
+    "Deny",
+    "Allow the interface only",
+    "Allow the interface and text edits",
+];
 
 /// Marks Zeile's own questions about agents. Not in the icon table plugins draw from.
 pub(crate) static SHIELD: Icon = Icon {
@@ -160,6 +166,10 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
         _ => 0,
     };
     if plain_key && page != 0 {
+        // An answer that scrolls away is no longer the one Enter gives.
+        shown.focus = 0;
+        shown.moved_at = now;
+        tx.focus(DENY, true);
         // One of the two has more than fits.
         for area in ["live-grant-body", "live-grant-facts"] {
             tx.scroll_page(area, page);
@@ -442,12 +452,12 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
         .gap(6.0)
         .child(choice(
             1,
-            "Allow the interface only",
+            ANSWERS[1],
             &format!("It must ask you before {any_button} may edit your text."),
         ))
         .child(choice(
             2,
-            "Allow the interface and text edits",
+            ANSWERS[2],
             "Its buttons may also edit open files, when you press them.",
         ));
     let foot = row()
@@ -513,7 +523,7 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
                 // Dim until it takes an answer, so an early click is no surprise.
                 .child(choices.opacity(if shown.ready { 1.0 } else { 0.55 })),
         )
-        .child(super::question_hint(t, shown.entered).shrink_by(0.0))
+        .child(super::question_hint(t, shown.entered, Some(ANSWERS[shown.focus])).shrink_by(0.0))
         .child(foot.shrink_by(0.0));
     let scrim = scrim(t, "overlay-live-grant", false)
         .role("alertdialog")

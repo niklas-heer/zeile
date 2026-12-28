@@ -420,11 +420,13 @@ pub(crate) fn question(s: &UiState, cx: &Cx<UiState>, scrim: Option<El>) -> Opti
 }
 
 /// Which keys answer a question, or how to get to it with one.
-pub(crate) fn question_hint(t: &Theme, entered: bool) -> El {
+/// `chosen` names the answer that Enter gives, for a card where it may scroll out of view.
+pub(crate) fn question_hint(t: &Theme, entered: bool, chosen: Option<&str>) -> El {
+    let answer = chosen.map_or_else(|| "to answer,".to_owned(), |c| format!("for “{c}”,"));
     let steps: &[(&str, &str)] = if entered {
         &[
             ("tab", "to choose,"),
-            ("enter", "to answer,"),
+            ("enter", &answer),
             ("esc", "to decide later."),
         ]
     } else {

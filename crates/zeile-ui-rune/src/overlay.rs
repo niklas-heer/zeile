@@ -2043,7 +2043,7 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
         .child(quiet("to answer.").pl(3.0));
     // In a narrow window the hint has a line of its own above the buttons.
     let (above, beside) = if ask.can_wait {
-        (Some(crate::live::question_hint(t, ask.entered)), None)
+        (Some(crate::live::question_hint(t, ask.entered, None)), None)
     } else if window.0 < 484.0 {
         (Some(hint), None)
     } else {
