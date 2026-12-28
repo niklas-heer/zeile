@@ -5,7 +5,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::LiveInstance;
 
@@ -102,6 +102,49 @@ pub(super) fn is_own_socket(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == own_uid())
 }
 
+/// How long a running editor may refuse clients because others are waiting in line.
+const BUSY: Duration = Duration::from_millis(500);
+
+/// Connects to the editor behind `socket`.
+///
+/// A socket only gets its name once it accepts connections, so a refusal normally means that
+/// its editor is gone. But macOS also refuses once 128 clients are waiting in line. While the
+/// process is there, this tries again for a moment.
+pub(super) fn connect(socket: &Path) -> io::Result<UnixStream> {
+    let started = Instant::now();
+    loop {
+        match UnixStream::connect(socket) {
+            Err(e)
+                if e.kind() == ErrorKind::ConnectionRefused
+                    && started.elapsed() < BUSY
+                    && pid_of(socket).is_some_and(is_running) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// The process id in the name of an editor's socket.
+fn pid_of(socket: &Path) -> Option<u32> {
+    socket
+        .file_name()?
+        .to_str()?
+        .strip_suffix(".sock")?
+        .parse()
+        .ok()
+}
+
+/// Whether a process has the id `pid`, also when it belongs to someone else.
+fn is_running(pid: u32) -> bool {
+    use rustix::process::{Pid, test_kill_process};
+    i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .is_some_and(|pid| test_kill_process(pid) != Err(rustix::io::Errno::SRCH))
+}
+
 /// The editors in `dir` that accept connections, by process id. Removes what crashed
 /// editors left behind.
 pub fn live_instances(dir: &Path) -> Vec<LiveInstance> {
@@ -116,23 +159,19 @@ pub(super) fn scan(dir: &Path, skip: Option<u32>) -> Vec<LiveInstance> {
     };
     let mut found = Vec::new();
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name
-            .to_str()
-            .and_then(|n| n.strip_suffix(".sock"))
-            .and_then(|n| n.parse::<u32>().ok())
-            .filter(|pid| Some(*pid) != skip)
-        else {
+        let Some(pid) = pid_of(&entry.path()).filter(|pid| Some(*pid) != skip) else {
             continue;
         };
         let socket = socket_path(dir, pid);
-        // A socket only gets this name once it accepts connections, so a refusal means its
-        // editor is gone.
-        if UnixStream::connect(&socket)
-            .is_err_and(|e| matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound))
+        if let Err(e) = connect(&socket)
+            && matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound)
         {
-            let _ = fs::remove_file(&socket);
-            let _ = fs::remove_file(sidecar_path(dir, pid));
+            // Something else may have the process id by now, or the editor hangs. Neither
+            // can answer, but only what is certainly dead may go.
+            if !is_running(pid) {
+                let _ = fs::remove_file(&socket);
+                let _ = fs::remove_file(sidecar_path(dir, pid));
+            }
             continue;
         }
         let instance = fs::read(sidecar_path(dir, pid))

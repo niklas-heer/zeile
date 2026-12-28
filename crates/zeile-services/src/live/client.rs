@@ -9,7 +9,7 @@ use zeile_protocol::live::{
     LiveAnswer, LiveCall, LiveOutcome, LiveReply, LiveRequest, MAX_LIVE_LINE_BYTES,
 };
 
-use super::directory::{at_least_a_moment, is_own_socket, own_uid, peer};
+use super::directory::{at_least_a_moment, connect, is_own_socket, own_uid, peer};
 use super::{Line, LineReader, LiveClientError};
 
 /// A blocking connection to one editor.
@@ -30,7 +30,7 @@ impl LiveClient {
         let gone = |e: &dyn std::fmt::Display| {
             LiveClientError::NoEditor(format!("the Zeile to talk to is not running ({e})"))
         };
-        let stream = UnixStream::connect(socket).map_err(|e| gone(&e))?;
+        let stream = connect(socket).map_err(|e| gone(&e))?;
         let peer = peer(&stream).map_err(|e| gone(&e))?;
         if peer.uid != own_uid() {
             return Err(gone(&"it belongs to someone else"));
