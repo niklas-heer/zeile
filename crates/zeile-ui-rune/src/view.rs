@@ -492,9 +492,11 @@ fn split(s: &UiState, t: &Theme, node: &SplitNode, cx: &mut Cx<UiState>) -> El {
         } => {
             let ratio = ratio.clamp(0.1, 0.9);
             let key = split_key(first_leaf(first), *axis);
+            // The panes share what the divider leaves.
+            let room = Bars::of(t, false).divider;
             let extent = cx.layout_size(&key).map(|[w, h]| match axis {
-                SplitAxis::Vertical => w,
-                SplitAxis::Horizontal => h,
+                SplitAxis::Vertical => w - room,
+                SplitAxis::Horizontal => h - room,
             });
             // Dragging grows the first side, resized through any of its panes along this
             // split's axis.

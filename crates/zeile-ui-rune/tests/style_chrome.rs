@@ -755,3 +755,29 @@ fn a_bar_with_only_a_background_keeps_its_text_and_warnings_readable() {
     let fill = element(&rt, "status-bar").fill;
     assert_ne!(warning.hex(), fill.hex());
 }
+
+#[test]
+fn a_wide_divider_stays_under_the_pointer() {
+    let (mut ws, _, _) = workspace(1);
+    let _ = ws.execute_command(CommandId::SplitVertical);
+    let mut rt = styled(
+        SimpleHost::new(ws),
+        vec![rule("pane.divider", |r| r.width = 320)],
+    );
+    let id = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.as_ref())
+        .find(|k| k.starts_with("divider-v-"))
+        .unwrap()
+        .clone();
+    let (x, y) = rt.find(&id).unwrap();
+    rt.pointer_down(x, y);
+    rt.frame(1. / 60.);
+    rt.pointer_move(x + 120., y);
+    rt.frame(1. / 60.);
+    rt.pointer_up(x + 120., y);
+    settle(&mut rt);
+    let moved = rt.find(&id).unwrap().0 - x;
+    assert!((moved - 120.).abs() < 2., "moved by {moved}");
+}
