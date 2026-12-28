@@ -305,6 +305,15 @@ pub struct CompiledModule {
     pub extensions: crate::Extensions,
 }
 
+impl CompiledModule {
+    /// Every host function that `export` can call, straight or through others. `None` when
+    /// there is no such export.
+    pub fn reaches(&self, export: &str) -> Option<Vec<String>> {
+        let names = morrow::export_reaches(&self.program, export)?;
+        Some(names.iter().map(|name| name.to_string()).collect())
+    }
+}
+
 /// `SourceSet` with the interface as `editor` and `root_source` as `main`.
 pub fn source_set(root_source: &str) -> Result<SourceSet, ProtocolError> {
     let mut sources = SourceSet::new();

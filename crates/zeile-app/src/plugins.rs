@@ -1540,7 +1540,11 @@ impl Controller {
                 toast.title = format!("{plugin}: {}", toast.title);
                 toast.action_cmd.clear();
             }
-            self.push_toast(toast);
+            // The run was about this text, whatever is in front.
+            match snap_rev {
+                Some((text, _)) => self.push_toast_about(toast, text),
+                None => self.push_toast(toast),
+            }
         }
         let mut batches: Vec<(BufferId, Vec<Edit>)> = Vec::new();
         let mut storage = Vec::new();
