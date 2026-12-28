@@ -1370,6 +1370,13 @@ fn cascade(
 }
 
 impl StyleTable {
+    /// Take every rule off `part`.
+    pub fn clear(&mut self, part: Part) {
+        let first = slot(part, None);
+        self.styles[first..first + STATES].fill(PartStyle::PLAIN);
+        self.touched[part as usize] = false;
+    }
+
     /// Stack `layers`, weakest first. `color` answers a token by name, normally from
     /// [`TokenTable`] and then the theme. A rule with an unknown token keeps its other
     /// properties and is reported.

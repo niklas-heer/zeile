@@ -140,7 +140,7 @@ impl Theme {
     /// The look of a row in a panel or in one of Zeile's own views. A `panel.row` that only
     /// sets a background is written for a panel, so it takes the panel's text colour along.
     pub(crate) fn row_look(&self, on: bool) -> Look {
-        let mut look = self.look_on(Part::PanelRow, on);
+        let mut look = self.look_on(self.row_part, on);
         let ink = self.part(Part::Panel).fg;
         for state in [&mut look.now, &mut look.hover, &mut look.press] {
             if state.bg.is_some() {
@@ -148,6 +148,23 @@ impl Theme {
             }
         }
         look
+    }
+
+    /// This theme for what a plugin draws in the popup `surface`. The card has the background,
+    /// the border and the text colour already, and a row is a row of that popup.
+    pub(crate) fn in_popup(&self, surface: &str) -> Self {
+        let mut t = self.clone();
+        t.row_part = match surface {
+            "completion" => Part::CompletionRow,
+            "which_key" => Part::WhichKeyRow,
+            "command_palette" => Part::PaletteRow,
+            "context_menu" => Part::ContextMenuRow,
+            _ => Part::PopupRow,
+        };
+        if t.styles.touches(Part::Panel) {
+            Rc::make_mut(&mut t.styles).clear(Part::Panel);
+        }
+        t
     }
 
     /// The look of the chosen `part` in a window without the keyboard: what its `inactive`

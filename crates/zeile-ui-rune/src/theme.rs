@@ -950,6 +950,8 @@ pub(crate) fn lin(hex: u32) -> Color {
 pub(crate) struct Theme {
     /// What style layers change. Empty in [`crate::UiState::plain_theme`].
     pub styles: Rc<StyleTable>,
+    /// The part a row in a panel is. In a popup that a plugin draws, it is a row of that popup.
+    pub(crate) row_part: Part,
     pub dark: bool,
     pub bg: Color,
     /// What a translucent background here lets through. Always opaque.
@@ -1163,6 +1165,7 @@ impl Theme {
         let text_inactive = lin(p.text_inactive);
         let mut theme = Self {
             styles: Rc::default(),
+            row_part: Part::PanelRow,
             dark: p.dark,
             bg,
             ground: bg,

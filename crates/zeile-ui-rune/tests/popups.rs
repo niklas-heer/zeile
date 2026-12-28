@@ -712,3 +712,44 @@ fn the_window_wakes_when_the_key_hints_are_due() {
     let wake = rt.next_wake().expect("a timer");
     assert!(wake <= std::time::Duration::from_millis(250), "{wake:?}");
 }
+
+#[test]
+fn what_a_plugin_draws_in_a_popup_looks_like_that_popup() {
+    let (red, blue) = red_and_blue();
+    let rows = |data: &PopupData| {
+        let row = |(i, item): (usize, &zeile_protocol::PopupItem)| UiNode {
+            active: i64::try_from(i) == Ok(data.selected),
+            ..UiNode::list_item(format!("row{i}"), &item.label, "")
+        };
+        let nodes: Vec<_> = data.items.iter().enumerate().map(row).collect();
+        Some(UiDocument {
+            roots: (0..nodes.len()).collect(),
+            nodes,
+            ..UiDocument::default()
+        })
+    };
+    let mut host = editor();
+    host.set_popup("completion", Box::new(rows));
+    host.set_overlay(Some(completion(3, 0)));
+    let fill = |part, state, bg: &str| StyleRule {
+        bg: bg.into(),
+        ..rule(part, state)
+    };
+    styled(
+        &mut host,
+        vec![
+            // Written for the sidebar, so a popup does not take it.
+            fill("panel", "", "#ff0000"),
+            fill("panel.row", "", "#ff0000"),
+            fill("completion.row", "selected", "#0000ff"),
+        ],
+    );
+    let rt = runtime(host);
+    let inside: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("@popup:")))
+        .collect();
+    assert!(inside.iter().any(|e| close(e.fill, blue)));
+    assert!(!rt.elements().iter().any(|e| close(e.fill, red)));
+}

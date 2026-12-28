@@ -399,6 +399,7 @@ pub(crate) fn document(
     doc: &UiDocument,
     max_h: f32,
 ) -> El {
+    let t = &t.in_popup(surface);
     let scope = format!("{}{first}:{surface}", crate::panel::POPUP_SCOPE);
     let chosen = doc.nodes.iter().position(|n| n.active);
     if let Some(at) = chosen {
