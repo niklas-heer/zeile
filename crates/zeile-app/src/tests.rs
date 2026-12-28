@@ -617,6 +617,8 @@ fn the_quit_question_takes_no_text_and_no_held_key() {
             key: rune::Key::Text(text.into()),
             mods: rune::Mods::default(),
         });
+        // An answer waits one frame to see that the question is really in sight.
+        rt.frame(0.02);
         rt.frame(0.02);
     };
     for text in ["qu", "d", "x"] {
