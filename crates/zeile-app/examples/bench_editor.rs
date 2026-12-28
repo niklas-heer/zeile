@@ -31,14 +31,15 @@ use zeile_display::{
     BufferDecorations, CalendarDate, DisplayFace, MarkdownOptions, Projection, ProjectionOptions,
     RowKind, parse_markdown_document, parse_org_document,
 };
-use zeile_protocol::UiDocument;
+use zeile_protocol::style::MAX_STYLE_RULES;
+use zeile_protocol::{Part, Prop, Rgba, StyleRule, StyleSheet, StyleTable, TokenTable, UiDocument};
 use zeile_services::syntax::{
     RUST_SNIPPET_MAX_LINE_BYTES, RUST_SNIPPET_MAX_LINES, RustSnippet, rust_snippet,
 };
 use zeile_services::{FileIndex, SyntaxEngine, SyntaxTokenKind, workspace_grep};
 use zeile_ui_rune::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, LaunchSpec, SidebarPanel, SimpleHost,
-    UiCommand, UiOverlay, UiWaker,
+    StyleLayer, StyleOwner, StyleStack, UiCommand, UiOverlay, UiWaker,
 };
 
 /// The editor binary's own modules, so the frame benchmarks drive the real `Controller`.
@@ -798,6 +799,9 @@ fn build_search_workspace(file_count: usize) -> SearchWorkspace {
 
 struct BenchUiHost {
     inner: SimpleHost,
+    style_layers: Vec<StyleLayer>,
+    style_rev: u64,
+    polled_style_rev: u64,
     frame_times: Arc<Mutex<Vec<Duration>>>,
     last_tick: Option<Instant>,
     last_now: Option<f64>,
@@ -809,12 +813,16 @@ struct BenchUiHost {
 enum UiStepMode {
     CodeScroll,
     MarkdownStep,
+    Static,
 }
 
 impl BenchUiHost {
     fn new(inner: SimpleHost, frame_times: Arc<Mutex<Vec<Duration>>>, mode: UiStepMode) -> Self {
         Self {
             inner,
+            style_layers: Vec::new(),
+            style_rev: 0,
+            polled_style_rev: 0,
             frame_times,
             last_tick: None,
             last_now: None,
@@ -822,9 +830,32 @@ impl BenchUiHost {
             mode,
         }
     }
+
+    fn with_style(mut self, sheet: StyleSheet) -> Self {
+        self.style_layers = vec![StyleLayer {
+            owner: StyleOwner::Config,
+            sheet: Arc::new(sheet),
+        }];
+        self.style_rev = 1;
+        self
+    }
+
+    fn set_style(&mut self, sheet: StyleSheet) {
+        self.style_layers = vec![StyleLayer {
+            owner: StyleOwner::Config,
+            sheet: Arc::new(sheet),
+        }];
+        self.style_rev += 1;
+    }
 }
 
 impl EditorHost for BenchUiHost {
+    fn style(&self) -> StyleStack<'_> {
+        StyleStack {
+            rev: self.style_rev,
+            layers: &self.style_layers,
+        }
+    }
     fn workspace(&self) -> &Workspace {
         self.inner.workspace()
     }
@@ -856,6 +887,11 @@ impl EditorHost for BenchUiHost {
         self.inner.setup(waker);
     }
     fn poll(&mut self, now_secs: f64) -> bool {
+        if matches!(self.mode, UiStepMode::Static) {
+            let style_changed = self.polled_style_rev != self.style_rev;
+            self.polled_style_rev = self.style_rev;
+            return self.inner.poll(now_secs) || style_changed;
+        }
         // Rune may run a follow-up poll within the same virtual timestamp; only
         // record one elapsed duration per advancing frame.
         let is_new_frame = self
@@ -889,6 +925,7 @@ impl EditorHost for BenchUiHost {
                     ws.execute_command(CommandId::MoveDown);
                 }
             }
+            UiStepMode::Static => {}
         }
         true
     }
@@ -945,6 +982,7 @@ struct UiBenchSpec<'a> {
     filename: &'a str,
     projection: ProjectionKind,
     step_mode: UiStepMode,
+    style: Option<StyleSheet>,
     warmups: usize,
     samples: usize,
     max_virtualized_rows: usize,
@@ -986,7 +1024,10 @@ fn run_ui_layout_bench(spec: &UiBenchSpec<'_>) -> BenchResult {
     ws.active_pane_mut().projection = projection;
 
     let frame_times = Arc::new(Mutex::new(Vec::with_capacity(total_frames)));
-    let host = BenchUiHost::new(SimpleHost::new(ws), Arc::clone(&frame_times), step_mode);
+    let mut host = BenchUiHost::new(SimpleHost::new(ws), Arc::clone(&frame_times), step_mode);
+    if let Some(sheet) = spec.style.clone() {
+        host = host.with_style(sheet);
+    }
     let launch = LaunchSpec {
         title: "Zeile Bench",
         size: (1280.0, 800.0),
@@ -3002,6 +3043,404 @@ fn bench_live_suite(cli: &CliConfig, scale: ScaleConfig) -> Vec<BenchResult> {
     out
 }
 
+/// Builds a full text-area style sheet covering every text-area part.
+fn full_text_style_sheet() -> StyleSheet {
+    let r = |part: &str, state: &str| StyleRule {
+        part: part.to_owned(),
+        state: state.to_owned(),
+        ..StyleRule::default()
+    };
+    let sheet = StyleSheet {
+        tokens: [
+            ("accent", "#7aa2f7"),
+            ("brand", "$accent"),
+            ("caret_ink", "#ff9e64"),
+            ("row_tint", "$accent/15"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into(),
+        rules: vec![
+            StyleRule {
+                bg: "#12151f".into(),
+                fg: "#dce2ef".into(),
+                ..r("editor", "focused")
+            },
+            StyleRule {
+                bg: "#10121a".into(),
+                fg: "#9aa2b4".into(),
+                ..r("editor", "inactive")
+            },
+            StyleRule {
+                pad_x: 8,
+                spacing: 4,
+                ..r("editor.text", "")
+            },
+            StyleRule {
+                bg: "$row_tint".into(),
+                ..r("editor.current_line", "focused")
+            },
+            StyleRule {
+                bg: "#181d2b".into(),
+                ..r("editor.current_line", "inactive")
+            },
+            StyleRule {
+                bg: "#2b426b".into(),
+                ..r("editor.selection", "focused")
+            },
+            StyleRule {
+                bg: "#21304d".into(),
+                ..r("editor.selection", "inactive")
+            },
+            StyleRule {
+                fg: "#101218".into(),
+                bg: "#e0af68".into(),
+                ..r("editor.search_match", "")
+            },
+            StyleRule {
+                bg: "$accent/30".into(),
+                ..r("editor.bracket", "")
+            },
+            StyleRule {
+                bg: "$caret_ink".into(),
+                radius: 2,
+                motion_ms: 0,
+                ..r("editor.caret", "")
+            },
+            StyleRule {
+                shape: "block".into(),
+                fg: "#0f1117".into(),
+                ..r("editor.caret", "normal")
+            },
+            StyleRule {
+                shape: "bar".into(),
+                width: 2,
+                ..r("editor.caret", "insert")
+            },
+            StyleRule {
+                shape: "underline".into(),
+                width: 2,
+                ..r("editor.caret", "select")
+            },
+            StyleRule {
+                shape: "hollow".into(),
+                width: 2,
+                opacity: 60,
+                ..r("editor.caret", "inactive")
+            },
+            StyleRule {
+                fg: "#677089".into(),
+                bg: "#11141e".into(),
+                border: "#232837".into(),
+                border_width: 1,
+                width: 60,
+                pad_x: 4,
+                ..r("editor.gutter", "")
+            },
+            StyleRule {
+                fg: "$brand".into(),
+                weight: 700,
+                ..r("editor.gutter", "selected")
+            },
+            StyleRule {
+                fg: "#4e5568".into(),
+                ..r("editor.gutter", "inactive")
+            },
+            StyleRule {
+                bg: "#222736".into(),
+                width: 1,
+                ..r("editor.indent_guide", "")
+            },
+            StyleRule {
+                bg: "$brand/55".into(),
+                width: 2,
+                ..r("editor.indent_guide", "selected")
+            },
+            StyleRule {
+                bg: "#0f121b".into(),
+                width: 12,
+                ..r("editor.ruler", "")
+            },
+            StyleRule {
+                fg: "#dce2ef".into(),
+                width: 700,
+                pad_x: 40,
+                size: 16,
+                ..r("editor.prose", "")
+            },
+            StyleRule {
+                fg: "#bb9af7".into(),
+                weight: 600,
+                ..r("syntax.keyword", "")
+            },
+            StyleRule {
+                fg: "#2ac3de".into(),
+                ..r("syntax.type", "")
+            },
+            StyleRule {
+                fg: "#7aa2f7".into(),
+                ..r("syntax.function", "")
+            },
+            StyleRule {
+                fg: "#9ece6a".into(),
+                ..r("syntax.string", "")
+            },
+            StyleRule {
+                fg: "#636d83".into(),
+                italic: 1,
+                ..r("syntax.comment", "")
+            },
+            StyleRule {
+                fg: "#ff9e64".into(),
+                ..r("syntax.number", "")
+            },
+            StyleRule {
+                fg: "#7dcfff".into(),
+                ..r("syntax.macro", "")
+            },
+            StyleRule {
+                fg: "#e0af68".into(),
+                ..r("syntax.attribute", "")
+            },
+            StyleRule {
+                fg: "#89ddff".into(),
+                ..r("syntax.operator", "")
+            },
+            StyleRule {
+                fg: "#f4f6fb".into(),
+                weight: 700,
+                ..r("markup.heading1", "")
+            },
+            StyleRule {
+                fg: "#dce2ef".into(),
+                bg: "#1d2230".into(),
+                ..r("markup.code", "")
+            },
+            StyleRule {
+                fg: "#7aa2f7".into(),
+                underline: 1,
+                ..r("markup.link", "")
+            },
+            StyleRule {
+                fg: "#73daca".into(),
+                bg: "#162b26".into(),
+                ..r("diff.added", "")
+            },
+            StyleRule {
+                fg: "#f7768e".into(),
+                bg: "#341923".into(),
+                ..r("diff.removed", "")
+            },
+            StyleRule {
+                fg: "#e0af68".into(),
+                bg: "#2f2618".into(),
+                ..r("diff.changed", "")
+            },
+            StyleRule {
+                fg: "#f7768e".into(),
+                ..r("diagnostic.error", "")
+            },
+            StyleRule {
+                fg: "#e0af68".into(),
+                ..r("diagnostic.warning", "")
+            },
+            StyleRule {
+                fg: "#7dcfff".into(),
+                ..r("diagnostic.info", "")
+            },
+            StyleRule {
+                fg: "#8b93a8".into(),
+                ..r("diagnostic.hint", "")
+            },
+            StyleRule {
+                fg: "#d8dee9".into(),
+                bg: "#141822".into(),
+                pad_x: 16,
+                pad_y: 8,
+                ..r("terminal", "")
+            },
+        ],
+    };
+    assert_eq!(sheet.validate(), Ok(()), "bench style sheet must be valid");
+    sheet
+}
+
+/// Resolves 4 stacked style layers with 256 rules each (1024 rules total) plus token chains.
+fn bench_style_resolve(scale: ScaleConfig) -> BenchResult {
+    const LAYERS: usize = 4;
+    let targets: Vec<(Part, Option<zeile_protocol::PartState>)> = Part::ALL
+        .iter()
+        .flat_map(|&part| {
+            std::iter::once((part, None))
+                .chain(part.states().iter().copied().map(move |s| (part, Some(s))))
+        })
+        .collect();
+    let sheets: Vec<StyleSheet> = (0..LAYERS)
+        .map(|layer| {
+            let mut tokens = BTreeMap::new();
+            tokens.insert(
+                format!("layer_{layer}_base"),
+                format!(
+                    "#{:02x}{:02x}{:02x}",
+                    40 + layer * 40,
+                    120 + layer * 20,
+                    210
+                ),
+            );
+            tokens.insert(
+                format!("layer_{layer}_soft"),
+                format!("$layer_{layer}_base/60"),
+            );
+            let mut rules = Vec::with_capacity(MAX_STYLE_RULES);
+            for i in 0..MAX_STYLE_RULES {
+                let (part, state) = targets[(i + layer * 17) % targets.len()];
+                let mut rule = StyleRule {
+                    part: part.id().to_owned(),
+                    state: state.map_or_else(String::new, |s| s.id().to_owned()),
+                    ..StyleRule::default()
+                };
+                for &prop in part.props() {
+                    match prop {
+                        Prop::Fg => rule.fg = format!("$layer_{layer}_base"),
+                        Prop::Bg => rule.bg = format!("$layer_{layer}_soft"),
+                        Prop::Border => rule.border = "$accent".into(),
+                        Prop::BorderWidth => rule.border_width = 1,
+                        Prop::Radius => rule.radius = (i % 8) as i64,
+                        Prop::Weight => rule.weight = 400 + ((i % 4) * 100) as i64,
+                        Prop::Width => rule.width = 2 + (i % 16) as i64,
+                        Prop::PadX => rule.pad_x = (i % 12) as i64,
+                        Prop::Spacing => rule.spacing = (i % 10) as i64,
+                        _ => {}
+                    }
+                }
+                rules.push(rule);
+            }
+            let sheet = StyleSheet { tokens, rules };
+            assert_eq!(sheet.validate(), Ok(()), "layer {layer} must validate");
+            sheet
+        })
+        .collect();
+    let layer_refs: Vec<&StyleSheet> = sheets.iter().collect();
+    let base = zeile_ui_rune::ThemePalette::dark();
+    let theme_color = |name: &str| {
+        match name {
+            "bg" => Some(base.bg),
+            "surface" => Some(base.surface),
+            "text" => Some(base.text),
+            "accent" => Some(base.accent),
+            "caret" => Some(base.caret),
+            _ => None,
+        }
+        .map(Rgba::from_rgb)
+    };
+    let workload = WorkloadSize {
+        ops: Some(LAYERS * MAX_STYLE_RULES),
+        detail: format!("{LAYERS} layers x {MAX_STYLE_RULES} rules + tokens"),
+        ..WorkloadSize::default()
+    };
+    measure_samples(
+        BenchMeta {
+            name: "style_resolve",
+            category: "style",
+            description: "Resolve 4 style layers with 256 rules each into a StyleTable",
+            warmups: scale.warmups,
+            samples: scale.samples,
+            workload,
+            assertions: vec!["TokenTable and StyleTable resolve with zero errors".into()],
+        },
+        || None::<(TokenTable, StyleTable, usize)>,
+        |slot| {
+            let (tokens, t_errs) = TokenTable::resolve(&layer_refs, &theme_color);
+            let lookup = |name: &str| tokens.get(name).or_else(|| theme_color(name));
+            let (table, s_errs) = StyleTable::resolve(&layer_refs, &lookup);
+            *slot = Some(black_box((tokens, table, t_errs.len() + s_errs.len())));
+        },
+        |slot| {
+            let (_, table, errs) = slot.as_ref().expect("resolved");
+            assert_eq!(*errs, 0);
+            assert!(table.touches(Part::SyntaxKeyword));
+        },
+    )
+}
+
+/// One rule changed in the active style sheet, then the next headless Rune frame.
+fn bench_style_change_frame(scale: ScaleConfig, rust_100k: &str) -> BenchResult {
+    let line_count = rust_100k.lines().count();
+    let mut doc_text = DocumentText::from(rust_100k);
+    doc_text.set_path(Some(PathBuf::from("bench_100k.rs")));
+    let mut ws = Workspace::new();
+    ws.open_document(TextDocument::new(doc_text));
+    ws.active_pane_mut().projection = ProjectionKind::Code;
+
+    let base_sheet = full_text_style_sheet();
+    let host = BenchUiHost::new(
+        SimpleHost::new(ws),
+        Arc::new(Mutex::new(Vec::new())),
+        UiStepMode::Static,
+    )
+    .with_style(base_sheet.clone());
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime((1280.0, 800.0), Default::default());
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let mut toggle = 0usize;
+    let workload = WorkloadSize {
+        lines: Some(line_count),
+        bytes: Some(rust_100k.len()),
+        ops: Some(1),
+        files: None,
+        viewport_rows: Some(VIEWPORT_ROWS),
+        detail: "mutate one style rule, bump style rev, render next 1280x800 frame".into(),
+    };
+    let mut last_w = 64_i64;
+    let res = measure_samples(
+        BenchMeta {
+            name: "style_change_frame",
+            category: "style",
+            description: "Change one rule in the active style sheet and render the next frame",
+            warmups: scale.ui_warmups,
+            samples: scale.ui_samples,
+            workload,
+            assertions: vec!["the updated gutter width takes effect on the next frame".into()],
+        },
+        || {
+            toggle += 1;
+            let width = if toggle.is_multiple_of(2) { 64 } else { 88 };
+            let mut sheet = base_sheet.clone();
+            sheet.patch(&StyleSheet {
+                rules: vec![StyleRule {
+                    part: "editor.gutter".into(),
+                    width,
+                    ..StyleRule::default()
+                }],
+                ..StyleSheet::default()
+            });
+            (width, Some(sheet))
+        },
+        |(width, sheet)| {
+            last_w = *width;
+            rt.state
+                .host_as_mut::<BenchUiHost>()
+                .expect("bench host")
+                .set_style(sheet.take().expect("prepared sheet"));
+            rt.frame(1.0 / 60.0);
+        },
+        |_| {},
+    );
+    let txt = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("row-txt-1-0"))
+        .expect("first row laid out");
+    assert!(
+        txt.rect[0] >= last_w as f32,
+        "row text x {} reflects gutter width {last_w}",
+        txt.rect[0]
+    );
+    res
+}
+
 // ----- Display helper for human output --------------------------------------
 
 fn format_workload_short(w: &WorkloadSize) -> String {
@@ -3108,7 +3547,10 @@ const ALL_BENCHMARKS: &[(&str, &str)] = &[
     ("live_put_500_lines", "live"),
     ("live_put_500_lines_frame", "live"),
     ("live_typing_frame", "live"),
+    ("style_resolve", "style"),
+    ("style_change_frame", "style"),
     ("ui_layout_code_100k", "ui_layout"),
+    ("ui_layout_code_styled", "ui_layout"),
     ("ui_layout_markdown_rich", "ui_layout"),
 ];
 
@@ -3147,7 +3589,9 @@ fn main() {
         "edit_100k_typing_burst",
         "undo_redo_100k",
         "nav_100k_modal",
+        "style_change_frame",
         "ui_layout_code_100k",
+        "ui_layout_code_styled",
     ]
     .iter()
     .any(|name| matches_filter(&cli, name));
@@ -3283,6 +3727,36 @@ fn main() {
         results.extend(bench_live_suite(&cli, scale));
     }
 
+    if matches_filter(&cli, "style_resolve") {
+        results.push(bench_style_resolve(scale));
+    }
+
+    if matches_filter(&cli, "style_change_frame") {
+        if cli.run_ui {
+            results.push(bench_style_change_frame(
+                scale,
+                rust_100k_text.as_deref().expect("100k text"),
+            ));
+        } else {
+            results.push(skipped_result(
+                "style_change_frame",
+                "style",
+                "Change one rule in the active style sheet and render the next frame",
+                scale.ui_warmups,
+                scale.ui_samples,
+                WorkloadSize {
+                    lines: Some(LINES_100K),
+                    bytes: Some(rust_100k_text.as_deref().map_or(0, str::len)),
+                    ops: Some(1),
+                    files: None,
+                    viewport_rows: Some(VIEWPORT_ROWS),
+                    detail: "skipped by --no-ui".to_owned(),
+                },
+                "disabled via --no-ui".to_owned(),
+            ));
+        }
+    }
+
     if matches_filter(&cli, "ui_layout_code_100k") {
         if cli.run_ui {
             results.push(run_ui_layout_bench(&UiBenchSpec {
@@ -3292,6 +3766,7 @@ fn main() {
                 filename: "bench_100k.rs",
                 projection: ProjectionKind::Code,
                 step_mode: UiStepMode::CodeScroll,
+                style: None,
                 warmups: scale.ui_warmups,
                 samples: scale.ui_samples,
                 max_virtualized_rows: 500,
@@ -3301,6 +3776,40 @@ fn main() {
                 "ui_layout_code_100k",
                 "ui_layout",
                 "Headless Rune UI layout and frame render on a 100k-line Rust buffer",
+                scale.ui_warmups,
+                scale.ui_samples,
+                WorkloadSize {
+                    lines: Some(LINES_100K),
+                    bytes: Some(rust_100k_text.as_deref().map_or(0, str::len)),
+                    ops: Some(1),
+                    files: None,
+                    viewport_rows: Some(VIEWPORT_ROWS),
+                    detail: "skipped by --no-ui".to_owned(),
+                },
+                "disabled via --no-ui".to_owned(),
+            ));
+        }
+    }
+
+    if matches_filter(&cli, "ui_layout_code_styled") {
+        if cli.run_ui {
+            results.push(run_ui_layout_bench(&UiBenchSpec {
+                name: "ui_layout_code_styled",
+                description: "Headless Rune UI layout and frame render on a 100k-line Rust buffer with a full style sheet",
+                text: rust_100k_text.as_deref().expect("100k text"),
+                filename: "bench_100k.rs",
+                projection: ProjectionKind::Code,
+                step_mode: UiStepMode::CodeScroll,
+                style: Some(full_text_style_sheet()),
+                warmups: scale.ui_warmups,
+                samples: scale.ui_samples,
+                max_virtualized_rows: 500,
+            }));
+        } else {
+            results.push(skipped_result(
+                "ui_layout_code_styled",
+                "ui_layout",
+                "Headless Rune UI layout and frame render on a 100k-line Rust buffer with a full style sheet",
                 scale.ui_warmups,
                 scale.ui_samples,
                 WorkloadSize {
@@ -3326,6 +3835,7 @@ fn main() {
                 filename: "bench_notes.md",
                 projection: ProjectionKind::MarkdownRich,
                 step_mode: UiStepMode::MarkdownStep,
+                style: None,
                 warmups: scale.ui_warmups,
                 samples: scale.ui_samples,
                 max_virtualized_rows: 500,
