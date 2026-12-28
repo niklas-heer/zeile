@@ -1061,26 +1061,20 @@ impl Controller {
 
     /// Live module `live` was kept as plugin `name`, and keys that were about it still are.
     pub(super) fn live_keys_follow(&mut self, live: &str, name: &str) {
-        let follow = |command: &mut String| {
-            if let Some((what, rest)) = command.split_once(':') {
-                let (plugin, action) = rest.split_once(':').unwrap_or((rest, ""));
-                if plugin == live {
-                    let action = if action.is_empty() {
-                        String::new()
-                    } else {
-                        format!(":{action}")
-                    };
-                    *command = format!("{what}:{name}{action}");
-                }
+        let rename = |command: &mut CommandId| {
+            let plugin = plugin_of(command).filter(|plugin| *plugin == live);
+            plugin.map(|plugin| name.clone_into(plugin)).is_some()
+        };
+        let follow = |written: &mut String| {
+            if let Some(mut command) = CommandId::from_name(written)
+                && rename(&mut command)
+            {
+                *written = command.name();
             }
         };
         let follow_loss = |lost: &mut Displaced| {
             follow(&mut lost.was);
-            if let Some(now) = &mut lost.now {
-                let mut name = now.name();
-                follow(&mut name);
-                *now = CommandId::from_name(&name).unwrap_or_else(|| now.clone());
-            }
+            lost.now.as_mut().map(rename);
         };
         for own in &mut self.live.sessions.list {
             own.keys.values_mut().for_each(follow);

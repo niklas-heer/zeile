@@ -971,3 +971,25 @@ fn a_key_without_its_module_gives_way_and_is_not_kept() {
     w.frame();
     assert_eq!(w.bound("d").as_deref(), mark);
 }
+
+#[test]
+fn keep_leaves_text_alone_that_reads_like_the_module() {
+    let mut w = Window::open("keys-keep-literal");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.module(
+        &mut agent,
+        put("binder", &binder(""), None, LivePlace::Right),
+    );
+    let keys = [
+        ("C-y", Some("insert_text:live_binder")),
+        ("C-t", Some("open_plugin_buffer:live_binder")),
+    ];
+    w.binds(&mut agent, &keys);
+    w.press(LiveCmd::Keep {
+        module: Some("live_binder".into()),
+    });
+    w.approve("binder");
+    w.frame();
+    assert_eq!(w.bound("C-y").as_deref(), Some("insert_text:live_binder"));
+    assert_eq!(w.bound("C-t").as_deref(), Some("open_plugin_buffer:binder"));
+}
