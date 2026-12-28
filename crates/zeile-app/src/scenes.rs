@@ -1034,6 +1034,7 @@ fn start(c: &mut Controller) {
         .builtin_design(crate::replacements::Surface::StartPage)
         .map(|v| v.panel);
     c.show_start_page(StartPage {
+        no_folder: false,
         palettes: Default::default(),
         sandbox: false,
         design,

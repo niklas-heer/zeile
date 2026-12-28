@@ -444,6 +444,7 @@ impl Controller {
             recent: self.recent_projects(),
             keymap: self.ws.keymap().preset().id().to_owned(),
             theme: self.theme_id.clone(),
+            no_folder: !self.opts.project,
             ..Default::default()
         }
     }
@@ -600,6 +601,8 @@ impl Controller {
             .as_deref()
             .and_then(Path::parent)
             .and_then(|dir| std::fs::read_dir(dir).ok());
+        // Started from the Dock, Zeile keeps a session for the home folder that nobody opened.
+        let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
         for entry in sessions.into_iter().flatten().flatten() {
             let path = entry.path();
             let name = entry.file_name();
@@ -610,6 +613,9 @@ impl Controller {
             let Some(session) = Session::load(&path) else {
                 continue;
             };
+            if home.as_ref() == Some(&session.root) {
+                continue;
+            }
             let modified = entry.metadata().and_then(|m| m.modified()).ok();
             found.push((session.root, modified));
         }
@@ -728,6 +734,19 @@ impl Controller {
         self.bump();
     }
 
+    /// Files and folders the system hands over: from the Finder, `open -a`, or a dialog. A
+    /// folder becomes the workspace; opening a file never looks through its folder.
+    pub(crate) fn open_from_system(&mut self, paths: &[PathBuf]) {
+        self.close_agent_studio();
+        self.close_git_workbench();
+        self.close_settings();
+        self.close_overlay();
+        if let Some(dir) = paths.iter().find(|p| p.is_dir()) {
+            self.open_recent_project(&dir.display().to_string());
+        }
+        self.open_dropped(paths);
+    }
+
     /// Files dropped on the window open as buffers; one dropped folder becomes the
     /// workspace.
     pub(crate) fn drop_files(&mut self, paths: &[PathBuf]) {
@@ -741,6 +760,10 @@ impl Controller {
             self.open_recent_project(&dir.display().to_string());
             return;
         }
+        self.open_dropped(paths);
+    }
+
+    fn open_dropped(&mut self, paths: &[PathBuf]) {
         let mut opened = 0;
         let mut failed = Vec::new();
         for path in paths.iter().filter(|p| !p.is_dir()) {

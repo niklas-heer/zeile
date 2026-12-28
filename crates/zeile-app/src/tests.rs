@@ -10,7 +10,9 @@ use zeile_core::{KeymapPreset, Severity, SplitAxis, SplitNode};
 use zeile_protocol::{Action, PanelLayout, UiToast};
 use zeile_protocol::{NodeKind, UiDocument};
 use zeile_services::ServiceReply;
-use zeile_ui_rune::{EditorHost, PickerKind, PickerOverlay, UiCommand, UiOverlay, ViewPrefs};
+use zeile_ui_rune::{
+    EditorHost, OpenDialog, PickerKind, PickerOverlay, UiCommand, UiOverlay, ViewPrefs,
+};
 
 use crate::inspector::InspectorTab;
 
@@ -3104,6 +3106,191 @@ fn the_start_page_follows_choices_and_gets_out_of_the_way() {
 }
 
 #[test]
+fn a_paste_goes_to_the_field_with_the_focus() {
+    let (dir, file) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_path(&file).unwrap();
+    let before = c.ws.active_text().unwrap().to_string();
+    let mut rt = zeile_ui_rune::build_app(Box::new(c), zeile_ui_rune::LaunchSpec::default())
+        .headless_runtime((1200.0, 800.0), rune::Env::new(true, 1.0));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.update(|_, tx| tx.copy("folder\n"));
+    let paste = |rt: &mut rune::Runtime<zeile_ui_rune::UiState>| {
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("v".into()),
+            mods: rune::Mods {
+                logo: true,
+                cmd: cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let host = |rt: &mut rune::Runtime<zeile_ui_rune::UiState>, command| {
+        let c = rt.state.host_as_mut::<Controller>().unwrap();
+        c.command(command);
+        rt.frame(1.0 / 60.0);
+    };
+    host(&mut rt, UiCommand::OpenCommandPalette);
+    paste(&mut rt);
+    let c = rt.state.host_as::<Controller>().unwrap();
+    assert_eq!(picker(c).query, "folder");
+    assert_eq!(picker(c).rows[0].label, "Open folder…");
+    host(&mut rt, UiCommand::OverlayClose);
+    // Then the same keys reach the file again.
+    paste(&mut rt);
+    let c = rt.state.host_as::<Controller>().unwrap();
+    let after = c.ws.active_text().unwrap().to_string();
+    assert_eq!(after, format!("folder\n{before}"));
+}
+
+/// Zeile as the Dock starts it: in a folder nobody opened.
+fn without_a_folder(dir: &Path) -> Controller {
+    Controller::new(ControllerOptions {
+        project: false,
+        ..ControllerOptions::isolated(dir)
+    })
+}
+
+#[test]
+fn starting_without_a_folder_leaves_the_files_there_alone() {
+    let (dir, file) = workspace();
+    let mut c = without_a_folder(&dir);
+    c.open_start_page();
+    assert!(c.start_page().unwrap().no_folder);
+
+    // "Open File" has nothing to list yet, so it asks with the system's dialog.
+    c.command(UiCommand::OpenFilePicker);
+    assert_eq!(c.take_open_dialog(), Some((OpenDialog::Files, dir.clone())));
+    assert!(c.take_open_dialog().is_none(), "asked once");
+
+    // The file opens. Zeile still does not list the folder around it.
+    c.open_files(std::slice::from_ref(&file));
+    assert_eq!(active_title(&c), "main.rs");
+    assert!(c.start_page().is_none());
+    assert_eq!(c.root, dir);
+    c.command(UiCommand::OpenFilePicker);
+    wait_for(&mut c, "the empty index", |c| {
+        picker(c).status.contains("no folder open")
+    });
+    assert!(
+        picker(&c).rows.iter().all(|r| r.label.contains("main.rs")),
+        "only open files are listed: {:?}",
+        picker(&c).rows
+    );
+
+    // Choosing the very folder Zeile started in makes it the project.
+    c.command(UiCommand::OpenFolder);
+    assert_eq!(
+        c.take_open_dialog(),
+        Some((OpenDialog::Folder, dir.clone()))
+    );
+    c.open_files(std::slice::from_ref(&dir));
+    assert_eq!(c.root, dir);
+    c.open_start_page();
+    let page = c.start_page().unwrap();
+    assert!(!page.no_folder);
+    assert!(page.recent.is_empty(), "{:?}", page.recent);
+    c.command(UiCommand::OpenFilePicker);
+    assert!(c.take_open_dialog().is_none());
+    wait_for(&mut c, "the project's files", |c| {
+        picker(c).rows.iter().any(|r| r.label.contains("main.rs"))
+            && !picker(c).status.contains("no folder open")
+    });
+}
+
+#[test]
+fn files_from_the_system_open_over_whatever_shows() {
+    let (dir, file) = workspace();
+    let other = dir.join("notes.md");
+    std::fs::write(&other, "# Notes\n").unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.command(UiCommand::OpenCommandPalette);
+    c.open_files(&[file.clone(), other]);
+    assert!(c.overlay().is_none(), "the palette would cover the file");
+    assert_eq!(active_title(&c), "notes.md");
+    let open = c.ws.buffers().filter(|(_, b)| b.title() == "main.rs");
+    assert_eq!(open.count(), 1);
+
+    // Where no dialog can show, Zeile names the way that works.
+    c.open_dialog_failed("no portal");
+    assert!(c.toasts().last().unwrap().detail.contains("zeile PATH"));
+}
+
+#[test]
+fn a_server_without_a_folder_works_in_the_files_own_project() {
+    let (dir, file) = workspace();
+    let loose = dir.join("loose.rs");
+    std::fs::write(&loose, "fn a() {}\n").unwrap();
+    let mut c = without_a_folder(&dir);
+    c.open_path(&loose).unwrap();
+    assert_eq!(
+        c.lsp_root(zeile_core::LanguageId::Rust),
+        None,
+        "not the start folder"
+    );
+    std::fs::write(dir.join("src/Cargo.toml"), "").unwrap();
+    c.open_path(&file).unwrap();
+    assert_eq!(
+        c.lsp_root(zeile_core::LanguageId::Rust),
+        Some(dir.join("src"))
+    );
+}
+
+#[test]
+fn the_real_start_page_offers_a_folder_when_none_is_open() {
+    let (dir, _) = workspace();
+    for open in [false, true] {
+        let mut c = Controller::new(ControllerOptions {
+            project: open,
+            ..ControllerOptions::isolated(&dir)
+        });
+        c.open_start_page();
+        assert!(c.start_page().unwrap().design.is_some());
+        let mut rt = zeile_ui_rune::build_app(Box::new(c), zeile_ui_rune::LaunchSpec::default())
+            .headless_runtime((1200.0, 800.0), rune::Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let keys = rt.elements().into_iter().filter_map(|e| e.key);
+        assert_eq!(
+            keys.filter(|k| k == "start-folder").count(),
+            usize::from(!open)
+        );
+        if !open {
+            rt.click("start-folder");
+            rt.frame(1.0 / 60.0);
+            let (kind, options) = rt.file_dialog().expect("the system's dialog");
+            assert_eq!(kind, rune::FileDialogKind::Folder);
+            assert_eq!(options.directory.as_deref(), Some(dir.as_path()));
+            rt.resolve_file_dialog(Some(dir.join("src"))).unwrap();
+            rt.frame(1.0 / 60.0);
+            let c = rt.state.host_as::<Controller>().unwrap();
+            assert_eq!(c.root, dir.join("src"));
+            assert!(c.start_page().is_none());
+        }
+    }
+}
+
+#[test]
+fn the_palette_asks_for_a_file_or_a_folder() {
+    let (dir, _) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    for (query, dialog) in [
+        ("open file dialog", OpenDialog::Files),
+        ("open folder", OpenDialog::Folder),
+    ] {
+        c.command(UiCommand::OpenCommandPalette);
+        keys(&mut c, query);
+        keys(&mut c, "\n");
+        assert_eq!(c.take_open_dialog(), Some((dialog, dir.clone())), "{query}");
+    }
+}
+
+#[test]
 fn the_start_page_lists_recent_projects_and_opens_one() {
     // Sessions store canonical roots; macOS temp dirs sit behind the /var symlink.
     let dir = test_dir("shell-recent").canonicalize().unwrap();
@@ -4876,9 +5063,15 @@ mod wave6c {
         let commands = c.palette_rows("");
         let (core, native) = picker(&c).rows.split_at(commands.len());
         assert!(core.iter().eq(commands.iter().map(|(row, _)| row)));
-        let mut expected = vec!["keyboard_shortcuts", "agent-new", "open_environments"];
+        let mut expected = vec![
+            "keyboard_shortcuts",
+            "open_file_dialog",
+            "open_folder_dialog",
+            "agent-new",
+            "open_environments",
+        ];
         if cfg!(target_os = "macos") {
-            expected.insert(1, "check_updates");
+            expected.insert(3, "check_updates");
             expected.push("install_cli");
         }
         assert_eq!(

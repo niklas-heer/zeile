@@ -200,6 +200,10 @@ impl ServiceReply {
 #[derive(Clone)]
 pub struct ServiceHubConfig {
     pub workspace_root: PathBuf,
+    /// Whether the root is a project someone opened. Otherwise it is only where Zeile started,
+    /// often the home folder: nothing lists, searches, or watches it. On a Mac, looking into
+    /// Desktop or Documents there also asks the person for access.
+    pub explore: bool,
     /// Start a recursive file watcher on the workspace root.
     pub watch: bool,
     pub watch_debounce: Duration,
@@ -211,6 +215,7 @@ impl std::fmt::Debug for ServiceHubConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServiceHubConfig")
             .field("workspace_root", &self.workspace_root)
+            .field("explore", &self.explore)
             .field("watch", &self.watch)
             .field("watch_debounce", &self.watch_debounce)
             .field("waker", &self.waker.is_some())
@@ -224,6 +229,7 @@ impl ServiceHubConfig {
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             workspace_root: workspace_root.into(),
+            explore: true,
             watch: false,
             watch_debounce: DEFAULT_DEBOUNCE,
             waker: None,
@@ -392,7 +398,7 @@ enum SearchJob {
     },
 }
 
-fn search_worker(root: &Path, rx: &Receiver<SearchJob>, sink: &ReplySink) {
+fn search_worker(root: Option<&Path>, rx: &Receiver<SearchJob>, sink: &ReplySink) {
     let mut index: Option<FileIndex> = None;
     while let Some(batch) = recv_batch(rx) {
         // Only the newest picker query in a batch is worth answering.
@@ -402,7 +408,7 @@ fn search_worker(root: &Path, rx: &Receiver<SearchJob>, sink: &ReplySink) {
         for (i, job) in batch.into_iter().enumerate() {
             match job {
                 SearchJob::Index(request_id) => {
-                    let built = FileIndex::build(root);
+                    let built = root.map_or_else(FileIndex::default, FileIndex::build);
                     sink.send(ServiceReply::FileIndex {
                         request_id,
                         file_count: built.len(),
@@ -419,7 +425,9 @@ fn search_worker(root: &Path, rx: &Receiver<SearchJob>, sink: &ReplySink) {
                     if Some(i) != last_picker {
                         continue;
                     }
-                    let idx = index.get_or_insert_with(|| FileIndex::build(root));
+                    let idx = index.get_or_insert_with(|| {
+                        root.map_or_else(FileIndex::default, FileIndex::build)
+                    });
                     let candidates = idx.fuzzy_filter_in(&query, limit, &scope);
                     sink.send(ServiceReply::Picker {
                         request_id,
@@ -433,7 +441,10 @@ fn search_worker(root: &Path, rx: &Receiver<SearchJob>, sink: &ReplySink) {
                     max_hits,
                     scope,
                 } => {
-                    let result = workspace_grep_in(root, &pattern, max_hits, &scope);
+                    let result = root.map_or_else(
+                        || Err("open a folder to search in it".to_owned()),
+                        |root| workspace_grep_in(root, &pattern, max_hits, &scope),
+                    );
                     sink.send(ServiceReply::Grep {
                         request_id,
                         pattern,
@@ -497,13 +508,13 @@ fn repo_relative(repo: &Path, path: &Path) -> String {
         .join("/")
 }
 
-fn git_worker(workspace_root: &Path, rx: &Receiver<GitJob>, sink: &ReplySink) {
+fn git_worker(workspace_root: &Path, explore: bool, rx: &Receiver<GitJob>, sink: &ReplySink) {
     const NO_REPO: &str = "not a git repository";
     let repo = git_repo_root(workspace_root);
     let mut head_cache: HashMap<String, Option<String>> = HashMap::new();
     let status = |repo: Option<&Path>| match repo {
-        Some(r) => git_status(r),
-        None => Err(NO_REPO.to_owned()),
+        Some(r) if explore => git_status(r),
+        _ => Err(NO_REPO.to_owned()),
     };
     while let Some(batch) = recv_batch(rx) {
         // Only the newest gutter request per buffer matters.
@@ -624,7 +635,7 @@ enum KnowledgeJob {
 
 /// Builds the vault graph and Org agenda. Requests queued together share one
 /// scan; each still gets its own reply.
-fn knowledge_worker(root: &Path, rx: &Receiver<KnowledgeJob>, sink: &ReplySink) {
+fn knowledge_worker(root: &Path, explore: bool, rx: &Receiver<KnowledgeJob>, sink: &ReplySink) {
     while let Some(batch) = recv_batch(rx) {
         let mut graph: Option<VaultGraph> = None;
         let mut agenda: Option<Vec<OrgAgendaItem>> = None;
@@ -677,11 +688,19 @@ fn knowledge_worker(root: &Path, rx: &Receiver<KnowledgeJob>, sink: &ReplySink) 
             match job {
                 KnowledgeJob::CodeEmbed { .. } => unreachable!("embeds handled above"),
                 KnowledgeJob::Vault(request_id) => {
-                    let graph = graph.get_or_insert_with(|| build_vault_graph(root)).clone();
+                    let scan = || match explore {
+                        true => build_vault_graph(root),
+                        false => VaultGraph::default(),
+                    };
+                    let graph = graph.get_or_insert_with(scan).clone();
                     sink.send(ServiceReply::VaultGraph { request_id, graph });
                 }
                 KnowledgeJob::OrgAgenda(request_id) => {
-                    let items = agenda.get_or_insert_with(|| scan_org_agenda(root)).clone();
+                    let scan = || match explore {
+                        true => scan_org_agenda(root),
+                        false => Vec::new(),
+                    };
+                    let items = agenda.get_or_insert_with(scan).clone();
                     sink.send(ServiceReply::OrgAgenda { request_id, items });
                 }
             }
@@ -773,19 +792,20 @@ impl ServiceHub {
         let syntax = spawn_worker("zeile-syntax", &mut threads, &sink, move |rx, s| {
             syntax_worker(rx, s, &worker_trees);
         });
-        let search_root = root.clone();
+        let explore = config.explore;
+        let search_root = explore.then(|| root.clone());
         let search = spawn_worker("zeile-search", &mut threads, &sink, move |rx, s| {
-            search_worker(&search_root, rx, s);
+            search_worker(search_root.as_deref(), rx, s);
         });
         let git_root = root.clone();
         let git = spawn_worker("zeile-git", &mut threads, &sink, move |rx, s| {
-            git_worker(&git_root, rx, s);
+            git_worker(&git_root, explore, rx, s);
         });
         let knowledge_root = root.clone();
         let knowledge = spawn_worker("zeile-knowledge", &mut threads, &sink, move |rx, s| {
-            knowledge_worker(&knowledge_root, rx, s);
+            knowledge_worker(&knowledge_root, explore, rx, s);
         });
-        let watcher = if config.watch {
+        let watcher = if config.watch && explore {
             match WorkspaceWatcher::with_options(&root, config.watch_debounce, config.waker.clone())
             {
                 Ok(w) => Some(w),
@@ -1066,6 +1086,16 @@ impl ServiceHub {
     /// Returns `Ok(false)` when none is available or a live one already
     /// runs; a server whose process has exited is replaced.
     pub fn start_default_lsp(&mut self, language: LanguageId) -> Result<bool, String> {
+        let root = self.root.clone();
+        self.start_default_lsp_in(language, &root)
+    }
+
+    /// [`Self::start_default_lsp`] for a project other than the workspace root.
+    pub fn start_default_lsp_in(
+        &mut self,
+        language: LanguageId,
+        root: &Path,
+    ) -> Result<bool, String> {
         if self
             .lsp
             .get(&language)
@@ -1073,7 +1103,7 @@ impl ServiceHub {
         {
             return Ok(false);
         }
-        match default_server_for_language(language, &self.root) {
+        match default_server_for_language(language, root) {
             Some(config) => self.start_lsp(language, config).map(|_| true),
             None => Ok(false),
         }

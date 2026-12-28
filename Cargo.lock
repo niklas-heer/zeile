@@ -2300,6 +2300,7 @@ dependencies = [
  "cc",
  "dirs",
  "morrow-lang",
+ "rune",
  "rustyline",
  "serde",
  "serde_json",

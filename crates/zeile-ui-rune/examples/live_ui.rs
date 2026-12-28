@@ -335,6 +335,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             live.changes.clear();
             host.set_sidebar(Vec::new());
             host.set_start_page(Some(StartPage {
+                no_folder: false,
                 palettes: Default::default(),
                 design: None,
                 sandbox: false,

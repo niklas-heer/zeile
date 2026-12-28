@@ -24,9 +24,9 @@ use zeile_services::{
 };
 use zeile_ui_rune::{
     CompletionOverlay, CompletionRow, EnvironmentChooserOverlay, EnvironmentImportOverlay,
-    HoverCard, KeymapPickerOverlay, KeymapRow, PalettePreview, PickerKind, PickerOverlay,
-    PickerRow, PreviewLine, PromptOverlay, SearchOverlay, SearchRow, ThemePickerOverlay, ThemeRow,
-    UiOverlay,
+    HoverCard, KeymapPickerOverlay, KeymapRow, OpenDialog, PalettePreview, PickerKind,
+    PickerOverlay, PickerRow, PreviewLine, PromptOverlay, SearchOverlay, SearchRow,
+    ThemePickerOverlay, ThemeRow, UiOverlay,
 };
 
 use crate::controller::Controller;
@@ -111,6 +111,8 @@ enum PaletteEntry {
     ClosePanel(String),
     OpenPanel(String),
     ShortcutGuide,
+    /// Asks for a file or folder with the system's dialog.
+    Browse(OpenDialog),
     #[cfg(target_os = "macos")]
     CheckUpdates,
     #[cfg(target_os = "macos")]
@@ -616,6 +618,12 @@ impl Controller {
     }
 
     pub(crate) fn open_file_picker(&mut self) {
+        // No folder to list and nothing open yet: the system's dialog can find a file.
+        if !self.opts.project && self.start.is_some() {
+            self.open_dialog = Some(OpenDialog::Files);
+            self.bump();
+            return;
+        }
         if self.open_replacement(crate::replacements::Surface::FilePicker) {
             return;
         }
@@ -1620,6 +1628,8 @@ impl Controller {
         }
         if !indexed && !self.offline {
             status.push("indexing…".to_owned());
+        } else if !self.opts.project {
+            status.push("no folder open".to_owned());
         } else if !listed.is_empty() || open.is_empty() {
             status.push(format!("{} files", listed.len()));
         }
@@ -2278,6 +2288,7 @@ impl Controller {
                 }
                 Some(PaletteEntry::Setting(id)) => self.pick_setting(id),
                 Some(PaletteEntry::ShortcutGuide) => self.shortcuts_requested = true,
+                Some(PaletteEntry::Browse(dialog)) => self.open_dialog = Some(*dialog),
                 #[cfg(target_os = "macos")]
                 Some(PaletteEntry::CheckUpdates) => {
                     if self.opts.system {
@@ -2993,6 +3004,20 @@ fn application_rows(query: &str) -> impl Iterator<Item = (i64, PickerRow, Palett
             "shortcut guide cheat sheet learn keys",
             "Help",
             PaletteEntry::ShortcutGuide,
+        ),
+        (
+            "Open file…",
+            "open_file_dialog",
+            "browse choose file finder",
+            "File",
+            PaletteEntry::Browse(OpenDialog::Files),
+        ),
+        (
+            "Open folder…",
+            "open_folder_dialog",
+            "browse choose folder directory project workspace",
+            "File",
+            PaletteEntry::Browse(OpenDialog::Folder),
         ),
         #[cfg(target_os = "macos")]
         (

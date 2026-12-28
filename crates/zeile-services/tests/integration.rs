@@ -961,6 +961,52 @@ fn service_hub_watcher_and_no_repo_errors() {
 }
 
 #[test]
+fn service_hub_leaves_a_folder_nobody_opened_alone() {
+    let dir = TempDir::new("hub-start-folder");
+    let root = dir.path().canonicalize().expect("canon");
+    dir.write("letter.md", "# Letter\n\n[[other]] needle\n");
+    dir.write("todo.org", "* TODO Call\n  DEADLINE: <2026-01-02 Fri>\n");
+    git(&root, &["init", "-q"]);
+    let mut hub = ServiceHub::new(ServiceHubConfig {
+        explore: false,
+        watch: true,
+        watch_debounce: Duration::from_millis(30),
+        ..ServiceHubConfig::new(&root)
+    });
+    thread::sleep(Duration::from_millis(50));
+    dir.write("new.txt", "hi");
+    let ids = [
+        hub.index_files(),
+        hub.request_picker("letter", 10),
+        hub.request_grep("needle", 10),
+        hub.request_git_status(),
+        hub.request_vault_graph(),
+        hub.request_org_agenda(),
+    ];
+    let mut replies = Vec::new();
+    collect_until(&mut hub, &mut replies, |r| {
+        ids.iter()
+            .all(|id| r.iter().any(|x| x.request_id() == Some(*id)))
+    });
+    // Long enough for a watcher to have told of the new file.
+    thread::sleep(Duration::from_millis(200));
+    replies.extend(hub.poll_replies());
+    for reply in &replies {
+        match reply {
+            ServiceReply::FileIndex { file_count, .. } => assert_eq!(*file_count, 0),
+            ServiceReply::Picker { candidates, .. } => assert!(candidates.is_empty()),
+            ServiceReply::Grep { result, .. } => {
+                assert!(result.as_ref().is_err_and(|e| e.contains("open a folder")));
+            }
+            ServiceReply::GitStatus { result, .. } => assert!(result.is_err()),
+            ServiceReply::VaultGraph { graph, .. } => assert!(graph.nodes.is_empty()),
+            ServiceReply::OrgAgenda { items, .. } => assert!(items.is_empty()),
+            other => panic!("nobody asked for {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn agent_thread_store_round_trips_updates_and_orders_projects() {
     use zeile_services::{
         AgentThread, AgentThreadStore, AgentThreadsSnapshot, AgentTurn, ThreadStatus,

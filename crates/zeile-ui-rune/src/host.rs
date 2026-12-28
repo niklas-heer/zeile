@@ -25,6 +25,13 @@ use crate::live::{LiveCmd, LiveModuleLayout, LiveUi};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
 
+/// What a system dialog asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenDialog {
+    Files,
+    Folder,
+}
+
 /// A callback other threads run when new data is ready, waking the UI loop.
 pub type UiWaker = Arc<dyn Fn() + Send + Sync>;
 
@@ -297,6 +304,19 @@ pub trait EditorHost: std::any::Any {
         let _ = (command, text);
     }
 
+    /// The system dialog the host wants, with the folder it starts in. What the person picks
+    /// comes back through [`EditorHost::open_files`].
+    fn take_open_dialog(&mut self) -> Option<(OpenDialog, PathBuf)> {
+        None
+    }
+
+    /// Files and folders from outside: the Finder, `open -a`, or the system's dialog.
+    fn open_files(&mut self, paths: &[PathBuf]) {
+        let _ = paths;
+    }
+
+    fn open_dialog_failed(&mut self, _why: &str) {}
+
     /// Whether [`EditorHost::ime_commit`] goes to a field other than the document: a picker,
     /// the `:` line, or the terminal prompt.
     fn field_takes_text(&self) -> bool {
@@ -433,6 +453,8 @@ pub enum UiCommand {
     /// Open or focus a plugin's generated buffer (`outline`, `diagnostics`, `git_status`).
     OpenPluginBuffer(String),
     OpenFilePicker,
+    /// Choose the workspace folder with the system's dialog.
+    OpenFolder,
     OpenGlobalSearch,
     OpenCommandPalette,
     OpenBufferPicker,
@@ -842,6 +864,8 @@ pub struct StartPage {
     pub keymap: String,
     /// Id of the active theme.
     pub theme: String,
+    /// No folder is open, so the page offers to open one.
+    pub no_folder: bool,
 }
 
 /// A project on the start page.

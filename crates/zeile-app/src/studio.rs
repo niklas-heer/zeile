@@ -1345,7 +1345,7 @@ impl Controller {
         if !target.is_dir() {
             return Err(format!("{path} is not a directory"));
         }
-        if target == self.root {
+        if target == self.root && self.opts.project {
             return Ok(());
         }
         if self.dirty_buffer_count() > 0 {
@@ -1356,10 +1356,13 @@ impl Controller {
         self.close_terminal_session();
         self.studio.drawer.focused = false;
         let previous = std::mem::replace(&mut self.root, target.clone());
+        let was_project = std::mem::replace(&mut self.opts.project, true);
         self.studio
             .recent_roots
             .retain(|p| p != &previous && p != &target);
-        self.studio.recent_roots.insert(0, previous);
+        if was_project {
+            self.studio.recent_roots.insert(0, previous);
+        }
         self.studio.recent_roots.truncate(20);
         self.opts.root.clone_from(&target);
         if self.opts.session_path.is_some() {

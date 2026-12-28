@@ -32,8 +32,8 @@ use zeile_services::{
 };
 use zeile_ui_rune::{
     BufferTab, CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, HoverCard,
-    LiveModuleLayout, LiveUi, QuitConfirm, SidebarPanel, StartPage, ThemePalette, UiCommand,
-    UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
+    LiveModuleLayout, LiveUi, OpenDialog, QuitConfirm, SidebarPanel, StartPage, ThemePalette,
+    UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 
 use crate::agents::AgentStudio;
@@ -71,10 +71,22 @@ pub(crate) const PROMPT_GUARD: Duration = Duration::from_millis(500);
 /// A Tab typed in passing must not aim the Enter after it.
 const CHOICE_REST: Duration = PROMPT_GUARD;
 
+/// What marks the top folder of a project.
+const PROJECT_FILES: &[&str] = &[
+    ".git",
+    "Cargo.toml",
+    "package.json",
+    "go.mod",
+    "pyproject.toml",
+];
+
 /// How the controller starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerOptions {
     pub root: PathBuf,
+    /// Whether `root` is a folder someone opened. Otherwise Zeile only started there, and
+    /// nothing looks through it ([`ServiceHubConfig::explore`]).
+    pub project: bool,
     /// Where the session is saved; `None` disables persistence.
     pub session_path: Option<PathBuf>,
     /// Where approved plugin capabilities are kept; `None` keeps them in memory.
@@ -104,6 +116,7 @@ impl ControllerOptions {
     pub fn isolated(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            project: true,
             session_path: None,
             lockfile_path: None,
             config_path: None,
@@ -124,6 +137,7 @@ impl ControllerOptions {
         Self {
             session_path: session::default_session_path(&root),
             root,
+            project: true,
             lockfile_path: session::default_lockfile_path(),
             config_path: zeile_plugin_host::default_config_path(),
             plugin_dir: session::user_plugin_dir(),
@@ -365,6 +379,8 @@ pub struct Controller {
     pub(crate) shortcuts_requested: bool,
     /// A paste that waits for the system clipboard.
     paste_request: Option<CommandId>,
+    /// The system dialog to show next.
+    pub(crate) open_dialog: Option<OpenDialog>,
     pub(crate) chosen_keymap: Option<KeymapPreset>,
     /// The cursor line the outline last rendered for.
     outline_cursor: Option<(BufferId, usize)>,
@@ -447,6 +463,7 @@ impl Controller {
         };
         let hub = ServiceHub::new(ServiceHubConfig {
             watch: opts.watch,
+            explore: opts.project,
             waker: Some(hub_waker),
             ..ServiceHubConfig::new(root.clone())
         });
@@ -548,6 +565,7 @@ impl Controller {
             chosen_theme: None,
             shortcuts_requested: false,
             paste_request: None,
+            open_dialog: None,
             chosen_keymap: None,
             outline_cursor: None,
             offline: false,
@@ -1800,18 +1818,46 @@ impl Controller {
 
     // ----- LSP -----------------------------------------------------------------------
 
+    /// The folder a language server for `language` works in. Without an open project that is
+    /// the project the file belongs to, or none: a server started in the home folder would
+    /// read all of it.
+    pub(crate) fn lsp_root(&self, language: LanguageId) -> Option<PathBuf> {
+        if self.opts.project {
+            return Some(self.root.clone());
+        }
+        self.ws
+            .buffers()
+            .filter_map(|(_, b)| match b {
+                BufferKind::Text(doc) if doc.language() == language => doc.path(),
+                _ => None,
+            })
+            .find_map(|path| {
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|dir| *dir != self.root)
+                    .find(|dir| PROJECT_FILES.iter().any(|f| dir.join(f).exists()))
+                    .map(Path::to_path_buf)
+            })
+    }
+
     fn ensure_lsp(&mut self, language: LanguageId) {
-        if !self.opts.lsp || self.offline || !self.lsp_started.insert(language) {
+        if !self.opts.lsp || self.offline {
+            return;
+        }
+        let Some(root) = self.lsp_root(language) else {
+            return;
+        };
+        if !self.lsp_started.insert(language) {
             return;
         }
         let started = match self.languages.server(language) {
-            None => self.hub.start_default_lsp(language),
+            None => self.hub.start_default_lsp_in(language, &root),
             Some(ServerChoice::Disabled) => Ok(false),
             Some(ServerChoice::Command { command, args }) => {
                 if self.hub.lsp(language).is_some_and(|c| !c.has_exited()) {
                     Ok(false)
                 } else {
-                    LspServerConfig::custom(command, args, &self.root)
+                    LspServerConfig::custom(command, args, &root)
                         .and_then(|config| self.hub.start_lsp(language, config))
                         .map(|_| true)
                 }
@@ -2600,6 +2646,7 @@ impl Controller {
         });
         self.hub = ServiceHub::new(ServiceHubConfig {
             watch: self.opts.watch && !self.offline,
+            explore: self.opts.project,
             waker: Some(waker),
             ..ServiceHubConfig::new(self.root.clone())
         });
@@ -3622,6 +3669,26 @@ impl EditorHost for Controller {
         self.bump();
     }
 
+    fn take_open_dialog(&mut self) -> Option<(OpenDialog, PathBuf)> {
+        self.open_dialog.take().map(|d| (d, self.root.clone()))
+    }
+
+    fn open_files(&mut self, paths: &[PathBuf]) {
+        self.open_from_system(paths);
+        self.note_focus();
+        self.sync();
+        self.refresh_inspector();
+        self.refresh_agent_view();
+        self.sync_start_page();
+        self.bump();
+    }
+
+    fn open_dialog_failed(&mut self, why: &str) {
+        let hint = format!("{why}. In a terminal, `zeile PATH` opens a file or folder.");
+        self.toast("error", "Could not show the file dialog", &hint);
+        self.bump();
+    }
+
     fn field_takes_text(&self) -> bool {
         self.overlay_takes_text()
             || (self.overlay.is_none()
@@ -3712,6 +3779,7 @@ impl EditorHost for Controller {
             UiCommand::OpenPanel(name) => self.open_panel(&name),
             UiCommand::OpenPluginBuffer(name) => self.toggle_plugin_buffer(&plugin_name(&name)),
             UiCommand::OpenFilePicker => self.open_file_picker(),
+            UiCommand::OpenFolder => self.open_dialog = Some(OpenDialog::Folder),
             UiCommand::OpenGlobalSearch => self.open_global_search(),
             UiCommand::OpenCommandPalette => self.open_command_palette(),
             UiCommand::OpenBufferPicker => self.open_buffer_picker(),

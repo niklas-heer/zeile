@@ -43,7 +43,7 @@ mod templates;
 mod tests;
 mod themes;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use controller::{Controller, ControllerOptions};
 use zeile_ui_rune::LaunchSpec;
@@ -125,15 +125,18 @@ fn main() {
         .collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let (root, files, launched_from_root) = resolve_launch_target(args, cwd, home);
+    let named = matches!(args.as_slice(), [dir] if dir.is_dir());
+    let (root, files, launched_from_root) = resolve_launch_target(args, cwd, home.clone());
+    let project = scripted || opens_project(&root, named, home.as_deref());
     // `/tmp` is `/private/tmp` on macOS: use the real path so sessions and `repot`
     // project paths agree with the workspace root.
     let root = std::fs::canonicalize(&root).unwrap_or(root);
-    let opts = if scripted {
+    let mut opts = if scripted {
         ControllerOptions::isolated(&root)
     } else {
         ControllerOptions::interactive(&root)
     };
+    opts.project = project;
     let mut c = Controller::new(opts);
     if scripted {
         c.scene_theme = scene_theme(&raw);
@@ -205,6 +208,13 @@ fn resolve_launch_target(
     }
 }
 
+/// Whether someone means to work in `root`. An app launcher or a fresh terminal also starts
+/// Zeile in the home folder, and it must not look through all of that. `zeile ~` still does.
+fn opens_project(root: &Path, named: bool, home: Option<&Path>) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    named || (root.parent().is_some() && home.is_none_or(|home| real(home) != real(root)))
+}
+
 /// The theme named by `--theme NAME` or `--theme=NAME` for a scripted render. `dark` and
 /// `light` are Rune's own values for the system appearance and name no theme.
 fn scene_theme(raw: &[String]) -> Option<String> {
@@ -263,6 +273,20 @@ mod launch_tests {
         assert_eq!(files, vec![file]);
         assert!(!from_root);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_chosen_folder_is_a_project() {
+        let home = test_dir("opens-project");
+        let project = home.join("notes");
+        std::fs::create_dir_all(&project).expect("create");
+        let opens = |root: &Path, named| opens_project(root, named, Some(&home));
+        assert!(opens(&project, false), "a terminal in a project");
+        assert!(!opens(&home, false), "the Dock, or a fresh terminal");
+        assert!(!opens(Path::new("/"), false));
+        assert!(opens(&home, true), "`zeile ~` asks for it");
+        assert!(opens_project(&home, false, None));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

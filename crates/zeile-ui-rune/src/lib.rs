@@ -57,11 +57,11 @@ pub use host::{
     GitLogView, GitPromptKind, GitPromptState, GitReviewCheckView, GitReviewCommentView,
     GitReviewDetailView, GitReviewFilter, GitReviewSummaryView, GitSectionKind, GitStashView,
     GitStatusItem, GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchFocus, GitWorkbenchTab,
-    GitWorkbenchView, HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, PalettePreview,
-    PickerKind, PickerOverlay, PickerRow, PreviewLine, PromptOverlay, QuitConfirm, RecentProject,
-    SearchOverlay, SearchRow, SettingsCategoryTab, SettingsCmd, SettingsView, SidebarPanel,
-    StartPage, SurfaceItem, ThemeFilter, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay,
-    UiWaker, ViewPrefs, VmTelemetry,
+    GitWorkbenchView, HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, OpenDialog,
+    PalettePreview, PickerKind, PickerOverlay, PickerRow, PreviewLine, PromptOverlay, QuitConfirm,
+    RecentProject, SearchOverlay, SearchRow, SettingsCategoryTab, SettingsCmd, SettingsView,
+    SidebarPanel, StartPage, SurfaceItem, ThemeFilter, ThemePickerOverlay, ThemeRow, UiCommand,
+    UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 pub use icons::{icon_exists, icon_names};
 pub use keys::{key_inputs, mac_command_as_ctrl};
@@ -374,6 +374,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     }
     s.now.set(now);
     clipboard::sync(s, tx);
+    show_open_dialog(s, tx);
     follow_caret(s, tx);
     sync_pane_scroll(s, tx);
     follow_canvas_selection(s, tx);
@@ -920,6 +921,31 @@ fn on_quit_request(s: &mut UiState, _tx: &mut Tx) -> QuitResponse {
     }
 }
 
+/// Shows the system dialog the host asked for.
+fn show_open_dialog(s: &mut UiState, tx: &mut Tx) {
+    let Some((dialog, directory)) = s.host.take_open_dialog() else {
+        return;
+    };
+    let options = rune::FileDialogOptions {
+        directory: Some(directory),
+        // Only a Mac's dialog can offer both at once.
+        allow_directories: true,
+        ..Default::default()
+    };
+    match dialog {
+        OpenDialog::Files => tx.open_files(options, |s: &mut UiState, picked, _| match picked {
+            Ok(Some(paths)) => s.host.open_files(&paths),
+            Ok(None) => {}
+            Err(e) => s.host.open_dialog_failed(&e.to_string()),
+        }),
+        OpenDialog::Folder => tx.open_folder(options, |s: &mut UiState, picked, _| match picked {
+            Ok(Some(path)) => s.host.open_files(&[path]),
+            Ok(None) => {}
+            Err(e) => s.host.open_dialog_failed(&e.to_string()),
+        }),
+    }
+}
+
 /// The app is exiting (Rune may skip destructors): flush the session, stop services.
 fn on_quit(s: &mut UiState, _tx: &mut Tx) {
     s.host.shutdown();
@@ -984,6 +1010,7 @@ pub fn build_app(mut host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiSta
         .on_modifiers(shortcuts::modifiers)
         .on_ime(on_ime)
         .on_close_request(on_close_request)
+        .on_open_files(|s, paths, _| s.host.open_files(paths))
         .on_quit_request(on_quit_request)
         .on_quit(on_quit)
         .on_close(on_quit);

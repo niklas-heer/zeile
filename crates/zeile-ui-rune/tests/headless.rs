@@ -1270,6 +1270,7 @@ fn toasts_stack_bottom_right_and_dismiss() {
 fn start_page_offers_keymaps_themes_and_recents() {
     let mut host = SimpleHost::new(Workspace::with_text(RUST));
     host.set_start_page(Some(StartPage {
+        no_folder: false,
         palettes: Default::default(),
         design: None,
         sandbox: false,
@@ -3080,6 +3081,7 @@ mod wave2_v060 {
     fn start_page_offers_six_homes_in_a_three_by_two_grid() {
         let mut host = SimpleHost::new(Workspace::with_text(RUST));
         host.set_start_page(Some(StartPage {
+            no_folder: false,
             palettes: Default::default(),
             design: None,
             sandbox: false,

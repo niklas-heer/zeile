@@ -21,6 +21,7 @@ fn shortcut(name: &str) -> Option<(&'static str, UiCommand)> {
         "ask" => ("start-ask", UiCommand::RunCommand(CommandId::ChangeZeile)),
         "tour" => ("start-tour", UiCommand::StartTour),
         "open" => ("start-open", UiCommand::OpenFilePicker),
+        "folder" => ("start-folder", UiCommand::OpenFolder),
         "note" => ("start-note", UiCommand::NewNote),
         "environments" => ("start-environments", UiCommand::OpenEnvironments),
         "themes" => ("start-choose-theme", UiCommand::OpenThemePicker),
@@ -244,7 +245,7 @@ pub(crate) fn start_page(t: &Theme, page: &StartPage, asks: bool) -> El {
                 .collect();
             let body = match root.id.as_str() {
                 "welcome" => {
-                    column = column.child(hero(t, Some((root, &children)), page.sandbox, asks));
+                    column = column.child(hero(t, Some((root, &children)), page, asks));
                     continue;
                 }
                 "keymaps" => keymaps(t, &page.keymap, Some(&children), page.sandbox),
@@ -256,7 +257,7 @@ pub(crate) fn start_page(t: &Theme, page: &StartPage, asks: bool) -> El {
         }
     } else {
         column = column
-            .child(hero(t, None, false, asks))
+            .child(hero(t, None, page, asks))
             .child(section(
                 t,
                 "Keymap",
@@ -339,10 +340,19 @@ fn wordmark(t: &Theme) -> El {
         ))
 }
 
+/// The button for a window without a folder: action, label, icon, and help.
+const FOLDER: (&str, &str, &str, &str) = (
+    "folder",
+    "Open Folder",
+    "folder",
+    "Choose a folder to work in",
+);
+
 /// The first-minute invitation: a clear headline and concrete promise, a live Morrow preview
 /// of the one-line buffer-switcher filter and sandbox/install flow, the amber "Make Zeile
 /// yours" primary CTA, and Live Notes plus file actions right beside it.
-fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, sandbox: bool, asks: bool) -> El {
+fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, page: &StartPage, asks: bool) -> El {
+    let sandbox = page.sandbox;
     let (headline, subtitle) = design.map_or((HERO_HEADLINE, HERO_SUBTITLE), |(n, _)| {
         (n.text.as_str(), n.detail.as_str())
     });
@@ -388,6 +398,12 @@ fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, sandbox: bool, asks: b
                 buttons = buttons.child(b);
             }
         }
+        // The design does not know whether a folder is open.
+        let offered = |n: &&UiNode| n.action.as_ref().is_some_and(|a| a.name == FOLDER.0);
+        if page.no_folder && !children.iter().any(offered) {
+            let (name, label, icon, help) = FOLDER;
+            buttons = buttons.children(add(name, label, icon, help, children.len().max(1)));
+        }
     } else {
         for (i, (name, label, icon, help)) in [
             ("workshop", "Make Zeile yours", "sparkles", WORKSHOP_HELP),
@@ -397,8 +413,13 @@ fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, sandbox: bool, asks: b
                 "open",
                 "Open File",
                 "file",
-                "Open a file from this workspace",
+                if page.no_folder {
+                    "Choose a file on this computer"
+                } else {
+                    "Open a file from this workspace"
+                },
             ),
+            FOLDER,
             (
                 "note",
                 "New Note",
@@ -413,6 +434,7 @@ fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, sandbox: bool, asks: b
             ),
         ]
         .into_iter()
+        .filter(|(name, ..)| page.no_folder || *name != FOLDER.0)
         .enumerate()
         {
             if let Some(b) = add(name, label, icon, help, i) {
@@ -995,6 +1017,7 @@ mod tests {
     ) -> Runtime<UiState> {
         host.set_theme(ThemePalette::named(theme), theme);
         host.set_start_page(Some(StartPage {
+            no_folder: false,
             palettes: Default::default(),
             design: None,
             sandbox: false,
@@ -1271,6 +1294,29 @@ mod tests {
         assert!(cmds.contains(&UiCommand::OpenFilePicker), "{cmds:?}");
         assert!(cmds.contains(&UiCommand::OpenEnvironments), "{cmds:?}");
         assert!(cmds.contains(&UiCommand::NewNote), "{cmds:?}");
+    }
+
+    #[test]
+    fn only_a_page_without_a_folder_offers_to_open_one() {
+        let mut rt = runtime((1050.0, 640.0), 0);
+        let has = |rt: &Runtime<UiState>| {
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("start-folder"))
+        };
+        assert!(!has(&rt));
+        let host = rt.state.host_as_mut::<SimpleHost>().expect("a host");
+        let mut page = crate::EditorHost::start_page(host).cloned().expect("open");
+        page.no_folder = true;
+        host.set_start_page(Some(page));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(has(&rt));
+        let canvas = (1050.0, 640.0);
+        assert!(inside_canvas(rect(&rt, "start-folder"), canvas));
+        rt.click("start-folder");
+        rt.frame(1.0 / 60.0);
+        assert!(commands(&rt).contains(&UiCommand::OpenFolder));
     }
 
     #[test]
