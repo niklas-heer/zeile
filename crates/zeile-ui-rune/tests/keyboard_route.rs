@@ -6,7 +6,8 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use zeile_core::{Mode, Workspace};
 use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
 use zeile_ui_rune::{
-    CapabilityPrompt, EditorHost, LaunchSpec, SidebarPanel, SimpleHost, UiCommand, UiState,
+    CapabilityAsk, CapabilityPrompt, EditorHost, LaunchSpec, SidebarPanel, SimpleHost, UiCommand,
+    UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -250,6 +251,72 @@ fn a_trusted_prompt_takes_focus_and_keys_from_sidebar_controls() {
     );
     assert!(actions(&rt).is_empty());
     assert_eq!(text(&rt), TEXT);
+}
+
+#[test]
+fn a_long_permission_question_scrolls_and_keeps_its_answers_in_view() {
+    let mut rt = runtime(SidebarSide::Left);
+    let lines: Vec<String> = (0..90)
+        .map(|i| format!("Key {i} runs another command"))
+        .collect();
+    let ask = |entered| CapabilityAsk {
+        title: "Agent wants to change what some keys do".into(),
+        yes: "Allow".into(),
+        can_wait: true,
+        entered,
+        ready: true,
+        ..CapabilityAsk::default()
+    };
+    for ask in [None, Some(ask(true)), Some(ask(false))] {
+        let reads = ask.as_ref().is_none_or(|ask| ask.entered);
+        let show = |rt: &mut Runtime<UiState>, prompt| {
+            let host = rt.state.host_as_mut::<SimpleHost>();
+            host.expect("simple host").set_capability_prompt(prompt);
+            settle(rt);
+        };
+        show(&mut rt, None);
+        show(
+            &mut rt,
+            Some(CapabilityPrompt {
+                plugin: "deploy".into(),
+                lines: lines.clone(),
+                expanded: false,
+                ask,
+            }),
+        );
+        let height = SIZE.1;
+        let rect = |rt: &Runtime<UiState>, key: &str| {
+            let found = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key));
+            found.unwrap_or_else(|| panic!("no {key}")).rect
+        };
+        for key in ["capability-approve", "capability-deny"] {
+            let [_, y, _, h] = rect(&rt, key);
+            assert!(y >= 0.0 && y + h <= height, "{key} at {y}");
+        }
+        let offset = |rt: &Runtime<UiState>| rt.scroll_offset_f64("capability-lines").unwrap().1;
+        assert_eq!(offset(&rt), 0.0);
+        press(&mut rt, Key::PageDown);
+        assert_eq!(offset(&rt) > 50.0, reads);
+        if !reads {
+            continue;
+        }
+        for _ in 0..30 {
+            press(&mut rt, Key::PageDown);
+        }
+        let [_, top, _, view] = rect(&rt, "capability-lines");
+        let last = rt
+            .elements()
+            .into_iter()
+            .rfind(|e| e.text.as_deref().is_some_and(|t| t.contains("Key 89 ")));
+        let last = last.expect("every line is there").rect;
+        assert!(
+            last[1] >= top && last[1] + last[3] <= top + view,
+            "{last:?}"
+        );
+    }
 }
 
 #[test]

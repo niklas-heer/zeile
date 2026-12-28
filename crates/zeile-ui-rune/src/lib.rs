@@ -463,6 +463,9 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.host.ime_commit(text);
             return true;
         }
+        if scroll_prompt(s, ev, tx) {
+            return true;
+        }
     }
     let preset = s.host.workspace().keymap().preset();
     let mac = cfg!(target_os = "macos");
@@ -654,6 +657,22 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.quit();
     }
     used
+}
+
+/// Page Up and Page Down read on in a long permission question. One that opened on its own
+/// leaves the keyboard to the editor.
+fn scroll_prompt(s: &UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let ask = s.host.capability_prompt().and_then(|p| p.ask.as_ref());
+    if ask.is_some_and(CapabilityAsk::is_uninvited) || ev.mods != rune::Mods::default() {
+        return false;
+    }
+    let by = match ev.key {
+        rune::Key::PageUp => -120.0,
+        rune::Key::PageDown => 120.0,
+        _ => return false,
+    };
+    tx.scroll_by_f64(overlay::PROMPT_LINES, None, Some(by));
+    true
 }
 
 /// What a key with Option means on a Mac: a character or an `Alt` shortcut, depending on what

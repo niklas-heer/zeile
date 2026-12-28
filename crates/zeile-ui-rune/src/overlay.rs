@@ -1902,6 +1902,23 @@ fn group_keys(ws: &zeile_core::Workspace, typed: &str) -> Vec<String> {
 }
 
 /// The question about something an agent made, in the style of the connection prompt.
+/// The key of [`prompt_lines`].
+pub(crate) const PROMPT_LINES: &str = "capability-lines";
+
+/// What a yes allows, on its card. A long list scrolls, so the answers stay in view below it.
+fn prompt_lines(window: (f32, f32)) -> El {
+    col()
+        .key(PROMPT_LINES)
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .padding(10.0)
+        .radius(8.0)
+        .max_h((window.1 * 0.5).max(96.0))
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(20.0)
+}
+
 fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32, f32)) -> El {
     let quiet = |line: &str| {
         text(line.to_owned())
@@ -1946,12 +1963,7 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
                 .min_w(0.0)
                 .wrap()
         };
-        col()
-            .key("capability-lines")
-            .w_full()
-            .gap(5.0)
-            .padding(10.0)
-            .radius(8.0)
+        prompt_lines(window)
             .fill(t.raised)
             .border(1.0, t.hairline)
             .children(p.lines.iter().map(line))
@@ -2069,12 +2081,7 @@ pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt, window: (f32, f3
                 .color(t.muted)
                 .wrap(),
         );
-    let mut list = col()
-        .w_full()
-        .gap(5.0)
-        .padding(10.0)
-        .radius(8.0)
-        .fill(t.raised);
+    let mut list = prompt_lines(window).fill(t.raised);
     if p.lines.is_empty() {
         list = list.child(
             text("• nothing: the plugin is pure")

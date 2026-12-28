@@ -175,7 +175,7 @@ pub struct LiveGrantPrompt {
     /// Plugin names of modules it takes over from a client with the same name that left.
     pub continues: Vec<String>,
     /// Everything the person allowed those modules before, in words that follow “may”, each
-    /// with the plugin names of the modules it counts for.
+    /// with the plugin names of the modules it counts for, or with the keys.
     pub keeps: Vec<(String, Vec<String>)>,
 }
 
