@@ -937,7 +937,7 @@ fn render_row(s: &UiState, pane_id: PaneId, row_idx: usize) -> El {
     let active = pane_id == s.host.workspace().active_pane_id();
     let t = pane_theme(&t, pane_style(&t, active));
     let line_h = s.metrics().line_h;
-    let Some(spec) = s.row_spec(pane_id, row_idx) else {
+    let Some((spec, meta)) = s.row_spec_and_meta(pane_id, row_idx) else {
         return el().w_full().h(line_h);
     };
     s.note_visible(pane_id, spec.source_line);
@@ -948,8 +948,10 @@ fn render_row(s: &UiState, pane_id: PaneId, row_idx: usize) -> El {
     };
     let fixed = !pane.projection.is_rich()
         || matches!(ws.buffer(pane.buffer_id), Some(BufferKind::Generated(_)));
-    match &spec.kind {
-        RowKind::Island(kind) => render_island(s, &t, pane_id, &spec, kind, fixed),
+    if let RowKind::Island(kind) = &spec.kind {
+        return render_island(s, &t, pane_id, &spec, kind, fixed);
+    }
+    match spec.kind {
         RowKind::GeneratedLine { depth } => {
             let chevron = match ws.buffer(pane.buffer_id) {
                 Some(BufferKind::Generated(g)) => g
@@ -957,10 +959,10 @@ fn render_row(s: &UiState, pane_id: PaneId, row_idx: usize) -> El {
                     .is_some_and(|l| l.action.is_some() && !(l.section == "diff" && l.depth > 0)),
                 _ => false,
             };
-            generated_row(s, &t, pane_id, spec.clone(), *depth, focused, chevron)
+            generated_row(s, &t, pane_id, spec, depth, focused, chevron)
         }
-        _ if fixed => code_row(s, &t, pane_id, spec.clone(), focused),
-        _ => markdown_row(s, &t, pane_id, spec.clone(), focused),
+        _ if fixed => code_row(s, &t, pane_id, meta, spec, focused),
+        _ => markdown_row(s, &t, pane_id, spec, focused),
     }
 }
 
@@ -985,6 +987,17 @@ fn hscrolled(body: El, sx: f32, under: Vec<El>, over: Option<El>) -> El {
         .children(under)
         .child(body.ml(-sx))
         .children(over)
+}
+
+/// Applies pre-baked border and radius of `editor.current_line`.
+fn apply_current_line(mut el: El, cur: crate::theme::BakedCurrentLine) -> El {
+    if let Some((w, c)) = cur.border {
+        el = el.border(w, c);
+    }
+    if let Some(rad) = cur.radius {
+        el = el.radius(rad);
+    }
+    el
 }
 
 /// Applies `border`, `border_width`, and `radius` from a `FILL` part style (`editor.current_line`).
@@ -1115,18 +1128,12 @@ fn indent_guides(
             } else {
                 None
             };
-            let style = t.styles.get(Part::IndentGuide, state);
-            let color =
-                style
-                    .bg
-                    .map(paint)
-                    .unwrap_or(if active { t.guide_active } else { t.guide });
-            let w = style.width.map_or(1.0, f32::from);
+            let guide = t.baked_guide(focused, active);
             el().absolute((f32::from(l) * step - sx).round() + 0.5, 0.0)
                 .part_tag(Part::IndentGuide, state)
-                .w(w)
+                .w(guide.width)
                 .h(m.line_h)
-                .fill(color)
+                .fill(guide.color)
         })
         .collect()
 }
@@ -1141,11 +1148,17 @@ fn line_number(spec: &RowSpec, relative: bool, caret_line: usize) -> String {
     }
 }
 
-fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: bool) -> El {
+fn code_row(
+    s: &UiState,
+    t: &Theme,
+    pane_id: PaneId,
+    meta: crate::state::PaneMeta,
+    spec: RowSpec,
+    focused: bool,
+) -> El {
     let ws = s.host.workspace();
     let prefs = s.host.view_prefs();
     let m = s.metrics();
-    let meta = s.pane_meta(pane_id);
     let caret = spec.carets.iter().find(|c| c.is_primary).copied();
     let diag = spec.diagnostics.first().cloned();
     // A line the followed agent just edited: a violet wash and a glowing left edge.
@@ -1153,33 +1166,22 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
         ws.pane(pane_id)
             .is_some_and(|p| b.highlights(p.buffer_id, spec.source_line))
     });
-    let cur = t.part_in(
-        Part::CurrentLine,
-        if focused {
-            PartState::Focused
-        } else {
-            PartState::Inactive
-        },
-    );
+    let cur = t.baked_current_line(focused);
     let bg = if agent_edit {
         t.agent.alpha(if t.dark { 0.13 } else { 0.1 })
-    } else if spec.is_active && focused {
-        cur.bg.map(paint).unwrap_or(t.accent_soft)
-    } else if spec.is_active
-        && let Some(cbg) = cur.bg
-    {
-        paint(cbg)
+    } else if spec.is_active {
+        cur.bg
     } else {
         t.editor_bg(focused)
     };
-    let c_state = caret_state(focused, ws.mode());
-    let c_style = t.part_in(Part::Caret, c_state);
-    let caret_shape = caret
-        .map(|c| resolve_caret_shape(c, focused, ws.mode(), ws.keymap().is_pending(), c_style));
-    let (caret_bg, caret_fg) = if caret.is_some() {
-        t.caret_colors(c_state, focused, bg)
+    let (caret_info, caret_shape, caret_bg, caret_fg) = if let Some(c) = caret {
+        let c_state = caret_state(focused, ws.mode());
+        let c_style = t.part_in(Part::Caret, c_state);
+        let shape = resolve_caret_shape(c, focused, ws.mode(), ws.keymap().is_pending(), c_style);
+        let (cbg, cfg) = t.caret_colors(c_state, focused, bg);
+        (Some((c_state, c_style)), Some(shape), cbg, cfg)
     } else {
-        (t.caret, t.on_caret)
+        (None, None, t.caret, t.on_caret)
     };
     let composed = compose_row(
         &spec,
@@ -1222,7 +1224,8 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     }
     let mut over = None;
     let caret_col = caret.and_then(|_| caret_column(&spec));
-    if let (Some(shape), Some(col)) = (caret_shape, caret_col) {
+    if let (Some((c_state, c_style)), Some(shape), Some(col)) = (caret_info, caret_shape, caret_col)
+    {
         let layer = caret_layer(
             t,
             m,
@@ -1244,11 +1247,12 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     let mut r = row().w_full().h(m.line_h).center_y().fill(bg).clip_x();
     r = r.part_tag(spec.is_active.then_some(Part::CurrentLine), None);
     if spec.is_active {
-        r = apply_fill(r, cur);
+        r = apply_current_line(r, cur);
     }
     // Plugin gutter marks and inline chips show on the active source pane only.
     let plugin_lines = crate::surface::shows_line_items(s, pane_id);
-    if s.zen.get() {
+    let zen = s.zen.get();
+    if zen {
         r = r.child(el().w(text_x).shrink_by(0.0));
     } else {
         r = r.child(gutter(
@@ -1263,14 +1267,15 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
             meta.caret_line,
             plugin_lines,
         ));
-        if m.text_pad_x > 0.0 {
-            r = r.child(el().w(m.text_pad_x).shrink_by(0.0));
-        }
     }
-    r = r.child(hscrolled(body, sx, under, over));
+    let mut sc = hscrolled(body, sx, under, over);
     if m.text_pad_x > 0.0 {
-        r = r.child(el().w(m.text_pad_x).shrink_by(0.0));
+        if !zen {
+            sc = sc.ml(m.text_pad_x);
+        }
+        sc = sc.mr(m.text_pad_x);
     }
+    r = r.child(sc);
     if let Some(d) = diag {
         let tone = t.severity_color(d.severity);
         r = r.child(
@@ -1325,14 +1330,7 @@ fn gutter(
     plugin_lines: bool,
 ) -> El {
     let line_h = m.line_h;
-    let g_state = if !focused {
-        Some(PartState::Inactive)
-    } else if spec.is_active {
-        Some(PartState::Selected)
-    } else {
-        None
-    };
-    let gs = t.styles.get(Part::Gutter, g_state);
+    let gs = t.baked_gutter(focused, spec.is_active);
     let mark = if agent_edit {
         el().w(3.0)
             .h(line_h)
@@ -1345,20 +1343,11 @@ fn gutter(
             .radius(1.5)
             .fill(t.gutter_color(spec.gutter).unwrap_or(Color::TRANSPARENT))
     };
-    let num_size = gs.size.map_or(m.font, f32::from);
-    let num_weight = gs
-        .weight
-        .map_or(if spec.is_active { 600.0 } else { 400.0 }, f32::from);
-    let default_fg = match (spec.is_active, focused) {
-        (true, true) => t.accent,
-        (true, false) => t.muted,
-        _ => t.dim,
-    };
-    let num_fg = gs.fg.map(paint).unwrap_or(default_fg);
+    let num_size = gs.size.unwrap_or(m.font);
     let number = text(line_number(spec, relative, caret_line))
-        .font(TextStyle::new(num_size, num_weight).mono())
+        .font(TextStyle::new(num_size, gs.weight).mono())
         .font_features([(*b"tnum", 1)])
-        .color(num_fg);
+        .color(gs.fg);
     let folded = s
         .host
         .workspace()
@@ -1400,12 +1389,10 @@ fn gutter(
         g = g.px(m.gutter_pad_x);
     }
     if let Some(bg) = gs.bg {
-        g = g.fill(paint(bg));
+        g = g.fill(bg);
     }
-    match (gs.border_width.map(f32::from), gs.border.map(paint)) {
-        (Some(w), Some(c)) if w > 0.0 => g = g.border_sides([0.0, w, 0.0, 0.0], c),
-        (None, Some(c)) => g = g.border_sides([0.0, 1.0, 0.0, 0.0], c),
-        _ => {}
+    if let Some((w, c)) = gs.border {
+        g = g.border_sides([0.0, w, 0.0, 0.0], c);
     }
     g.child(el().w(4.0))
         .child(mark)

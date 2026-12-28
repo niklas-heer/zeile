@@ -755,6 +755,31 @@ enum FaceSize {
     Pill(f32),
 }
 
+/// Pre-resolved gutter style for one `(focused, active)` state, baked once per theme change.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BakedGutter {
+    pub fg: Color,
+    pub bg: Option<Color>,
+    pub border: Option<(f32, Color)>,
+    pub size: Option<f32>,
+    pub weight: f32,
+}
+
+/// Pre-resolved indent guide style for one `(focused, active)` state.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BakedGuide {
+    pub color: Color,
+    pub width: f32,
+}
+
+/// Pre-resolved current-line style for focused or inactive panes.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BakedCurrentLine {
+    pub bg: Color,
+    pub border: Option<(f32, Color)>,
+    pub radius: Option<f32>,
+}
+
 /// Pre-resolved span attributes for one [`DisplayFace`], baked once per theme change so
 /// [`Theme::face_span`] is a single array lookup.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1020,6 +1045,11 @@ pub(crate) struct Theme {
     pub(crate) diag_warning: Color,
     pub(crate) diag_info: Color,
     pub(crate) diag_hint: Color,
+    /// Pre-baked gutter, indent-guide, and current-line styles so code rows never call
+    /// `StyleTable::get` or sRGB-to-linear `paint` per row.
+    gutter_styles: [BakedGutter; 4],
+    guide_styles: [BakedGuide; 4],
+    current_line_styles: [BakedCurrentLine; 2],
     /// Pre-baked [`DisplayFace`] spans, indexed by [`face_index`].
     faces: [BakedFace; FACE_COUNT],
 }
@@ -1208,8 +1238,12 @@ impl Theme {
             diag_warning: warning,
             diag_info: info,
             diag_hint: muted,
+            gutter_styles: [BakedGutter::default(); 4],
+            guide_styles: [BakedGuide::default(); 4],
+            current_line_styles: [BakedCurrentLine::default(); 2],
             faces: [BakedFace::default(); FACE_COUNT],
         };
+        theme.bake_row_styles(false);
         theme.faces = theme.bake_faces(false);
         theme
     }
@@ -1283,7 +1317,85 @@ impl Theme {
             self.diag_hint = paint(fg);
         }
 
+        self.bake_row_styles(true);
         self.faces = self.bake_faces(true);
+    }
+
+    fn bake_row_styles(&mut self, styled: bool) {
+        let parse_border =
+            |s: &PartStyle| match (s.border_width.map(f32::from), s.border.map(paint)) {
+                (Some(w), Some(c)) if w > 0.0 => Some((w, c)),
+                (None, Some(c)) => Some((1.0, c)),
+                _ => None,
+            };
+        for focused in [false, true] {
+            let fi = usize::from(focused);
+            let cur = if styled {
+                *self.part_in(
+                    Part::CurrentLine,
+                    if focused {
+                        PartState::Focused
+                    } else {
+                        PartState::Inactive
+                    },
+                )
+            } else {
+                PartStyle::PLAIN
+            };
+            self.current_line_styles[fi] = BakedCurrentLine {
+                bg: cur.bg.map(paint).unwrap_or(if focused {
+                    self.accent_soft
+                } else {
+                    self.editor_bg_inactive
+                }),
+                border: parse_border(&cur),
+                radius: cur.radius.map(f32::from),
+            };
+
+            for active in [false, true] {
+                let idx = (fi << 1) | usize::from(active);
+                let g_state = if !focused {
+                    Some(PartState::Inactive)
+                } else if active {
+                    Some(PartState::Selected)
+                } else {
+                    None
+                };
+                let gs = if styled {
+                    *self.styles.get(Part::Gutter, g_state)
+                } else {
+                    PartStyle::PLAIN
+                };
+                let default_fg = match (active, focused) {
+                    (true, true) => self.accent,
+                    (true, false) => self.muted,
+                    _ => self.dim,
+                };
+                self.gutter_styles[idx] = BakedGutter {
+                    fg: gs.fg.map(paint).unwrap_or(default_fg),
+                    bg: gs.bg.map(paint),
+                    border: parse_border(&gs),
+                    size: gs.size.map(f32::from),
+                    weight: gs
+                        .weight
+                        .map_or(if active { 600.0 } else { 400.0 }, f32::from),
+                };
+
+                let ig_s = if styled {
+                    *self.styles.get(Part::IndentGuide, g_state)
+                } else {
+                    PartStyle::PLAIN
+                };
+                self.guide_styles[idx] = BakedGuide {
+                    color: ig_s.bg.map(paint).unwrap_or(if active {
+                        self.guide_active
+                    } else {
+                        self.guide
+                    }),
+                    width: ig_s.width.map_or(1.0, f32::from),
+                };
+            }
+        }
     }
 
     fn base_face(&self, face: DisplayFace) -> BakedFace {
@@ -1459,6 +1571,24 @@ impl Theme {
         } else {
             self.selection_inactive
         }
+    }
+
+    /// Pre-baked gutter style for a row's focus and active state.
+    #[inline]
+    pub(crate) const fn baked_gutter(&self, focused: bool, active: bool) -> BakedGutter {
+        self.gutter_styles[(focused as usize) << 1 | (active as usize)]
+    }
+
+    /// Pre-baked indent-guide style for a guide's focus and active state.
+    #[inline]
+    pub(crate) const fn baked_guide(&self, focused: bool, active: bool) -> BakedGuide {
+        self.guide_styles[(focused as usize) << 1 | (active as usize)]
+    }
+
+    /// Pre-baked current-line style for a focused or inactive pane.
+    #[inline]
+    pub(crate) const fn baked_current_line(&self, focused: bool) -> BakedCurrentLine {
+        self.current_line_styles[focused as usize]
     }
 
     /// Estimated line height for rich prose rows, scaled when `editor.prose` changes `size`.

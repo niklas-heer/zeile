@@ -755,7 +755,6 @@ impl UiState {
         entry.metrics = metrics;
         entry.rows.clear();
         self.hit_rows.borrow_mut().retain(|&(p, _), _| p != pane);
-        let md_line_h = self.theme().prose_line_h();
         let computed = self.with_projection(pane, |p| {
             let ws = self.host.workspace();
             let insert = pane == ws.active_pane_id() && ws.has_bar_caret();
@@ -783,6 +782,7 @@ impl UiState {
             let estimates = if meta.fixed_height {
                 Vec::new()
             } else {
+                let md_line_h = self.theme().prose_line_h();
                 (0..p.row_count())
                     .map(|r| p.estimated_row_height(r, md_line_h))
                     .collect()
@@ -814,23 +814,27 @@ impl UiState {
             .unwrap_or_else(|| self.metrics().line_h)
     }
 
-    /// The spec of one row, projecting a window of rows on a miss.
-    pub(crate) fn row_spec(&self, pane: PaneId, row: usize) -> Option<RowSpec> {
+    /// The spec of one row together with its pane metadata, refreshing the cache once.
+    pub(crate) fn row_spec_and_meta(
+        &self,
+        pane: PaneId,
+        row: usize,
+    ) -> Option<(RowSpec, PaneMeta)> {
         self.refresh(pane);
-        if let Some(spec) = self
-            .cache
-            .borrow()
-            .get(&pane)
-            .and_then(|c| c.rows.get(&row))
-        {
-            return Some(spec.clone());
-        }
-        let count = self.pane_meta(pane).row_count;
-        if row >= count {
+        let meta = {
+            let cache = self.cache.borrow();
+            let entry = cache.get(&pane)?;
+            let meta = entry.meta.unwrap_or(PaneMeta::EMPTY);
+            if let Some(spec) = entry.rows.get(&row) {
+                return Some((spec.clone(), meta));
+            }
+            meta
+        };
+        if row >= meta.row_count {
             return None;
         }
         let start = row.saturating_sub(WINDOW_BEFORE);
-        let end = (row + WINDOW_AFTER).min(count);
+        let end = (row + WINDOW_AFTER).min(meta.row_count);
         let built: Vec<RowSpec> = self.with_projection(pane, |p| p.rows(start..end).collect())?;
         let mut cache = self.cache.borrow_mut();
         let entry = cache.entry(pane).or_default();
@@ -841,7 +845,12 @@ impl UiState {
             }
             entry.rows.insert(spec.row_idx, spec);
         }
-        found
+        found.map(|spec| (spec, meta))
+    }
+
+    /// The spec of one row, projecting a window of rows on a miss.
+    pub(crate) fn row_spec(&self, pane: PaneId, row: usize) -> Option<RowSpec> {
+        self.row_spec_and_meta(pane, row).map(|(spec, _)| spec)
     }
 
     /// Pane and buffer numbers start over on project switch. Discard the

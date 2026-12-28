@@ -416,52 +416,56 @@ pub(crate) fn compose_row(
     }
 
     // 2b. The bracket pair at the caret: a quiet fill and a bolder weight.
-    let bracket_style = theme.part(Part::Bracket);
-    for b in &row.bracket_marks {
-        let (bs, be) = (clamp(b.start), clamp(b.end));
-        if bs < be {
-            let (s, e) = map.range(bs, be);
-            let sp = if caret_cell == Some(bs)
-                || push_styled_box(&mut boxes, s..e, theme.bracket_bg, bracket_style)
-            {
-                span(s, e).weight(700.0)
-            } else {
-                span(s, e).bg(theme.bracket_bg, 0.0).weight(700.0)
-            };
-            spans.push(sp);
+    if !row.bracket_marks.is_empty() {
+        let bracket_style = theme.part(Part::Bracket);
+        for b in &row.bracket_marks {
+            let (bs, be) = (clamp(b.start), clamp(b.end));
+            if bs < be {
+                let (s, e) = map.range(bs, be);
+                let sp = if caret_cell == Some(bs)
+                    || push_styled_box(&mut boxes, s..e, theme.bracket_bg, bracket_style)
+                {
+                    span(s, e).weight(700.0)
+                } else {
+                    span(s, e).bg(theme.bracket_bg, 0.0).weight(700.0)
+                };
+                spans.push(sp);
+            }
         }
     }
 
     // 3. Selections.
-    let sel_style = theme.part_in(
-        Part::Selection,
-        if style.focused {
-            PartState::Focused
-        } else {
-            PartState::Inactive
-        },
-    );
-    for sel in &row.selections {
-        let (ss, se) = (clamp(sel.start), clamp(sel.end));
-        let parts = match caret_cell.filter(|at| (ss..se).contains(at)) {
-            Some(at) => [(ss, at), (next_char_end(text, at), se)],
-            None => [(ss, se), (se, se)],
-        };
-        let color = if sel.is_primary {
-            theme.selection_bg(style.focused)
-        } else {
-            theme.selection_secondary
-        };
-        for (ss, se) in parts {
-            if ss < se {
-                let (s, e) = map.range(ss, se);
-                if sel.is_primary && push_styled_box(&mut boxes, s..e, color, sel_style) {
-                    continue;
+    if !row.selections.is_empty() {
+        let sel_style = theme.part_in(
+            Part::Selection,
+            if style.focused {
+                PartState::Focused
+            } else {
+                PartState::Inactive
+            },
+        );
+        for sel in &row.selections {
+            let (ss, se) = (clamp(sel.start), clamp(sel.end));
+            let parts = match caret_cell.filter(|at| (ss..se).contains(at)) {
+                Some(at) => [(ss, at), (next_char_end(text, at), se)],
+                None => [(ss, se), (se, se)],
+            };
+            let color = if sel.is_primary {
+                theme.selection_bg(style.focused)
+            } else {
+                theme.selection_secondary
+            };
+            for (ss, se) in parts {
+                if ss < se {
+                    let (s, e) = map.range(ss, se);
+                    if sel.is_primary && push_styled_box(&mut boxes, s..e, color, sel_style) {
+                        continue;
+                    }
+                    let mut sp = span(s, e);
+                    sp.bg = Some(color);
+                    sp.bg_pad = 0.0;
+                    spans.push(sp);
                 }
-                let mut sp = span(s, e);
-                sp.bg = Some(color);
-                sp.bg_pad = 0.0;
-                spans.push(sp);
             }
         }
     }
