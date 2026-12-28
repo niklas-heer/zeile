@@ -79,8 +79,12 @@ impl Editor {
 
     /// Installs or replaces plugin `name`, and says yes to what it may do.
     pub(crate) fn plugin(&mut self, name: &str, extensions: &str) {
+        self.install(name, &source(extensions));
+    }
+
+    fn install(&mut self, name: &str, source: &str) {
         let path = self.root.join(format!("{name}.mr"));
-        std::fs::write(&path, source(extensions)).unwrap();
+        std::fs::write(&path, source).unwrap();
         if self.c.plugins.plugin(name).is_some() {
             self.c.plugins.reload_plugin(name).unwrap();
         } else {
@@ -88,6 +92,13 @@ impl Editor {
         }
         self.c.plugins.approve_plugin(name).unwrap();
         self.c.poll(0.0);
+    }
+
+    /// Makes plugin `name` do `body` around `command`.
+    fn plugin_that(&mut self, name: &str, command: &str, kind: &str, body: &str) {
+        let declared = format!("advice: [{}]", advice(command, kind, "act"));
+        let own = format!("editor.Event::Action(_) => {{\n{body}\nstate\n}},\n_ => state,");
+        self.install(name, &source(&declared).replace(ACTIONS, &own));
     }
 
     fn advise(&mut self, name: &str, advice: &[String]) {
@@ -323,4 +334,88 @@ fn a_plugin_that_goes_takes_its_advice_along() {
     e.plugin("gone", "");
     e.keys("d");
     assert_eq!(e.text(), "bc");
+}
+
+#[test]
+fn an_edit_batch_that_does_not_fit_leaves_the_command_to_run() {
+    let mut e = Editor::open("advice-batch", "ébc");
+    let batch = |start: usize, selections: &str| {
+        format!(
+            r#"let item = editor.TextEdit(start_byte: {start}, end_byte: {start}, insert: "x")
+            let _ = editor.edit(editor.EditBatch(
+                buffer_id: editor.buffer_id(), edits: [item], selections: [{selections}],
+            ))"#
+        )
+    };
+    // The middle of a character, before the edit and after it.
+    let middle = "editor.SelectionSpec(anchor: 2, head: 2)";
+    for body in [batch(1, ""), batch(0, middle)] {
+        e.plugin_that("batch", "delete_selection", "Instead", &body);
+        e.keys("d");
+        assert_eq!(e.text(), "bc", "{:?}", e.c.ws.status());
+        e.undo();
+        assert_eq!(e.text(), "ébc");
+    }
+    let fits = batch(2, "editor.SelectionSpec(anchor: 3, head: 3)");
+    e.plugin_that("batch", "delete_selection", "Instead", &fits);
+    e.keys("d");
+    assert_eq!(e.text(), "éxbc");
+}
+
+#[test]
+fn one_write_that_cannot_be_made_drops_them_all() {
+    let mut e = Editor::open("advice-writes", "ébc");
+    let select = |at: usize| {
+        format!(
+            "editor.select(editor.SelectionChange(buffer_id: editor.buffer_id(), \
+             ranges: [editor.SelectionSpec(anchor: {at}, head: {at})]))"
+        )
+    };
+    let elsewhere = e.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let refused = [
+        // `é` begins at 6 once "never " is in front of it.
+        select(7),
+        "editor.focus_pane(999)".into(),
+        "editor.show_buffer(999)".into(),
+        r#"editor.split_pane("vertical", 999)"#.into(),
+        r#"editor.open_file("nowhere.txt")"#.into(),
+        r#"editor.jump_to("nowhere.txt", 1)"#.into(),
+        r#"editor.request_work(editor.timer("soon", 1, 1))"#.into(),
+        r#"editor.request_work(editor.WorkRequest(id: "a", kind: "other"))"#.into(),
+        // There is an unsaved edit by then.
+        format!(r#"editor.switch_project("{}")"#, elsewhere.display()),
+        r#"editor.agent_control("focus", "nobody", "")"#.into(),
+        r#"editor.plugin_manage("enable", "nobody")"#.into(),
+        r#"editor.plugin_manage("remove", "git_status")"#.into(),
+    ];
+    let act = |write: &str| {
+        format!(
+            r#"let _ = editor.propose_edit(editor.buffer_id(), 0, 0, "never ")
+            let _ = if !{write} {{ editor.set_status("the broker refused it") }} else {{ false }}
+            "#
+        )
+    };
+    for write in &refused {
+        e.plugin_that("writer", "delete_selection", "Instead", &act(write));
+        e.keys("d");
+        assert_eq!(e.text(), "bc", "{write}: {:?}", e.c.ws.status());
+        let status = e.c.ws.status().unwrap().text.clone();
+        assert!(status.starts_with("writer failed at"), "{write}: {status}");
+        e.undo();
+        assert_eq!(e.text(), "ébc", "{write}: the command ran once");
+        assert_eq!(e.c.ws.layout().panes().len(), 1, "{write}");
+    }
+    // What fits is made, also when it needs what came before it.
+    let fits = format!(
+        "{}\nlet _ = {}",
+        act(r#"editor.split_pane("vertical", -1)"#),
+        select(6)
+    );
+    e.plugin_that("writer", "delete_selection", "Instead", &fits);
+    e.keys("d");
+    assert_eq!(e.text(), "never ébc", "{:?}", e.c.ws.status());
+    assert_eq!(e.c.ws.layout().panes().len(), 2);
+    let selections = &e.c.ws.active_pane().selections;
+    assert_eq!(selections.primary().start().0, 6);
 }

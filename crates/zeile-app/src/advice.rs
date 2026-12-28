@@ -11,13 +11,14 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use zeile_core::{BufferId, ByteOffset, CommandId, Edit, KeyRun, Revision, Severity, StepMark};
-use zeile_plugin_host::{AdviceLimits, DispatchResult, QueuedWrite};
+use zeile_core::{CommandId, KeyRun, Severity, StepMark};
+use zeile_plugin_host::AdviceLimits;
 use zeile_protocol::{Action, Advice as Declared, AdviceKind};
 use zeile_ui_rune::UiCommand;
 
 use crate::controller::Controller;
-use crate::plugins::edit_batch;
+
+mod preflight;
 
 /// One action of a plugin around one command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,7 +286,7 @@ impl Controller {
             .dispatch_advice(plugin, &action, &snapshot, limits);
         let mut failed = run.result.error.take();
         if failed.is_none()
-            && let Err(why) = self.advice_writes_fit(&run.result, seen)
+            && let Err(why) = self.check_writes(plugin, &run.result.writes, seen)
         {
             run.result.writes.clear();
             run.result.toasts = self.plugins.advice_failed(plugin, &why);
@@ -299,53 +300,6 @@ impl Controller {
             self.status(Severity::Warning, text);
         }
         run.call_original
-    }
-
-    /// Whether everything an action wants to write can be written. Half of it would be worse
-    /// than the command it surrounds.
-    fn advice_writes_fit(
-        &self,
-        result: &DispatchResult,
-        seen: Option<(BufferId, Revision)>,
-    ) -> Result<(), String> {
-        let mut batches: HashMap<BufferId, Vec<Edit>> = HashMap::new();
-        for write in &result.writes {
-            match write {
-                QueuedWrite::ProposeEdit {
-                    buffer_id,
-                    start_byte,
-                    end_byte,
-                    insert,
-                } => {
-                    let id = BufferId(u64::try_from(*buffer_id).unwrap_or(u64::MAX));
-                    batches.entry(id).or_default().push(Edit::new(
-                        ByteOffset(*start_byte),
-                        ByteOffset(*end_byte),
-                        insert.clone(),
-                    ));
-                }
-                // The plugin would run again and again, all inside this key press.
-                QueuedWrite::RequestWork(req)
-                    if !matches!(
-                        req.kind.as_str(),
-                        "zeile.timer" | "zeile.compute" | "git.status"
-                    ) =>
-                {
-                    return Err("it asked for work, which takes a timer or compute here".into());
-                }
-                _ => {}
-            }
-        }
-        for (id, edits) in batches {
-            let doc = self
-                .text_doc(id)
-                .ok_or_else(|| format!("there is no text buffer {}", id.0))?;
-            if seen.is_some_and(|(b, rev)| b == id && rev != doc.revision()) {
-                return Err("the text changed meanwhile".into());
-            }
-            edit_batch(doc.text(), edits)?;
-        }
-        Ok(())
     }
 }
 

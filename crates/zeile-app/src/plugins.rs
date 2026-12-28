@@ -1731,7 +1731,7 @@ impl Controller {
 }
 
 /// Whether a path names a Markdown or Org note.
-fn is_note_target(path: &str) -> bool {
+pub(crate) fn is_note_target(path: &str) -> bool {
     Path::new(path.trim()).extension().is_some_and(|e| {
         let e = e.to_string_lossy().to_ascii_lowercase();
         matches!(e.as_str(), "md" | "markdown" | "org")

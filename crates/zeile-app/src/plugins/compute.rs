@@ -3,6 +3,7 @@
 use crate::extensions::ExtensionState;
 
 use super::{BufferId, Controller, Revision, Severity, WorkRequest};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -12,6 +13,8 @@ use zeile_protocol::live::MAX_LIVE_HISTORY;
 use zeile_ui_rune::UiWaker;
 
 const CAPACITY: usize = 8;
+/// Timers one plugin may have at a time.
+const TIMERS_PER_PLUGIN: usize = 4;
 type Output = Result<WorkReply, String>;
 type Job = Box<dyn FnOnce() -> Output + Send>;
 struct Target {
@@ -39,6 +42,61 @@ pub(crate) struct Timer {
 struct Schedule {
     delay_ms: u64,
     count: u32,
+}
+
+impl Schedule {
+    fn parse(req: &WorkRequest) -> Result<Self, &'static str> {
+        let Ok(plan) = serde_json::from_str::<Self>(&req.payload_json) else {
+            return Err("Timer needs delay_ms and count");
+        };
+        if req.id.len() > 128
+            || plan.count > 3600
+            || plan.count != 0 && !(100..=3_600_000).contains(&plan.delay_ms)
+        {
+            return Err("Timer exceeds limits");
+        }
+        Ok(plan)
+    }
+}
+
+/// The timers and computations there will be once the requests checked so far are in.
+pub(crate) struct PlannedWork {
+    timers: BTreeSet<String>,
+    others: usize,
+    computing: usize,
+    asked: usize,
+}
+
+impl PlannedWork {
+    /// Adds `req`, or says why the queues would refuse it.
+    pub(crate) fn add(&mut self, req: &WorkRequest) -> Result<(), &'static str> {
+        self.asked += 1;
+        if self.asked > super::MAX_WORK_ITEMS_PER_CHAIN {
+            return Err("Too many requests at once");
+        }
+        if req.kind == "zeile.compute" {
+            self.computing += 1;
+            return if self.computing > CAPACITY {
+                Err("Plugin compute queue full")
+            } else {
+                Ok(())
+            };
+        }
+        let plan = Schedule::parse(req)?;
+        self.timers.remove(&req.id);
+        if plan.count != 0 {
+            if !timer_fits(self.timers.len() + self.others, self.timers.len()) {
+                return Err("Plugin timer queue full");
+            }
+            self.timers.insert(req.id.clone());
+        }
+        Ok(())
+    }
+}
+
+/// Whether one more timer fits next to `all` of them, `mine` of the same plugin.
+const fn timer_fits(all: usize, mine: usize) -> bool {
+    all < CAPACITY && mine < TIMERS_PER_PLUGIN
 }
 
 /// The version that asked still runs, whatever waits for approval next to it.
@@ -142,6 +200,19 @@ impl Controller {
 
     /// Starts or ends a timer. The action that asks may edit or open a file too, but none
     /// follows into another workspace than the one of `epoch`.
+    /// What runs in the background now, for a look ahead at more of it from `plugin`.
+    pub(crate) fn planned_work(&self, plugin: &str) -> PlannedWork {
+        let runs = |t: &&Timer| still_runs(self, &t.plugin, t.version);
+        let timers = self.extensions.timers.iter().filter(runs);
+        let (mine, others): (Vec<_>, Vec<_>) = timers.partition(|t| t.plugin == plugin);
+        PlannedWork {
+            timers: mine.into_iter().map(|t| t.id.clone()).collect(),
+            others: others.len(),
+            computing: self.extensions.compute.as_ref().map_or(0, |w| w.pending),
+            asked: 0,
+        }
+    }
+
     pub(super) fn schedule_timer(&mut self, plugin: &str, req: WorkRequest, epoch: u64) {
         if epoch != self.workspace_epoch {
             return;
@@ -149,17 +220,13 @@ impl Controller {
         let Some(p) = self.plugins.plugin(plugin).filter(|p| p.is_runnable()) else {
             return;
         };
-        let Ok(Schedule { delay_ms, count }) = serde_json::from_str(&req.payload_json) else {
-            self.status(Severity::Warning, "Timer needs delay_ms and count");
-            return;
+        let Schedule { delay_ms, count } = match Schedule::parse(&req) {
+            Ok(plan) => plan,
+            Err(why) => {
+                self.status(Severity::Warning, why);
+                return;
+            }
         };
-        if req.id.len() > 128
-            || count > 3600
-            || count != 0 && !(100..=3_600_000).contains(&delay_ms)
-        {
-            self.status(Severity::Warning, "Timer exceeds limits");
-            return;
-        }
         let version = p.version();
         let mut timers = std::mem::take(&mut self.extensions.timers);
         // Those of a version that is gone take nobody's place.
@@ -171,7 +238,8 @@ impl Controller {
             return;
         }
         let timers = &mut self.extensions.timers;
-        if timers.len() >= CAPACITY || timers.iter().filter(|t| t.plugin == plugin).count() >= 4 {
+        let mine = timers.iter().filter(|t| t.plugin == plugin).count();
+        if !timer_fits(timers.len(), mine) {
             self.status(Severity::Warning, "Plugin timer queue full");
             return;
         }

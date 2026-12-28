@@ -448,6 +448,24 @@ impl Controller {
         }
     }
 
+    /// Whether [`Self::commit_plugin_storage`] would take `writes`.
+    pub(crate) fn storage_fits(&self, plugin: &str, writes: &[QueuedWrite]) -> Result<(), String> {
+        if writes.is_empty() || self.offline {
+            return Ok(());
+        }
+        let mut now = self.live.storage(plugin, &self.root);
+        for write in writes {
+            let name = write.extern_name();
+            if !self.is_live(plugin) {
+                let store = self.plugin_store(plugin, name);
+                now = store.ok_or("storage is not available here")?.load()?;
+            } else if !self.live_storage_allowed(plugin, name) {
+                return Err("it may not save anything".into());
+            }
+        }
+        apply_writes(&now, writes).map(|_| ())
+    }
+
     pub(crate) fn storage_saved(&mut self, plugin: &str) {
         *self.storage_revs.entry(plugin.to_owned()).or_default() += 1;
     }
@@ -626,6 +644,14 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.stora
         assert!(store.path.starts_with(data.join(STORAGE_DIR)));
         assert_eq!(store.load().unwrap()["visits"], "xx");
 
+        // Looking ahead says the same as saving, and saves nothing.
+        assert_eq!(c.storage_fits("counter", &[set("a", "b")]), Ok(()));
+        let many: Vec<_> = (0..=MAX_STORAGE_KEYS)
+            .map(|i| set(&format!("k{i}"), "v"))
+            .collect();
+        assert!(c.storage_fits("counter", &many).is_err());
+        assert_eq!(store.load().unwrap().len(), 2);
+
         // Another workspace sees nothing; an isolated controller gets no storage.
         let other = controller("e2e-ws-other", &data);
         assert!(
@@ -639,6 +665,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.stora
         std::fs::write(&path, COUNTER).unwrap();
         isolated.plugins.load_from_file("counter", &path).unwrap();
         isolated.plugins.approve_plugin("counter").unwrap();
+        assert!(isolated.storage_fits("counter", &[set("a", "b")]).is_err());
         isolated.dispatch_plugin_action("counter", zeile_protocol::Action::new("go"));
         assert_eq!(isolated.render_view("counter").unwrap().title, "none");
     }

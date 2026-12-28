@@ -635,10 +635,15 @@ impl Controller {
         self.publish_surfaces();
     }
 
+    /// How many more signals the queue takes.
+    pub(crate) fn signals_left(&self) -> usize {
+        MAX_PENDING_SIGNALS.saturating_sub(self.extensions.pending_signals.len())
+    }
+
     /// Queue a committed `editor.emit_signal` write for delivery. The queue is bounded;
     /// a full queue drops the signal and says so once per overflowing signal.
     pub(crate) fn queue_signal(&mut self, from: &str, topic: String, payload_json: String) {
-        if self.extensions.pending_signals.len() >= MAX_PENDING_SIGNALS {
+        if self.signals_left() == 0 {
             self.status(
                 Severity::Warning,
                 format!("plugin {from}: signal `{topic}` dropped (queue is full)"),

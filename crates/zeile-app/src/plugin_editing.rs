@@ -8,7 +8,7 @@
 
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, DocumentText, Edit, Mode, PaneId, ProjectionKind, Revision,
-    SelectionRange, SelectionSet, Severity, SplitAxis, Transaction,
+    SelectionRange, SelectionSet, Severity, SplitAxis, TextDocument, Transaction,
 };
 use zeile_plugin_host::QueuedWrite;
 use zeile_plugin_host::bridge::{
@@ -66,7 +66,7 @@ pub(crate) fn selections_info(
 /// Plugin selection specs as a selection set over `text`: every offset in bounds and on a
 /// character boundary. Outside Insert mode an empty range covers the grapheme at it, like
 /// every Normal-mode cursor.
-fn selection_set(
+pub(crate) fn selection_set(
     text: &DocumentText,
     specs: &[SelectionSpec],
     primary: i64,
@@ -96,6 +96,50 @@ fn selection_set(
     }
     let primary = usize::try_from(primary).unwrap_or(0);
     SelectionSet::from_ranges(ranges, primary).ok_or_else(|| "no selections".to_owned())
+}
+
+/// The transaction `batch` asks for on `doc`. `shown` says that a pane shows the buffer, and
+/// so has a selection to set.
+pub(crate) fn batch_transaction(
+    doc: &TextDocument,
+    batch: &EditBatch,
+    shown: bool,
+    mode: Mode,
+) -> Result<Transaction, String> {
+    let revision = Revision(u64::try_from(batch.revision).unwrap_or(u64::MAX));
+    if doc.revision() != revision {
+        return Err(format!(
+            "buffer moved on from revision {} to {}",
+            revision.0,
+            doc.revision().0
+        ));
+    }
+    let mut edits = Vec::with_capacity(batch.edits.len());
+    for e in &batch.edits {
+        let (Ok(start), Ok(end)) = (usize::try_from(e.start_byte), usize::try_from(e.end_byte))
+        else {
+            return Err(format!("range {}..{}", e.start_byte, e.end_byte));
+        };
+        edits.push(Edit::new(
+            ByteOffset(start),
+            ByteOffset(end),
+            e.insert.clone(),
+        ));
+    }
+    let set = edit_batch(doc.text(), edits)?;
+    let tx = Transaction::new(set).with_expected_revision(revision);
+    if batch.selections.is_empty() {
+        return Ok(tx);
+    }
+    if !shown {
+        return Err("no pane shows the edited buffer".into());
+    }
+    // Validate post-edit offsets against a cheap rope clone before committing.
+    // Recording the selections in the transaction also restores them on redo.
+    let mut after = doc.text().clone();
+    tx.changes.apply(&mut after).map_err(|e| format!("{e:?}"))?;
+    let selections = selection_set(&after, &batch.selections, batch.primary, mode)?;
+    Ok(tx.with_selection(selections))
 }
 
 impl Controller {
@@ -219,43 +263,8 @@ impl Controller {
         let doc = self
             .text_doc(id)
             .ok_or_else(|| refused(format!("no text buffer {}", batch.buffer_id)))?;
-        let revision = Revision(u64::try_from(batch.revision).unwrap_or(u64::MAX));
-        if doc.revision() != revision {
-            return Err(refused(format!(
-                "buffer moved on from revision {} to {}",
-                revision.0,
-                doc.revision().0
-            )));
-        }
-        let mut edits = Vec::with_capacity(batch.edits.len());
-        for e in &batch.edits {
-            let (Ok(start), Ok(end)) = (usize::try_from(e.start_byte), usize::try_from(e.end_byte))
-            else {
-                return Err(refused(format!("range {}..{}", e.start_byte, e.end_byte)));
-            };
-            edits.push(Edit::new(
-                ByteOffset(start),
-                ByteOffset(end),
-                e.insert.clone(),
-            ));
-        }
-        let set = edit_batch(doc.text(), edits).map_err(refused)?;
-        let mut tx = Transaction::new(set).with_expected_revision(revision);
-        if !batch.selections.is_empty() {
-            if self.pane_showing(id).is_none() {
-                return Err(refused("no pane shows the edited buffer".into()));
-            }
-            // Validate post-edit offsets against a cheap rope clone before committing.
-            // Recording the selections in the transaction also restores them on redo.
-            let mut after = doc.text().clone();
-            tx.changes
-                .apply(&mut after)
-                .map_err(|e| refused(format!("{e:?}")))?;
-            tx = tx.with_selection(
-                selection_set(&after, &batch.selections, batch.primary, self.ws.mode())
-                    .map_err(refused)?,
-            );
-        }
+        let shown = self.pane_showing(id).is_some();
+        let tx = batch_transaction(doc, batch, shown, self.ws.mode()).map_err(refused)?;
         self.ws
             .apply_own_step(id, &tx)
             .map_err(|e| refused(format!("{e:?}")))?;
