@@ -579,6 +579,14 @@ fn the_person_takes_values_of_their_own_config_back() {
     assert_eq!(w.config_text(), before);
     let toast = w.c.toasts().last().unwrap();
     assert!(toast.detail.contains("syntax.comment"), "{}", toast.detail);
+    // Also not while a session has one of that name, because sessions end.
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.call(&mut agent, restyle(&[("quiet", "#ffffff")], &[]))
+        .unwrap();
+    w.press(unset(&["quiet"], &[]));
+    assert_eq!(w.config_text(), before);
+    w.call(&mut agent, LiveRequest::Undo { name: None })
+        .unwrap();
     w.press(unset(&["accent"], &[rule("syntax.comment", "", "")]));
     w.press(unset(&["quiet"], &[]));
     let text = w.config_text();

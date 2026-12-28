@@ -264,9 +264,19 @@ impl Controller {
     }
 
     /// Whether `sheet` can take the place of the `style` in `config.mr`: no layer may lose a
-    /// colour it uses.
+    /// colour it uses, and the file may not come to need one of a plugin or a live session,
+    /// which can go.
     pub(crate) fn config_style_can_be(&self, sheet: &StyleSheet) -> Result<(), StyleError> {
         let sources = self.style_sources();
+        let lasting =
+            |s: &&Source<'_>| matches!(s.owner, StyleOwner::Theme(_) | StyleOwner::Config);
+        let own: Vec<&Source<'_>> = sources.iter().filter(lasting).collect();
+        Self::loses_no_colour(&own, sheet)?;
+        Self::loses_no_colour(&sources.iter().collect::<Vec<_>>(), sheet)
+    }
+
+    /// Whether `sources` still find every colour with `sheet` as the one of `config.mr`.
+    fn loses_no_colour(sources: &[&Source<'_>], sheet: &StyleSheet) -> Result<(), StyleError> {
         let now: Vec<&StyleSheet> = sources.iter().map(|s| s.sheet).collect();
         let known: Vec<String> = unknown_colours(&now)
             .iter()
