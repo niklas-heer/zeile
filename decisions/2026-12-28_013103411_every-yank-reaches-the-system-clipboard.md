@@ -3,7 +3,7 @@ schema_version = 1
 id = "01MAX4BGBK2XNJW24C6BQ7F658"
 title = "Every yank reaches the system clipboard"
 date = "2026-12-28"
-status = "proposed"
+status = "accepted"
 tags = ["editing", "clipboard"]
 +++
 

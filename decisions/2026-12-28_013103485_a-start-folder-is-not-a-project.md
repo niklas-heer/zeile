@@ -3,7 +3,7 @@ schema_version = 1
 id = "01MAX4BGDXDQ0KHEET2KDEWCR1"
 title = "A start folder is not a project"
 date = "2026-12-28"
-status = "proposed"
+status = "accepted"
 tags = ["ui", "macos", "privacy"]
 +++
 
