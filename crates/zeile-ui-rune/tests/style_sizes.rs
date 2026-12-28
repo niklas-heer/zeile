@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rune::{Color, ElementInfo, Env, Runtime};
-use zeile_core::Workspace;
+use zeile_core::{KeyInput, Workspace};
 use zeile_protocol::{Action, NodeKind, StyleRule, StyleSheet, UiDocument, UiNode};
 use zeile_ui_rune::{
     AgentApprovalView, AgentComposer, AgentProjectGroup, AgentStudioView, AgentThreadDetail,
     AgentThreadRow, AgentThreadState, EditorHost, GitSectionKind, GitStatusItem, GitWorkbenchView,
-    LaunchSpec, SettingsView, SidebarPanel, SimpleHost, StyleLayer, StyleOwner, UiState,
+    LaunchSpec, PickerKind, PickerOverlay, PickerRow, SettingsView, SidebarPanel, SimpleHost,
+    StyleLayer, StyleOwner, UiOverlay, UiState,
 };
 
 fn frames(rt: &mut Runtime<UiState>, n: usize) {
@@ -317,6 +318,96 @@ fn the_question_mark_sits_in_the_middle_of_its_button() {
         (middle(button) - middle(mark.rect)).abs() < 1.5,
         "{:?} in {button:?}",
         mark.rect
+    );
+}
+
+/// The key hints after space.
+fn hints(rules: Vec<StyleRule>) -> Runtime<UiState> {
+    let mut host = host();
+    host.handle_key(KeyInput::char(' '));
+    let mut rt = runtime(host, rules, WINDOW);
+    // The sheet waits for a moment.
+    frames(&mut rt, 120);
+    rt
+}
+
+/// The box around the hint with `label`.
+fn hint(rt: &Runtime<UiState>, label: &str) -> (ElementInfo, ElementInfo) {
+    let all = rt.elements();
+    let text = all
+        .iter()
+        .find(|e| e.text.as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("{label} shows"));
+    (text.clone(), all[text.parent.expect("a row")].clone())
+}
+
+#[test]
+fn the_columns_of_key_hints_grow_with_their_text() {
+    const LONG: &str = "Open pull / merge requests";
+    let plain = hints(Vec::new());
+    let (was, column) = hint(&plain, LONG);
+    assert!((column.rect[2] - 212.0).abs() < 0.6, "{:?}", column.rect);
+
+    let mut rules = large();
+    rules.push(rule("popup.row", |r| {
+        (r.size, r.pad_x, r.border_width) = (18, 14, 2);
+        r.border = "#33508a".to_owned();
+    }));
+    let rt = hints(rules);
+    let (label, _) = hint(&rt, LONG);
+    assert!(
+        label.rect[2] >= was.rect[2] * 1.4,
+        "the whole label shows: {:?} after {:?}",
+        label.rect,
+        was.rect
+    );
+    let sheet = element(&rt, "pending-infobox").rect;
+    assert!(
+        sheet[1] >= 0.0 && sheet[1] + sheet[3] <= WINDOW.1,
+        "{sheet:?}"
+    );
+
+    let rt = hints(vec![rule("which_key.row", |r| r.width = 300)]);
+    assert!((hint(&rt, LONG).1.rect[2] - 300.0).abs() < 0.6);
+}
+
+#[test]
+fn palette_rows_grow_with_their_pills_and_keys_and_stay_in_the_window() {
+    let rows = (0..40)
+        .map(|i| PickerRow {
+            label: format!("Command {i}"),
+            category: "Debug".into(),
+            hint: "space h".into(),
+            ..PickerRow::default()
+        })
+        .collect();
+    let mut host = host();
+    host.set_overlay(Some(UiOverlay::Picker(PickerOverlay {
+        kind: PickerKind::Commands,
+        title: "Commands".into(),
+        query: String::new(),
+        rows,
+        selected: 30,
+        status: String::new(),
+        preview: None,
+    })));
+    let mut rules = large();
+    rules.push(rule("badge", |r| r.bg = "#ff4d94".to_owned()));
+    let rt = runtime(host, rules, (1280.0, 640.0));
+    assert_fits(&rt, "picker-row-30");
+    let card = element(&rt, "picker-card").rect;
+    assert!(
+        card[1] + card[3] <= 640.0,
+        "the card ends in the window: {card:?}"
+    );
+    let pill = inside(&rt, "picker-row-30")
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some("Debug"))
+        .expect("the pill");
+    assert!(
+        pill.rect[3] >= 15.0,
+        "the pill has large text: {:?}",
+        pill.rect
     );
 }
 

@@ -62,6 +62,7 @@ If you name a part, a state or a property that does not exist, Zeile refuses the
 - A `height` is the least a part takes. Larger text, wide padding and thick borders make it grow, so nothing in it is cut.
 - A thick `border_width` takes room of its own. The text starts beside it.
 - Bars, headers and rows of buttons grow with what they hold. If the buttons no longer fit side by side, they use more lines.
+- The columns of key hints grow with their text. Set `width` on `which_key.row` if you want them wider or narrower.
 
 ## Colours
 

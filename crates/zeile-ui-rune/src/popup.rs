@@ -48,7 +48,18 @@ impl Popup for El {
         {
             return self;
         }
-        let mut row = self.dress(rest);
+        // A height is the least a row takes: larger text and borders make it grow.
+        let free = PartStyle {
+            height: None,
+            ..*rest
+        };
+        let mut row = self.dress(&free);
+        if let Some(height) = rest.height {
+            row = row.min_h(f32::from(height));
+        }
+        if rest.border_width.is_some_and(|w| w >= 1) && rest.border.is_some() {
+            row = row.border_layout();
+        }
         if selected {
             // The chosen row looks the same under the pointer.
             if let Some(bg) = rest.bg {

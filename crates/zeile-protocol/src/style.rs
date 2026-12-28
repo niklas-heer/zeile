@@ -582,6 +582,21 @@ const ROW: &[Prop] = &[
     Prop::Weight,
     Prop::Italic,
 ];
+/// A row whose list has columns.
+const COLUMN: &[Prop] = &[
+    Prop::Fg,
+    Prop::Bg,
+    Prop::Border,
+    Prop::BorderWidth,
+    Prop::Radius,
+    Prop::PadX,
+    Prop::Gap,
+    Prop::Width,
+    Prop::Height,
+    Prop::Size,
+    Prop::Weight,
+    Prop::Italic,
+];
 const CONTROL: &[PartState] = &[PartState::Hover, PartState::Pressed, PartState::Selected];
 const MODES: &[PartState] = &[
     PartState::Normal,
@@ -683,10 +698,10 @@ impl Part {
             | Self::Input
             | Self::PopupRow
             | Self::CompletionRow
-            | Self::WhichKeyRow
             | Self::PaletteRow
             | Self::PaletteInput
             | Self::ContextMenuRow => ROW,
+            Self::WhichKeyRow => COLUMN,
             Self::PopupMatch
             | Self::PopupDetail
             | Self::SyntaxKeyword

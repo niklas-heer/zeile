@@ -21,7 +21,7 @@ use crate::pane::caret_key;
 use crate::parts::{PartTag as _, part_of_key};
 use crate::popup::{Ink, Popup, document, drawn, field_ink, field_look, match_spans, page};
 use crate::state::UiState;
-use crate::style::Dress;
+use crate::style::{Dress, Wear};
 use crate::theme::{Theme, ThemePalette, lin};
 
 /// Rows shown at once in a list overlay.
@@ -63,8 +63,18 @@ pub(crate) fn panel_card(t: &Theme, key: &str, width: f32) -> El {
 }
 
 /// The window of `len` rows that keeps `selected` visible.
-fn window(len: usize, selected: usize) -> std::ops::Range<usize> {
-    window_of(len, selected, VISIBLE_ROWS)
+/// How many rows of `part` a list shows in a window `height` points tall. Rows that a rule
+/// makes taller are fewer, so the list ends inside the window.
+fn visible_rows(t: &Theme, part: Part, height: f32) -> usize {
+    let looks = [part, Part::Key, Part::Badge].map(|p| t.look(p, None));
+    if looks.iter().all(crate::style::Look::is_plain) {
+        return VISIBLE_ROWS;
+    }
+    let tallest = looks
+        .iter()
+        .map(crate::style::Look::room)
+        .fold(31.0, f32::max);
+    (((height - 230.0) / tallest) as usize).clamp(3, VISIBLE_ROWS)
 }
 
 fn window_of(len: usize, selected: usize, visible: usize) -> std::ops::Range<usize> {
@@ -139,7 +149,8 @@ fn list_row(t: &Theme, key: String, selected: bool, index: usize) -> El {
             )
             .key(key)
             .w_full()
-            .h(30.0)
+            // Large key caps and badges make a row taller.
+            .min_h(30.0)
             .px(8.0)
             .radius(7.0)
             .gap(9.0)
@@ -233,6 +244,12 @@ fn picker(
             })
         })
         .flatten();
+    let shown = visible_rows(t, Part::PaletteRow, window.1);
+    let rows = if doc.is_none() && shown < VISIBLE_ROWS {
+        window_of(p.rows.len(), p.selected, shown)
+    } else {
+        rows
+    };
     let mut list = col().w(list_w).min_w(0.0).gap(1.0);
     if let Some(doc) = &doc {
         list = list.child(document(
@@ -408,7 +425,7 @@ fn preview_pane(t: &Theme, pv: &PalettePreview, features: CodeFeatures) -> El {
         .child(lines.py(6.0).clip_fade_x_edges(0.0, 24.0))
 }
 
-fn search(t: &Theme, s: &SearchOverlay) -> El {
+fn search(t: &Theme, s: &SearchOverlay, height: f32) -> El {
     let mut card = panel_card(t, "search-card", 760.0)
         .card_look(t, Part::Palette, motion::MORPH)
         .child(query_line(
@@ -419,7 +436,11 @@ fn search(t: &Theme, s: &SearchOverlay) -> El {
             "Search in files",
             (!s.rows.is_empty()).then(|| format!("search-row-{}", s.selected)),
         ));
-    for i in window(s.rows.len(), s.selected) {
+    for i in window_of(
+        s.rows.len(),
+        s.selected,
+        visible_rows(t, Part::PaletteRow, height),
+    ) {
         let r = &s.rows[i];
         let sel = i == s.selected;
         let (ms, me) = r.match_range;
@@ -528,7 +549,7 @@ fn completion(s: &UiState, t: &Theme, c: &CompletionOverlay, cx: &mut Cx<UiState
         .gap(1.0)
         .padding(5.0)
         .card_look(t, Part::Completion, motion::MORPH);
-    let rows = window(c.rows.len(), c.selected);
+    let rows = window_of(c.rows.len(), c.selected, VISIBLE_ROWS);
     let doc = drawn(s, "completion", || {
         page(rows.clone(), c.rows.len(), c.selected, |i| PopupItem {
             label: c.rows[i].label.clone(),
@@ -542,6 +563,8 @@ fn completion(s: &UiState, t: &Theme, c: &CompletionOverlay, cx: &mut Cx<UiState
         let card = card.child(document(s, t, "completion", rows.start, &doc, tall));
         return at_caret(s, card, "overlay-completion", cx, 120.0);
     }
+    let shown = visible_rows(t, Part::CompletionRow, cx.window_size().1);
+    let rows = window_of(c.rows.len(), c.selected, shown);
     for i in rows {
         let r = &c.rows[i];
         let sel = i == c.selected;
@@ -549,7 +572,7 @@ fn completion(s: &UiState, t: &Theme, c: &CompletionOverlay, cx: &mut Cx<UiState
         let icon = icons::glyph(completion_icon(&r.kind), 13.0, t.keyword);
         card = card.child(
             list_row(t, format!("completion-row-{i}"), sel, i)
-                .h(26.0)
+                .min_h(26.0)
                 .row_look(t, Part::CompletionRow, sel)
                 .child(ink.icon(icon, t.keyword))
                 .child(
@@ -644,16 +667,19 @@ fn category_tone(t: &Theme, category: &str) -> Color {
 /// A small tonal pill naming a command's category.
 fn category_pill(t: &Theme, category: &str, ink: Option<Color>) -> El {
     let tone = ink.unwrap_or_else(|| category_tone(t, category));
+    let look = t.look(Part::Badge, None);
     el().px(6.0)
-        .h(17.0)
+        .tall(17.0, &look)
         .radius(5.0)
         .center()
         .shrink_by(0.0)
         .fill(tone.alpha(if t.dark { 0.13 } else { 0.11 }))
+        .wear(&look)
         .child(
             text(category.to_owned())
-                .font(TextStyle::new(10.0, 600.0))
+                .font(look.font(TextStyle::new(10.0, 600.0)))
                 .color(tone)
+                .ink(&look)
                 .nowrap(),
         )
 }
@@ -995,7 +1021,7 @@ fn keymap_picker(t: &Theme, p: &KeymapPickerOverlay) -> El {
                 .gap(12.0)
                 .row_look(t, Part::PaletteRow, sel)
                 // Three lines need their height whatever a one-line row has.
-                .h(76.0)
+                .min_h(76.0)
                 .child(badge)
                 .child(body),
         );
@@ -1014,7 +1040,7 @@ pub(crate) fn render_overlay(
 ) -> El {
     match overlay {
         UiOverlay::Picker(p) => picker(s, t, p, cx.window_size(), s.metrics().features()),
-        UiOverlay::Search(q) => search(t, q),
+        UiOverlay::Search(q) => search(t, q, cx.window_size().1),
         UiOverlay::Hover(h) => hover(s, t, h, cx),
         UiOverlay::Completion(c) => completion(s, t, c, cx),
         UiOverlay::Prompt(p) => prompt(s, t, p, cx.window_size()),
@@ -1782,6 +1808,44 @@ pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm, window: (f32, f32)) -> El {
     scrim(t, "overlay-quit", false).justify_center().child(card)
 }
 
+/// How wide a column of key hints is as built: a key cap, a gap and its label.
+const HINT_W: f32 = 212.0;
+
+/// How wide a column of key hints is in a window `window_w` points wide. It grows with the
+/// text, the key caps and the padding, so a rule never leaves only dots of a label.
+fn hint_column(t: &Theme, window_w: f32) -> f32 {
+    let row = t.look(Part::WhichKeyRow, None);
+    let card = t.look(Part::WhichKey, None);
+    let key = t.look(Part::Key, None);
+    if row.is_plain() && card.is_plain() && key.is_plain() {
+        return HINT_W;
+    }
+    // The room inside the card, whose own width and padding a rule may set too.
+    let (style, set) = (card.now(), row.now());
+    let edges = style
+        .pad_x
+        .map_or(16.0, f32::from)
+        .max(style.border_width.map_or(1.0, f32::from));
+    let sheet = style
+        .width
+        .map_or(window_w - 32.0, f32::from)
+        .min(window_w - 32.0);
+    let most = (sheet - 2.0 * edges).max(80.0);
+    let points = |v: Option<u16>| v.map_or(0.0, f32::from);
+    let wide = set.width.map_or_else(
+        || {
+            const CAP_W: f32 = 25.0;
+            let size = set.size.or(style.size).map_or(12.0, f32::from);
+            (HINT_W - CAP_W) * (size / 12.0).max(1.0)
+                + CAP_W
+                + key.wider(1, 10.5, 5.0, 0, 0.0)
+                + 2.0 * (points(set.pad_x) + points(set.border_width))
+        },
+        f32::from,
+    );
+    wide.min(most)
+}
+
 /// The which-key bottom sheet: the chord typed so far as a breadcrumb (`space › g`), then
 /// every key that continues it in columns, groups marked `+label`.
 pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme, window: (f32, f32)) -> El {
@@ -1825,15 +1889,19 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme, window: (f32, f32)) -> El {
         .flex_wrap()
         .gaps(18.0, 4.0);
     let native = if doc.is_none() { 60 } else { 0 };
+    let column = hint_column(t, window.0);
+    let grown = [Part::WhichKey, Part::WhichKeyRow, Part::Key]
+        .iter()
+        .any(|&part| !t.look(part, None).is_plain());
     for (key, desc) in hints.iter().take(native) {
         let group = is_group(key);
         let ink = Ink::row(t, Part::WhichKey, Part::WhichKeyRow, false, 12.0);
         grid = grid.child(
             row()
-                .w(212.0)
                 .gap(8.0)
                 .center_y()
                 .row_look(t, Part::WhichKeyRow, false)
+                .w(column)
                 .child(keycap(t, key))
                 .child(
                     ink.label(
@@ -1853,7 +1921,7 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme, window: (f32, f32)) -> El {
     let sheet = col()
         .key("pending-infobox")
         .w_full()
-        .max_w(980.0)
+        .max_w(980.0 * (column / HINT_W).max(1.0))
         .px(16.0)
         .py(12.0)
         .gap(10.0)
@@ -1874,6 +1942,12 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme, window: (f32, f32)) -> El {
                     ink.detail(t, more, TextStyle::new(11.0, 450.0), t.dim, false)
                 }))
         }
+        // Large hints that no longer fit the window scroll.
+        None if grown => sheet.max_h((window.1 * 0.7).max(120.0)).child(
+            reading(0.0)
+                .key("whichkey-hints")
+                .child(grid.shrink_by(0.0)),
+        ),
         None => sheet.child(grid),
     };
     let anchor = motion::morph_in(
@@ -2164,7 +2238,7 @@ pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt, window: (f32, f3
 
 #[cfg(test)]
 mod tests {
-    use super::{completion_icon, window};
+    use super::{VISIBLE_ROWS, completion_icon, window_of};
 
     #[test]
     fn completion_kinds_map_to_known_icons() {
@@ -2175,9 +2249,9 @@ mod tests {
 
     #[test]
     fn list_window_keeps_selection_visible() {
-        assert_eq!(window(5, 3), 0..5);
-        assert_eq!(window(100, 0), 0..14);
-        assert_eq!(window(100, 50), 43..57);
-        assert_eq!(window(100, 99), 86..100);
+        assert_eq!(window_of(5, 3, VISIBLE_ROWS), 0..5);
+        assert_eq!(window_of(100, 0, VISIBLE_ROWS), 0..14);
+        assert_eq!(window_of(100, 50, VISIBLE_ROWS), 43..57);
+        assert_eq!(window_of(100, 99, VISIBLE_ROWS), 86..100);
     }
 }
