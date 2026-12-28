@@ -923,7 +923,7 @@ fn recents(t: &Theme, page: &StartPage) -> El {
             c = c.child(el().w_full().h(1.0).fill(t.hairline));
         }
         let path = p.path.clone();
-        let look = t.row_look(false).lines();
+        let look = t.row_look(false);
         c = c.child(interactive(
             row()
                 .key(format!("start-recent-{i}"))

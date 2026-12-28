@@ -1,0 +1,361 @@
+//! Headless tests for large and strong style rules: whatever a rule sets, nothing overflows,
+//! vanishes or gets cut.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rune::{Color, ElementInfo, Env, Runtime};
+use zeile_core::Workspace;
+use zeile_protocol::{Action, NodeKind, StyleRule, StyleSheet, UiDocument, UiNode};
+use zeile_ui_rune::{
+    AgentApprovalView, AgentComposer, AgentProjectGroup, AgentStudioView, AgentThreadDetail,
+    AgentThreadRow, AgentThreadState, EditorHost, GitSectionKind, GitStatusItem, GitWorkbenchView,
+    LaunchSpec, SettingsView, SidebarPanel, SimpleHost, StyleLayer, StyleOwner, UiState,
+};
+
+fn frames(rt: &mut Runtime<UiState>, n: usize) {
+    for _ in 0..n {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn host() -> SimpleHost {
+    let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+    host.set_branch("main", false);
+    host
+}
+
+fn runtime(mut host: SimpleHost, rules: Vec<StyleRule>, size: (f32, f32)) -> Runtime<UiState> {
+    if !rules.is_empty() {
+        let sheet = StyleSheet {
+            tokens: BTreeMap::new(),
+            rules,
+        };
+        sheet.validate().expect("the test's own sheet is valid");
+        host.set_style(vec![StyleLayer {
+            owner: StyleOwner::Config,
+            sheet: Arc::new(sheet),
+        }]);
+    }
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime(size, Env::new(true, 2.0));
+    rt.frame(0.0);
+    frames(&mut rt, 40);
+    rt
+}
+
+const WINDOW: (f32, f32) = (1280.0, 800.0);
+
+fn rule(name: &str, set: impl FnOnce(&mut StyleRule)) -> StyleRule {
+    let (part, state) = name.split_once(':').unwrap_or((name, ""));
+    let mut rule = StyleRule {
+        part: part.to_owned(),
+        state: state.to_owned(),
+        ..StyleRule::default()
+    };
+    set(&mut rule);
+    rule
+}
+
+/// Everything large at once: thick borders, wide padding and big text.
+fn large() -> Vec<StyleRule> {
+    vec![
+        rule("button", |r| {
+            (r.height, r.pad_x, r.size) = (42, 18, 17);
+            (r.border_width, r.border) = (4, "#06e5a8".to_owned());
+        }),
+        rule("input", |r| {
+            (r.height, r.pad_x, r.size, r.border_width) = (44, 16, 18, 4);
+        }),
+        rule("badge", |r| {
+            (r.size, r.border_width, r.pad_x) = (15, 3, 9);
+        }),
+        rule("key", |r| {
+            (r.size, r.border_width, r.pad_x) = (16, 3, 9);
+        }),
+        rule("toolbar", |r| r.border_width = 5),
+    ]
+}
+
+fn element(rt: &Runtime<UiState>, key: &str) -> ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .unwrap_or_else(|| panic!("{key} is laid out"))
+}
+
+/// What lies inside `key`, itself included.
+fn inside(rt: &Runtime<UiState>, key: &str) -> Vec<ElementInfo> {
+    let all = rt.elements();
+    let top = all
+        .iter()
+        .position(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{key} is laid out"));
+    (0..all.len())
+        .filter(|&i| std::iter::successors(Some(i), |&at| all[at].parent).any(|at| at == top))
+        .map(|i| all[i].clone())
+        .collect()
+}
+
+/// Nothing inside `key` reaches above or below what holds it.
+fn assert_fits(rt: &Runtime<UiState>, key: &str) {
+    let all = rt.elements();
+    let top = all
+        .iter()
+        .position(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{key} is laid out"));
+    let mut seen = 0;
+    for (i, e) in all.iter().enumerate() {
+        if e.text.is_none() || i == top {
+            continue;
+        }
+        let around: Vec<usize> = std::iter::successors(e.parent, |&at| all[at].parent).collect();
+        let Some(end) = around.iter().position(|&at| at == top) else {
+            continue;
+        };
+        seen += 1;
+        for &at in &around[..=end] {
+            let ([_, y, _, h], [_, top, _, tall]) = (e.rect, all[at].rect);
+            assert!(
+                y >= top - 0.6 && y + h <= top + tall + 0.6,
+                "{:?} of {key} at {y}+{h} is cut by {:?} at {top}+{tall}",
+                e.text,
+                all[at].key,
+            );
+        }
+    }
+    assert!(seen > 0, "{key} holds text");
+}
+
+/// `inner` lies inside `outer`.
+fn assert_within(rt: &Runtime<UiState>, inner: &str, outer: &str) {
+    let (i, o) = (element(rt, inner).rect, element(rt, outer).rect);
+    assert!(
+        i[0] >= o[0] - 0.6
+            && i[1] >= o[1] - 0.6
+            && i[0] + i[2] <= o[0] + o[2] + 0.6
+            && i[1] + i[3] <= o[1] + o[3] + 0.6,
+        "{inner} {i:?} lies inside {outer} {o:?}"
+    );
+}
+
+fn contrast(a: Color, b: Color) -> f32 {
+    let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+    light(a).max(light(b)) / light(a).min(light(b))
+}
+
+fn studio() -> AgentStudioView {
+    let row = |id: &str, selected| AgentThreadRow {
+        id: id.into(),
+        title: "Refactor the parser".into(),
+        state: AgentThreadState::Approval,
+        provider: "Claude".into(),
+        branch: "main".into(),
+        selected,
+        ..AgentThreadRow::default()
+    };
+    AgentStudioView {
+        composer: AgentComposer {
+            text: "Then update the docs".into(),
+            ..AgentComposer::default()
+        },
+        projects: vec![AgentProjectGroup {
+            name: "zeile".into(),
+            active: true,
+            threads: vec![row("one", true), row("two", false)],
+            ..AgentProjectGroup::default()
+        }],
+        thread: Some(AgentThreadDetail {
+            id: "one".into(),
+            title: "Refactor the parser".into(),
+            state: AgentThreadState::Approval,
+            pending_approval: Some(AgentApprovalView {
+                summary: "Run the tests".into(),
+                command_or_path: "cargo test".into(),
+                ..AgentApprovalView::default()
+            }),
+            ..AgentThreadDetail::default()
+        }),
+        ..AgentStudioView::default()
+    }
+}
+
+fn agent(rules: Vec<StyleRule>) -> Runtime<UiState> {
+    let mut host = host();
+    host.set_agent_studio(Some(studio()));
+    runtime(host, rules, WINDOW)
+}
+
+fn git(rules: Vec<StyleRule>, width: f32) -> Runtime<UiState> {
+    let item = |path: &str, section| GitStatusItem {
+        path: path.into(),
+        status: "M".into(),
+        section,
+        added: Some(3),
+        removed: Some(1),
+    };
+    let mut host = host();
+    host.set_git_workbench(Some(GitWorkbenchView {
+        branch: "feature".into(),
+        upstream: Some("origin/feature".into()),
+        ahead: 2,
+        head_short: "1c75a8f".into(),
+        status_items: vec![
+            item("src/host.rs", GitSectionKind::Staged),
+            item("src/pane.rs", GitSectionKind::Unstaged),
+        ],
+        ..GitWorkbenchView::default()
+    }));
+    runtime(host, rules, (width, 800.0))
+}
+
+#[test]
+fn a_height_is_only_the_least_the_message_field_takes() {
+    let rt = agent(vec![rule("input", |r| r.height = 44)]);
+    let plain = agent(Vec::new());
+    assert!(element(&rt, "agent-composer").rect[3] >= element(&plain, "agent-composer").rect[3]);
+    for key in ["agent-composer-text", "agent-composer-controls"] {
+        assert!(element(&rt, key).rect[3] > 10.0, "{key} shows");
+        assert_within(&rt, key, "agent-composer");
+    }
+}
+
+#[test]
+fn everything_in_a_painted_chosen_row_is_readable() {
+    for bg in ["#ff6e33", "#101418", "#fff4d6"] {
+        let paint = || {
+            vec![rule("panel.row:selected", |r| {
+                r.bg = bg.to_owned();
+            })]
+        };
+        for (rt, key) in [
+            (agent(paint()), "agent-thread-one"),
+            (git(paint(), 1280.0), "git-file-0"),
+        ] {
+            for e in inside(&rt, key) {
+                let (Some(ink), Some(text)) = (e.text_color, &e.text) else {
+                    continue;
+                };
+                let row = element(&rt, key).effective_fill.expect("a painted row");
+                assert!(
+                    contrast(ink, row) >= 2.5,
+                    "{text:?} on {bg} in {key}: {:.2}",
+                    contrast(ink, row)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn headers_and_rails_hold_large_buttons() {
+    let rt = agent(large());
+    for key in ["agent-top", "agent-rail", "agent-composer", "top-bar"] {
+        assert_fits(&rt, key);
+    }
+    assert_within(&rt, "agent-search", "agent-rail");
+
+    for width in [1000.0, 1280.0, 1600.0] {
+        let rt = git(large(), width);
+        for key in ["git-top", "git-list-header", "top-bar"] {
+            assert_fits(&rt, key);
+        }
+        for key in ["git-fetch", "git-commit", "git-close"] {
+            assert_within(&rt, key, "git-top");
+        }
+        let branch = element(&rt, "git-branch-name").rect;
+        assert!(branch[2] > 40.0, "the branch at {width}: {branch:?}");
+    }
+
+    let mut host = host();
+    host.set_settings_view(Some(SettingsView::default()));
+    let rt = runtime(host, large(), WINDOW);
+    assert_fits(&rt, "settings-top");
+    assert_within(&rt, "settings-close", "settings-top");
+}
+
+#[test]
+fn a_thick_line_of_a_bar_runs_beside_its_buttons() {
+    let rt = runtime(host(), large(), WINDOW);
+    let bar = element(&rt, "top-bar").rect;
+    for key in ["btn-shortcuts", "btn-settings", "palette-launcher"] {
+        let e = element(&rt, key).rect;
+        assert!(
+            e[1] >= bar[1] && e[1] + e[3] <= bar[1] + bar[3] - 5.0 + 0.6,
+            "{key} {e:?} ends above the line of {bar:?}"
+        );
+    }
+}
+
+#[test]
+fn a_tiny_height_of_a_bar_cuts_nothing() {
+    for line in [0, 6] {
+        let low = ["toolbar", "tabs", "breadcrumb", "status"]
+            .map(|bar| rule(bar, |r| (r.height, r.border_width) = (4, line)));
+        let host = host();
+        let pane = host.workspace().active_pane_id().0;
+        let rt = runtime(host, low.into(), WINDOW);
+        for key in ["top-bar", "status-bar"] {
+            assert_fits(&rt, key);
+        }
+        for bar in ["pane-header", "crumb"] {
+            assert_fits(&rt, &format!("{bar}-{pane}"));
+        }
+    }
+}
+
+#[test]
+fn the_question_mark_sits_in_the_middle_of_its_button() {
+    let rt = runtime(host(), large(), WINDOW);
+    let button = element(&rt, "btn-shortcuts").rect;
+    let mark = inside(&rt, "btn-shortcuts")
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some("?") && e.key.is_none())
+        .expect("the question mark");
+    let middle = |r: [f32; 4]| r[1] + r[3] / 2.0;
+    assert!(
+        (middle(button) - middle(mark.rect)).abs() < 1.5,
+        "{:?} in {button:?}",
+        mark.rect
+    );
+}
+
+#[test]
+fn buttons_of_a_panel_use_more_lines_before_a_label_is_cut() {
+    let node = |id: &str, kind, label: &str| UiNode {
+        text: label.into(),
+        ..UiNode::new(id, kind)
+    };
+    let button =
+        |id: &str, label: &str| node(id, NodeKind::Button, label).with_action(Action::new(id));
+    let mut line = node("row", NodeKind::Row, "");
+    line.children = vec![1, 2, 3];
+    let mut host = host();
+    host.set_sidebar(vec![SidebarPanel {
+        plugin: "notes".into(),
+        document: UiDocument {
+            nodes: vec![
+                line,
+                button("a", "Everything"),
+                button("b", "Headings"),
+                button("c", "Open tasks"),
+            ],
+            roots: vec![0],
+            ..UiDocument::default()
+        },
+        ..SidebarPanel::default()
+    }]);
+    let rt = runtime(host, large(), WINDOW);
+    for label in ["Everything", "Headings", "Open tasks"] {
+        let all = rt.elements();
+        let e = all
+            .iter()
+            .find(|e| e.text.as_deref() == Some(label))
+            .expect("the label");
+        assert!(
+            e.rect[2] >= label.len() as f32 * 17.0 * 0.45,
+            "{label} is whole: {:?}",
+            e.rect
+        );
+    }
+}

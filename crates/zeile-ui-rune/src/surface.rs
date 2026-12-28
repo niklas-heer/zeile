@@ -204,7 +204,7 @@ fn chip(t: &Theme, slot: &str, item: &SurfaceItem, size: f32, h: f32) -> El {
     };
     let mut r = row()
         .key(item_key(slot, item))
-        .h(look.fit(h))
+        .tall(h, &look)
         .px(5.0)
         .gap(4.0)
         .radius(5.0)

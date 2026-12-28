@@ -447,14 +447,14 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
                         .truncate_head(),
                 ),
         );
-    let right = row()
-        .key("settings-actions")
-        .grow(1.0)
-        .w(0.0)
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .justify_end();
+    let right = row().key("settings-actions").grow(1.0);
+    let right = if t.look(Part::Button, None).is_plain() {
+        right.w(0.0).min_w(0.0)
+    } else {
+        // Large buttons take the room of the name and the search box.
+        right.shrink_by(0.0)
+    };
+    let right = right.gap(6.0).center_y().justify_end();
     #[cfg(target_os = "macos")]
     let right = right.child(
         bar_button(
@@ -499,7 +499,9 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
     row()
         .key("settings-top")
         .w_full()
-        .h(TOP_H)
+        // Large buttons make the bar taller.
+        .min_h(TOP_H)
+        .py(4.0)
         .shrink_by(0.0)
         .px(16.0)
         .gap(14.0)
@@ -521,7 +523,7 @@ fn search_box(t: &Theme, v: &SettingsView) -> El {
         .w(380.0)
         .min_w(200.0)
         .shrink()
-        .h(30.0)
+        .tall(30.0, &look)
         .pl(10.0)
         .pr(6.0)
         .gap(8.0)
@@ -616,7 +618,7 @@ fn bar_button(
     let look = t.look(Part::Button, None);
     let mut b = row()
         .key(key)
-        .h(look.fit(28.0))
+        .tall(28.0, &look)
         .pl(9.0)
         .pr(if keys.is_some() { 5.0 } else { 10.0 })
         .gap(7.0)
@@ -696,7 +698,7 @@ fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab) -> El {
     let mut item = row()
         .key(tab_key(tab))
         .w_full()
-        .h(look.fit(30.0))
+        .tall(30.0, &look)
         .px(9.0)
         .gap(9.0)
         .radius(7.0)
@@ -892,7 +894,7 @@ fn category_section(
 fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
     let focused = v.focused_setting_id.as_deref() == Some(d.id);
     let id = d.id.to_owned();
-    let look = t.row_look(focused).lines();
+    let look = t.row_look(focused);
     let badge = t.look(Part::Badge, None);
     let mut r = row()
         .key(setting_key(d.id))
@@ -931,7 +933,7 @@ fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                         )
                         .child(
                             el().px(5.0)
-                                .h(16.0)
+                                .tall(16.0, &badge)
                                 .radius(4.0)
                                 .center()
                                 .shrink_by(0.0)
@@ -1040,7 +1042,7 @@ fn stepper(
         };
     row()
         .key(format!("setting-stepper-{}", d.id))
-        .h(30.0)
+        .min_h(30.0)
         .px(2.0)
         .gap(2.0)
         .radius(8.0)
@@ -1090,7 +1092,7 @@ fn choice(t: &Theme, v: &SettingsView, d: &SettingDescriptor, options: &[&str]) 
         let look = t.look_on(Part::Button, on);
         seg = seg.child(motion::quick(
             el().key(format!("setting-choice-{}-{opt}", d.id))
-                .h(24.0)
+                .tall(24.0, &look)
                 .px(10.0)
                 .radius(6.0)
                 .center()
@@ -1134,7 +1136,7 @@ fn title_case(s: &str) -> String {
 fn tiny_badge(t: &Theme, label: &str, tone: Color) -> El {
     let look = t.look(Part::Badge, None);
     el().px(4.0)
-        .h(14.0)
+        .tall(14.0, &look)
         .radius(3.5)
         .center()
         .shrink_by(0.0)
@@ -1165,7 +1167,7 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
         let look = t.look_on(Part::Button, on);
         let mut c = row()
             .key(key)
-            .h(26.0)
+            .tall(26.0, &look)
             .px(9.0)
             .gap(5.0)
             .radius(7.0)
@@ -1295,7 +1297,7 @@ fn theme_control(t: &Theme, v: &SettingsView) -> El {
         .child(motion::quick(
             row()
                 .key("setting-theme-browse")
-                .h(28.0)
+                .tall(28.0, &look)
                 .px(10.0)
                 .gap(6.0)
                 .radius(7.0)
@@ -1340,7 +1342,7 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                 row()
                     .grow(1.0)
                     .min_w(0.0)
-                    .h(30.0)
+                    .tall(30.0, &look)
                     .px(10.0)
                     .radius(7.0)
                     .center_y()
@@ -1391,7 +1393,7 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
         row()
             .key(format!("setting-text-{}", d.id))
             .w(300.0)
-            .h(30.0)
+            .tall(30.0, &look)
             .px(10.0)
             .gap(8.0)
             .radius(7.0)
@@ -1792,10 +1794,12 @@ fn source_card(s: &UiState, t: &Theme, v: &SettingsView) -> El {
     let header = row()
         .key("settings-source-card-header")
         .w_full()
-        .h(40.0)
+        .min_h(40.0)
+        .py(4.0)
         .px(14.0)
         .gap(8.0)
         .center_y()
+        .wrap_for(&t.look(Part::Button, None))
         .label(if open {
             "Hide config.mr"
         } else {
@@ -1858,10 +1862,12 @@ fn source_column(t: &Theme, v: &SettingsView) -> El {
         .child(
             row()
                 .w_full()
-                .h(40.0)
+                .min_h(40.0)
+                .py(4.0)
                 .px(14.0)
                 .gap(8.0)
                 .center_y()
+                .wrap_for(&t.look(Part::Button, None))
                 .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
                 .child(icons::glyph("code", 13.0, t.accent))
                 .child(

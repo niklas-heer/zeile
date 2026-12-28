@@ -97,7 +97,7 @@ pub(super) fn menu(t: &Theme, v: &AgentStudioView) -> El {
     }
     for (i, (scope, name, detail)) in CHOICES.into_iter().enumerate() {
         let on = v.live.scope == scope;
-        let look = t.row_look(on).lines();
+        let look = t.row_look(on);
         m = m.child(
             row()
                 .key(format!("agent-live-{i}"))

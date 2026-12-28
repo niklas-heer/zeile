@@ -57,6 +57,12 @@ A rule names a part and only what changes. Everything else stays as it is.
 
 If you name a part, a state or a property that does not exist, Zeile refuses the change and says which names fit.
 
+### Sizes
+
+- A `height` is the least a part takes. Larger text, wide padding and thick borders make it grow, so nothing in it is cut.
+- A thick `border_width` takes room of its own. The text starts beside it.
+- Bars, headers and rows of buttons grow with what they hold. If the buttons no longer fit side by side, they use more lines.
+
 ## Colours
 
 Write a colour as `#RRGGBB`, or `#RRGGBBAA` with its opacity. `$accent` is a colour of the active theme, and `$accent/40` is the same colour at 40 % opacity. Rules with `$` names fit any theme.

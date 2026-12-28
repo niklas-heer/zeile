@@ -139,7 +139,6 @@ impl Theme {
             now,
             hover,
             press: over(&hover, rest, self.part_in(part, PartState::Pressed)),
-            lines: false,
             line: self.hairline_strong,
         }
     }
@@ -271,8 +270,6 @@ pub(crate) struct Look {
     now: PartStyle,
     hover: PartStyle,
     press: PartStyle,
-    /// It holds several lines, so a height is the least it takes.
-    lines: bool,
     /// The border colour of a rule that only sets a width.
     line: Color,
 }
@@ -283,12 +280,21 @@ impl Look {
         now: PartStyle::PLAIN,
         hover: PartStyle::PLAIN,
         press: PartStyle::PLAIN,
-        lines: false,
         line: Color::TRANSPARENT,
     };
 
     pub(crate) const fn now(&self) -> &PartStyle {
         &self.now
+    }
+
+    /// `tone` where text in it lies on the background a rule paints. `t` is the theme inside
+    /// this control ([`Theme::inside`]). It is for the colours that one leaves alone because
+    /// they also fill marks, such as the caret's.
+    pub(crate) fn sign(&self, t: &Theme, tone: Color) -> Color {
+        if self.now.bg.is_none() {
+            return tone;
+        }
+        legible(tone, t.ground, t.text)
     }
 
     /// `font` with the size, weight and slant a rule sets.
@@ -312,9 +318,43 @@ impl Look {
         self
     }
 
-    /// For a row that holds several lines: a height never cuts them off.
-    pub(crate) const fn lines(mut self) -> Self {
-        self.lines = true;
+    /// Whether no rule changes this control.
+    pub(crate) fn is_plain(&self) -> bool {
+        !self.touched && self.now == PartStyle::PLAIN
+    }
+
+    /// The least height of a bar that holds this control with a little air around it, or 0
+    /// when no rule can make it taller than built.
+    pub(crate) fn room(&self) -> f32 {
+        const AIR: f32 = 4.0;
+        let border = 2.0 * self.now.border_width.map_or(0.0, f32::from);
+        let text = self.fit(0.0);
+        let tall = if text > 0.0 { text + border } else { 0.0 };
+        let tall = tall.max(self.now.height.map_or(0.0, f32::from));
+        if tall > 0.0 { tall + AIR } else { 0.0 }
+    }
+
+    /// How much wider than built a rule makes a control with `chars` letters of `size` points,
+    /// `pad` points of padding at each side and `gaps` gaps of `gap` points.
+    pub(crate) fn wider(&self, chars: usize, size: f32, pad: f32, gaps: usize, gap: f32) -> f32 {
+        let grown = |set: Option<u16>, built: f32| set.map_or(0.0, |v| f32::from(v) - built);
+        let letters = grown(self.now.size, size) * 0.56 * chars as f32;
+        let around = 2.0 * (grown(self.now.pad_x, pad) + grown(self.now.border_width, 0.0));
+        (letters + around + grown(self.now.gap, gap) * gaps as f32).max(0.0)
+    }
+
+    /// Only the frame of this look and its colours, for a card that keeps its own size.
+    pub(crate) const fn frame(mut self) -> Self {
+        (self.now.width, self.now.gap) = (None, None);
+        (self.now.pad_x, self.now.pad_y) = (None, None);
+        self
+    }
+
+    /// Only the shape of this look, for a control whose colours show something themselves.
+    pub(crate) const fn shape_only(mut self) -> Self {
+        (self.now.fg, self.now.bg) = (None, None);
+        (self.hover.fg, self.hover.bg) = (None, None);
+        (self.press.fg, self.press.bg) = (None, None);
         self
     }
 
@@ -359,6 +399,13 @@ pub(crate) trait Wear: Sized {
             _ => self.ink(look),
         }
     }
+    /// `height` points tall as built. With a rule for `look` that is only the least it takes,
+    /// so larger text, padding and borders make the control grow instead of being cut.
+    fn tall(self, height: f32, look: &Look) -> Self;
+    /// Lets a row of controls that wear `look` use more lines when they no longer fit in one.
+    fn wrap_for(self, look: &Look) -> Self;
+    /// Another border over the one of a look, for a chosen card that keeps its sign.
+    fn worn_border(self, border: Option<(f32, Color)>) -> Self;
     /// A bar whose border is one line on `sides`.
     fn wear_bar(self, style: &PartStyle, sides: [f32; 4], line: Color) -> Self;
 }
@@ -371,17 +418,21 @@ impl Wear for El {
         let Look {
             now, hover, press, ..
         } = look;
-        let mut e = if let (true, Some(height)) = (look.lines, now.height) {
-            let free = PartStyle {
-                height: None,
-                ..*now
-            };
-            self.dress(&free).min_h(f32::from(height))
-        } else {
-            self.dress(now)
+        // A height is the least a control takes: what it holds is never cut off.
+        let free = PartStyle {
+            height: None,
+            ..*now
         };
-        if let (Some(width @ 1..), None) = (now.border_width, now.border) {
-            e = e.border(f32::from(width), look.line);
+        let mut e = self.dress(&free);
+        if let Some(height) = now.height {
+            e = e.h_fit().min_h(f32::from(height));
+        }
+        if let Some(width @ 1..) = now.border_width {
+            if now.border.is_none() {
+                e = e.border(f32::from(width), look.line);
+            }
+            // The text starts inside a thick border, not under it.
+            e = e.border_layout();
         }
         if hover.fg != now.fg {
             e = e.hover_group_pointer();
@@ -421,16 +472,48 @@ impl Wear for El {
         self
     }
 
+    fn tall(self, height: f32, look: &Look) -> Self {
+        if look.is_plain() {
+            self.h(height)
+        } else {
+            self.h_fit().min_h(height)
+        }
+    }
+
+    fn wrap_for(self, look: &Look) -> Self {
+        if look.is_plain() {
+            self
+        } else {
+            self.flex_wrap()
+        }
+    }
+
+    fn worn_border(self, border: Option<(f32, Color)>) -> Self {
+        match border {
+            Some((width, color)) => self.border(width, color),
+            None => self,
+        }
+    }
+
     fn wear_bar(self, style: &PartStyle, sides: [f32; 4], line: Color) -> Self {
         let width = style.border_width.map_or(1.0, f32::from);
         let line = style.border.map_or(line, paint);
         let frame = PartStyle {
             border: None,
             border_width: None,
+            // [`crate::metrics::Bars`] counts it with what the bar holds.
+            height: None,
             ..*style
         };
-        self.border_sides(sides.map(|side| side * width), line)
-            .dress(&frame)
+        let bar = self
+            .border_sides(sides.map(|side| side * width), line)
+            .dress(&frame);
+        // What a bar holds lies beside a thick line, not on it.
+        if style.border_width.is_some() {
+            bar.border_layout()
+        } else {
+            bar
+        }
     }
 }
 

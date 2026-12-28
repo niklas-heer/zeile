@@ -599,8 +599,42 @@ impl TopStripLayout {
     }
 }
 
+/// How much wider than built the tabs and buttons of the strip are under a rule.
+fn strip_extra(t: &Theme, g: &GitWorkbenchView) -> f32 {
+    let press = t.look(Part::Button, None);
+    let badge = t.look(Part::Badge, None);
+    if press.is_plain() && badge.is_plain() {
+        return 0.0;
+    }
+    let tabs: f32 = GitWorkbenchTab::ALL
+        .iter()
+        .map(|&tab| {
+            let title = if tab == GitWorkbenchTab::Reviews {
+                g.reviews_title()
+            } else {
+                tab.label()
+            };
+            press.wider(title.chars().count(), 12.0, 9.0, 2, 6.0)
+                + badge.wider(2, 10.0, 5.0, 0, 0.0)
+        })
+        .sum();
+    let actions: f32 = ["Fetch", "Pull", "Push", "Commit"]
+        .iter()
+        .map(|label| press.wider(label.len(), 12.0, 9.0, 1, 6.0))
+        .sum();
+    tabs + actions + 2.0 * press.wider(0, 12.0, 6.0, 0, 0.0) + badge.wider(7, 11.0, 8.0, 0, 0.0)
+}
+
 fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
+    // Buttons that a rule makes wider leave the strip as if the window were narrower, so the
+    // branch keeps its name.
     let layout = TopStripLayout::for_width(window_w, g.busy.is_some());
+    let extra = strip_extra(t, g);
+    let layout = if extra > 0.0 && window_w.is_finite() && window_w > 0.0 {
+        TopStripLayout::for_width((window_w - extra).max(1.0), g.busy.is_some())
+    } else {
+        layout
+    };
     let badge = t.look(Part::Badge, None);
     let branch = if g.branch.is_empty() {
         "detached HEAD".to_owned()
@@ -639,7 +673,7 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
         left = left.child(
             row()
                 .key("git-head-pill")
-                .h(22.0)
+                .tall(22.0, &badge)
                 .px(8.0)
                 .radius(6.0)
                 .center_y()
@@ -755,7 +789,8 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
                 row()
                     .key("git-top-primary")
                     .w_full()
-                    .h(STACKED_PRIMARY_H)
+                    .min_h(STACKED_PRIMARY_H)
+                    .py(3.0)
                     .shrink_by(0.0)
                     .px(layout.pad_x)
                     .gap(layout.section_gap)
@@ -767,7 +802,7 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
                 row()
                     .key("git-top-tabs")
                     .w_full()
-                    .h(STACKED_TABS_H)
+                    .min_h(STACKED_TABS_H)
                     .shrink_by(0.0)
                     .px(layout.pad_x)
                     .pb(6.0)
@@ -786,7 +821,9 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
         row()
             .key("git-top")
             .w_full()
-            .h(STRIP_H)
+            // Large buttons make the strip taller.
+            .min_h(STRIP_H)
+            .py(3.0)
             .shrink_by(0.0)
             .px(layout.pad_x)
             .gap(layout.section_gap)
@@ -853,7 +890,7 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab, compact: b
     let badge = t.look(Part::Badge, None);
     let mut seg = row()
         .key(format!("git-tab-{}", tab.label().to_ascii_lowercase()))
-        .h(24.0)
+        .tall(24.0, &look)
         .px(if compact { 7.0 } else { 9.0 })
         .gap(if compact { 4.0 } else { 6.0 })
         .radius(6.0)
@@ -894,7 +931,7 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab, compact: b
     if count > 0 {
         seg = seg.child(
             el().px(5.0)
-                .h(15.0)
+                .tall(15.0, &badge)
                 .radius(7.5)
                 .center()
                 .fill(if on { t.accent_soft } else { t.float })
@@ -915,7 +952,7 @@ fn busy_pill(t: &Theme, busy: &str, compact: bool) -> El {
     let look = t.look(Part::Badge, None);
     row()
         .key("git-busy")
-        .h(22.0)
+        .tall(22.0, &look)
         .px(if compact { 7.0 } else { 8.0 })
         .gap(if compact { 5.0 } else { 6.0 })
         .mr(if compact { 2.0 } else { 4.0 })
@@ -990,7 +1027,7 @@ fn strip_button(t: &Theme, b: StripButton) -> El {
     let look = t.look(Part::Button, None);
     let mut e = row()
         .key(key)
-        .h(look.fit(26.0))
+        .tall(26.0, &look)
         .px(if icon_only { 6.0 } else { 9.0 })
         .gap(6.0)
         .radius(7.0)
@@ -1081,12 +1118,14 @@ fn list_header(t: &Theme, g: &GitWorkbenchView) -> El {
     let mut r = row()
         .key("git-list-header")
         .w_full()
-        .h(34.0)
+        .min_h(34.0)
+        .py(4.0)
         .shrink_by(0.0)
         .pl(14.0)
         .pr(8.0)
         .gap(8.0)
         .center_y()
+        .wrap_for(&t.look(Part::Button, None))
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .child(
             text(title)
@@ -1166,9 +1205,6 @@ fn empty_state(t: &Theme, key: &str, icon: &str, title: &str, detail: &str) -> E
         )
 }
 
-/// The tallest list row that holds a single line.
-const ONE_LINE_H: f32 = 30.0;
-
 /// The style of row `i` of the list on the left.
 fn row_look(t: &Theme, g: &GitWorkbenchView, i: usize) -> Look {
     t.row_look(i == g.selected_index)
@@ -1184,18 +1220,11 @@ fn list_row(t: &Theme, g: &GitWorkbenchView, i: usize, h: f32) -> El {
         (true, false) => t.raised,
         _ => Color::TRANSPARENT,
     };
-    let mut look = row_look(t, g, i);
-    let height = look.now().height.map_or(look.fit(h), f32::from);
-    let h = if h > ONE_LINE_H {
-        look = look.lines();
-        h.max(height)
-    } else {
-        height
-    };
+    let look = row_look(t, g, i);
     let mut r = row()
         .key(row_key(tab, i))
         .w_full()
-        .h(h)
+        .tall(h, &look)
         .pl(14.0)
         .pr(8.0)
         .gap(8.0)
@@ -1218,8 +1247,8 @@ fn list_row(t: &Theme, g: &GitWorkbenchView, i: usize, h: f32) -> El {
     if sel {
         r = r.child(
             el().key(format!("git-indicator-{i}"))
-                .absolute(0.0, 4.0)
-                .size(2.5, (h - 8.0).max(4.0))
+                .pin(Some(0.0), Some(4.0), None, Some(4.0))
+                .w(2.5)
                 .radius(1.25)
                 .fill(if focused {
                     t.caret
@@ -1324,7 +1353,9 @@ fn status_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, item: &Git
     let icon_name = icons::file_icon(&item.path);
     let staged = item.section == GitSectionKind::Staged;
     let look = row_look(t, g, i);
-    let mut r = list_row(t, g, i, 27.0)
+    let outside = t;
+    let t = &*t.inside(look.now());
+    let mut r = list_row(outside, g, i, 27.0)
         .label(format!("{} {}", item.status, item.path))
         .on_double_press(|s: &mut UiState| {
             s.host.command(git(GitWorkbenchCmd::OpenSelectedInEditor));
@@ -1378,7 +1409,7 @@ fn status_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, item: &Git
         r = r.child(motion::pop_in(
             row()
                 .key(key)
-                .h(19.0)
+                .tall(19.0, &press)
                 .px(8.0)
                 .radius(9.5)
                 .center_y()
@@ -1445,12 +1476,12 @@ fn rail_colors(t: &Theme) -> [Color; 5] {
 }
 
 /// The `git log --graph` rails, each column in its own colour and commits as amber dots.
-fn graph_text(t: &Theme, graph: &str) -> Option<El> {
+fn graph_text(t: &Theme, look: &Look, graph: &str) -> Option<El> {
     let graph = graph.trim_end();
     if graph.is_empty() {
         return None;
     }
-    let colors = rail_colors(t);
+    let colors = rail_colors(t).map(|tone| look.sign(t, tone));
     let spans: Vec<Span> = graph
         .char_indices()
         .filter(|(_, c)| !c.is_whitespace())
@@ -1458,7 +1489,7 @@ fn graph_text(t: &Theme, graph: &str) -> Option<El> {
             let col = graph[..b].chars().count();
             let end = b + c.len_utf8();
             if c == '*' || c == '●' || c == 'o' {
-                Span::new(b, end).color(t.caret).weight(800.0)
+                Span::new(b, end).color(look.sign(t, t.caret)).weight(800.0)
             } else {
                 Span::new(b, end).color(colors[(col / 2) % colors.len()])
             }
@@ -1490,7 +1521,7 @@ fn ref_badge(t: &Theme, name: &str) -> El {
     };
     let look = t.look(Part::Badge, None);
     let mut r = row()
-        .h(17.0)
+        .tall(17.0, &look)
         .px(6.0)
         .gap(4.0)
         .radius(5.0)
@@ -1538,10 +1569,11 @@ fn log_row(t: &Theme, g: &GitWorkbenchView, i: usize, commit: &GitLogView) -> El
         _ => Color::TRANSPARENT,
     };
     let look = row_look(t, g, i);
+    let t = &*t.inside(look.now());
     let mut r = row()
         .key(row_key(GitWorkbenchTab::Log, i))
         .w_full()
-        .h(look.fit(28.0))
+        .tall(28.0, &look)
         .pl(12.0)
         .pr(10.0)
         .gap(8.0)
@@ -1558,8 +1590,8 @@ fn log_row(t: &Theme, g: &GitWorkbenchView, i: usize, commit: &GitLogView) -> El
     if sel {
         r = r.child(
             el().key(format!("git-indicator-{i}"))
-                .absolute(0.0, 4.0)
-                .size(2.5, 20.0)
+                .pin(Some(0.0), Some(4.0), None, Some(4.0))
+                .w(2.5)
                 .radius(1.25)
                 .fill(if focused {
                     t.caret
@@ -1568,10 +1600,10 @@ fn log_row(t: &Theme, g: &GitWorkbenchView, i: usize, commit: &GitLogView) -> El
                 }),
         );
     }
-    r = r.children(graph_text(t, &commit.graph)).child(
+    r = r.children(graph_text(t, &look, &commit.graph)).child(
         text(commit.short_sha.clone())
             .font(TextStyle::new(11.5, 650.0).mono())
-            .color(t.caret)
+            .color(look.sign(t, t.caret))
             .shrink_by(0.0)
             .nowrap(),
     );
@@ -1655,7 +1687,9 @@ fn branch_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, b: &GitBra
         el().size(7.0, 7.0).shrink_by(0.0)
     };
     let look = row_look(t, g, i);
-    let mut r = list_row(t, g, i, 30.0)
+    let outside = t;
+    let t = &*t.inside(look.now());
+    let mut r = list_row(outside, g, i, 30.0)
         .label(format!("Branch {}", b.name))
         .child(dot)
         .child(
@@ -1745,13 +1779,15 @@ fn stash_list(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El {
 fn stash_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, st: &GitStashView) -> El {
     let index = st.index;
     let look = row_look(t, g, i);
-    let mut r = list_row(t, g, i, 30.0)
+    let outside = t;
+    let t = &*t.inside(look.now());
+    let mut r = list_row(outside, g, i, 30.0)
         .label(format!("{} {}", st.selector, st.message))
         .child(icons::glyph("archive", 13.0, t.muted).ink(&look))
         .child(
             text(st.selector.clone())
                 .font(TextStyle::new(11.5, 650.0).mono())
-                .color(t.caret)
+                .color(look.sign(t, t.caret))
                 .shrink_by(0.0)
                 .nowrap(),
         );
@@ -1862,7 +1898,7 @@ fn draft_pill(t: &Theme, key: String) -> El {
     let look = t.look(Part::Badge, None);
     el().key(key)
         .px(6.0)
-        .h(16.0)
+        .tall(16.0, &look)
         .radius(4.0)
         .center()
         .shrink_by(0.0)
@@ -1882,7 +1918,7 @@ fn branch_chip(t: &Theme, key: String, name: &str, tone: Color) -> El {
     let look = t.look(Part::Badge, None);
     row()
         .key(key)
-        .h(20.0)
+        .tall(20.0, &look)
         .px(7.0)
         .gap(4.0)
         .radius(5.0)
@@ -1936,7 +1972,7 @@ fn forge_badge(t: &Theme, g: &GitWorkbenchView) -> El {
     };
     row()
         .key("git-forge-badge")
-        .h(20.0)
+        .tall(20.0, &look)
         .px(7.0)
         .gap(5.0)
         .radius(10.0)
@@ -1965,12 +2001,14 @@ fn review_list_header(t: &Theme, g: &GitWorkbenchView) -> El {
     let mut top = row()
         .key("git-list-header")
         .w_full()
-        .h(34.0)
+        .min_h(34.0)
+        .py(4.0)
         .shrink_by(0.0)
         .pl(14.0)
         .pr(8.0)
         .gap(8.0)
         .center_y()
+        .wrap_for(&t.look(Part::Button, None))
         .child(icons::glyph(
             "git-pull-request",
             13.0,
@@ -2017,12 +2055,13 @@ fn review_list_header(t: &Theme, g: &GitWorkbenchView) -> El {
         let mut filters = row()
             .key("git-review-filters")
             .w_full()
-            .h(32.0)
+            .min_h(32.0)
             .px(10.0)
             .pb(4.0)
             .gap(4.0)
             .center_y()
-            .clip_x();
+            .clip_x()
+            .wrap_for(&t.look(Part::Button, None));
         for f in GitReviewFilter::ALL {
             filters = filters.child(filter_pill(t, g, f));
         }
@@ -2043,7 +2082,7 @@ fn filter_pill(t: &Theme, g: &GitWorkbenchView, f: GitReviewFilter) -> El {
     let look = t.look_on(Part::Button, on);
     let mut pill = row()
         .key(format!("git-review-filter-{}", filter_slug(f)))
-        .h(22.0)
+        .tall(22.0, &look)
         .px(9.0)
         .gap(5.0)
         .radius(11.0)
@@ -2136,6 +2175,8 @@ fn review_row(t: &Theme, g: &GitWorkbenchView, i: usize, r: &GitReviewSummaryVie
     let sel = i == g.selected_index;
     let (icon, tone, state) = review_status(t, r);
     let look = row_look(t, g, i);
+    let outside = t;
+    let t = &*t.inside(look.now());
     let mut title = row()
         .w_full()
         .gap(6.0)
@@ -2143,7 +2184,7 @@ fn review_row(t: &Theme, g: &GitWorkbenchView, i: usize, r: &GitReviewSummaryVie
         .child(
             text(format!("#{}", r.number))
                 .font(TextStyle::new(11.5, 650.0).mono())
-                .color(t.caret)
+                .color(look.sign(t, t.caret))
                 .shrink_by(0.0)
                 .nowrap(),
         )
@@ -2210,7 +2251,7 @@ fn review_row(t: &Theme, g: &GitWorkbenchView, i: usize, r: &GitReviewSummaryVie
                 ),
         );
     }
-    list_row(t, g, i, 50.0)
+    list_row(outside, g, i, 50.0)
         .label(format!("#{} {} ({state})", r.number, r.title))
         .on_double_press(|s: &mut UiState| {
             s.host
@@ -2276,7 +2317,7 @@ fn check_pill(t: &Theme, i: usize, c: &GitReviewCheckView) -> El {
     };
     row()
         .key(format!("git-review-check-{i}"))
-        .h(20.0)
+        .tall(20.0, &look)
         .px(7.0)
         .gap(5.0)
         .radius(10.0)
@@ -2461,6 +2502,7 @@ fn review_card(t: &Theme, r: &GitReviewSummaryView, detail: Option<&GitReviewDet
     let mut actions = row()
         .key("git-review-actions")
         .w_full()
+        .wrap_for(&t.look(Part::Button, None))
         .gap(6.0)
         .center_y()
         .child(small_button(
@@ -2706,7 +2748,7 @@ fn small_button(
     let look = t.look(Part::Button, None);
     let mut e = row()
         .key(key)
-        .h(look.fit(22.0))
+        .tall(22.0, &look)
         .pl(8.0)
         .pr(if keys.is_some() { 4.0 } else { 8.0 })
         .gap(6.0)
@@ -2923,7 +2965,8 @@ fn diff_header(t: &Theme, g: &GitWorkbenchView) -> El {
     let mut r = row()
         .key("git-diff-header")
         .w_full()
-        .h(34.0)
+        .min_h(34.0)
+        .py(4.0)
         .shrink_by(0.0)
         .px(14.0)
         .gap(8.0)
@@ -3042,7 +3085,8 @@ fn hunk_card(
     let mut header = row()
         .key(format!("git-hunk-header-{index}"))
         .w_full()
-        .h(32.0)
+        .min_h(32.0)
+        .py(4.0)
         .px(10.0)
         .gap(8.0)
         .center_y()
@@ -3659,7 +3703,7 @@ fn line_field(
     let mut f = row()
         .key(key.to_owned())
         .w_full()
-        .h(look.fit(34.0))
+        .tall(34.0, &look)
         .px(11.0)
         .gap(0.0)
         .radius(8.0)
@@ -3819,7 +3863,7 @@ fn composer_modal(t: &Theme, c: &GitCommitComposer) -> El {
     let look = t.look(Part::Button, None);
     let commit = row()
         .key("git-composer-commit")
-        .h(look.fit(30.0))
+        .tall(30.0, &look)
         .pl(12.0)
         .pr(6.0)
         .gap(8.0)
@@ -3966,7 +4010,7 @@ fn modal_action(
     let wear = t.look(Part::Button, None);
     row()
         .key(key.to_owned())
-        .h(wear.fit(30.0))
+        .tall(30.0, &wear)
         .pl(12.0)
         .pr(6.0)
         .gap(8.0)
@@ -3998,7 +4042,7 @@ fn modal_cancel(t: &Theme, key: &str, cmd: UiCommand) -> El {
     let look = t.look(Part::Button, None);
     row()
         .key(key.to_owned())
-        .h(look.fit(30.0))
+        .tall(30.0, &look)
         .pl(12.0)
         .pr(6.0)
         .gap(8.0)

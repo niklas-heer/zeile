@@ -1083,7 +1083,7 @@ fn studio_input(t: &Theme, v: &AgentStudioView) -> El {
                         .role("textbox")
                         .min_w(0.0)
                         .grow(1.0)
-                        .h(30.0)
+                        .tall(30.0, &input)
                         .px(10.0)
                         .center_y()
                         .radius(6.0)
@@ -1166,7 +1166,7 @@ fn pill_in(
 ) -> El {
     let mut r = row()
         .key(key)
-        .h(look.fit(22.0))
+        .tall(22.0, look)
         .px(8.0)
         .gap(5.0)
         .radius(6.0)
@@ -1230,7 +1230,7 @@ fn compliance_badge(t: &Theme, key: &str, lane: &str) -> El {
     let look = t.look(Part::Badge, None);
     row()
         .key(key.to_owned())
-        .h(20.0)
+        .tall(20.0, &look)
         .px(7.0)
         .gap(4.0)
         .radius(5.0)
@@ -1360,7 +1360,9 @@ fn top_strip(t: &Theme, v: &AgentStudioView, rail_visible: bool) -> El {
     row()
         .key("agent-top")
         .w_full()
-        .h(STRIP_H)
+        // Large buttons make the strip taller.
+        .min_h(STRIP_H)
+        .py(3.0)
         .shrink_by(0.0)
         .px(14.0)
         .gap(12.0)
@@ -1376,7 +1378,7 @@ fn tab(t: &Theme, key: &'static str, label: &'static str, on: bool) -> El {
     let look = t.look_on(Part::Button, on);
     motion::quick(
         el().key(key)
-            .h(22.0)
+            .tall(22.0, &look)
             .px(10.0)
             .radius(6.0)
             .center()
@@ -1405,7 +1407,7 @@ fn follow_toggle(t: &Theme, on: bool) -> El {
     motion::quick(
         row()
             .key("agent-follow")
-            .h(24.0)
+            .tall(24.0, &look)
             .px(9.0)
             .gap(6.0)
             .radius(6.0)
@@ -1430,7 +1432,11 @@ fn follow_toggle(t: &Theme, on: bool) -> El {
                     .radius(3.0)
                     .fill(if on { t.agent } else { t.dim }),
             )
-            .child(small("Follow Agent", if on { t.text } else { t.muted }).ink(&look)),
+            .child(
+                small("Follow Agent", if on { t.text } else { t.muted })
+                    .font(look.font(TextStyle::new(11.0, 500.0)))
+                    .ink(&look),
+            ),
     )
 }
 
@@ -1443,7 +1449,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
         row()
             .key("agent-new-thread")
             .w_full()
-            .h(30.0)
+            .tall(30.0, &press)
             .px(10.0)
             .gap(8.0)
             .radius(7.0)
@@ -1508,6 +1514,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
         .child(
             row()
                 .gap(5.0)
+                .wrap_for(&press)
                 .child(button_pill(
                     t,
                     "agent-group-projects",
@@ -1539,6 +1546,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
         .child(
             row()
                 .gap(5.0)
+                .wrap_for(&press)
                 .child(button_pill(
                     t,
                     "agent-active",
@@ -1576,15 +1584,19 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
                 )),
         );
     if v.compare.is_none() && !v.query.is_empty() {
-        let mut search = row().gap(4.0).center_y().child(button_pill(
-            t,
-            "agent-search-query",
-            Some("search"),
-            v.query.chars().take(17).collect(),
-            &format!("Search all projects and threads ({})", option_key::alt("/")),
-            v.field == Some(AgentField::Search),
-            BeginField(AgentField::Search),
-        ));
+        let mut search = row()
+            .gap(4.0)
+            .center_y()
+            .wrap_for(&press)
+            .child(button_pill(
+                t,
+                "agent-search-query",
+                Some("search"),
+                v.query.chars().take(17).collect(),
+                &format!("Search all projects and threads ({})", option_key::alt("/")),
+                v.field == Some(AgentField::Search),
+                BeginField(AgentField::Search),
+            ));
         search = search.child(button_pill(
             t,
             "agent-search-clear",
@@ -1698,7 +1710,8 @@ fn thread_row(
         Some(_) => Some(AgentStudioCmd::CompareWith(id)),
         None => Some(AgentStudioCmd::SelectThread(id)),
     };
-    let look = t.row_look(r.selected).lines();
+    let look = t.row_look(r.selected);
+    let t = &*t.inside(look.now());
     let mut meta = row().gap(5.0).center_y().min_w(0.0);
     if !base && (r.state == AgentThreadState::Approval || unread) {
         let (label, tone) = if r.state == AgentThreadState::Approval {
@@ -2488,7 +2501,7 @@ fn file_pill(t: &Theme, k: usize, f: &AgentFilePill) -> El {
     motion::quick(
         row()
             .key(format!("agent-file-{k}"))
-            .h(22.0)
+            .tall(22.0, &look)
             .px(8.0)
             .gap(5.0)
             .radius(6.0)
@@ -2638,7 +2651,7 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
         send = send.child(motion::quick(
             row()
                 .key("agent-stop")
-                .h(28.0)
+                .tall(28.0, &press)
                 .px(12.0)
                 .gap(6.0)
                 .radius(7.0)
@@ -2653,7 +2666,11 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                     s.host.command(UiCommand::Agent(AgentStudioCmd::StopThread));
                 })
                 .child(icons::glyph("pause", 12.0, t.error).ink(&press))
-                .child(small("Stop", t.error).ink(&press)),
+                .child(
+                    small("Stop", t.error)
+                        .font(press.font(TextStyle::new(11.0, 500.0)))
+                        .ink(&press),
+                ),
         ));
     }
     if !working || v.queued.is_none() {
@@ -2662,7 +2679,7 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
         send = send.child(motion::quick(
             row()
                 .key(if working { "agent-queue" } else { "agent-send" })
-                .h(28.0)
+                .tall(28.0, &press)
                 .px(12.0)
                 .gap(6.0)
                 .radius(7.0)
@@ -2877,11 +2894,12 @@ fn menu_item(
     cmd: AgentStudioCmd,
 ) -> El {
     let look = t.row_look(on);
+    let t = &*t.inside(look.now());
     let mut r = row()
         .key(key)
         .w_full()
         .min_w(0.0)
-        .h(look.fit(28.0))
+        .tall(28.0, &look)
         .px(10.0)
         .gap(8.0)
         .radius(6.0)

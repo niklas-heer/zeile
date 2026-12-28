@@ -777,18 +777,24 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> crate::dock::Rail {
     };
     let compact = chrome.compact_chrome;
     let rail_w = crate::dock::rail_width(s, &chrome.layout);
+    let press = t.look(Part::Button, None);
     let mut switcher = row()
         .key("sidebar-tabs")
         .w_full()
-        .h(strip_h(compact))
+        // Large buttons make the strip taller and take more lines.
+        .min_h(strip_h(compact))
+        .py(2.0)
+        .wrap_for(&press)
         .px(6.0)
         .gap(1.0)
         .center_y()
         .shrink_by(0.0)
-        // A narrow `layout.sidebar_width` fades the icons that do not fit.
         .clip_x()
-        .clip_fade_x_edges(0.0, 18.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], line);
+    if press.is_plain() {
+        // A narrow `layout.sidebar_width` fades the icons that do not fit.
+        switcher = switcher.clip_fade_x_edges(0.0, 18.0);
+    }
     for v in rail_views() {
         let on = showing(v.plugin);
         let look = t.look_on(Part::Button, on).square();
