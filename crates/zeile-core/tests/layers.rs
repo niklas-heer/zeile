@@ -262,3 +262,64 @@ fn several_changes_undo_as_one_step() {
     ws.execute_command(CommandId::Undo);
     assert_eq!(text(&ws), "one\ntwo\n");
 }
+
+#[test]
+fn a_paused_step_never_takes_back_what_happened_meanwhile() {
+    let text = |ws: &Workspace| ws.active_text().unwrap().to_string();
+    let own = |ws: &mut Workspace, insert: &str| {
+        let edit = Edit::new(ByteOffset(0), ByteOffset(0), insert);
+        let tx = Transaction::new(ChangeSet::new(vec![edit]).unwrap());
+        ws.apply_own_step(ws.active_buffer_id(), &tx).unwrap();
+    };
+    // Nothing happens in between: one step, although typing had begun before.
+    let mut ws = Workspace::with_text("one");
+    ws.handle_key(KeyInput::char('i'));
+    ws.handle_key(KeyInput::char('a'));
+    let step = ws.begin_step();
+    own(&mut ws, "1");
+    own(&mut ws, "2");
+    let paused = ws.pause_step(step);
+    let step = ws.resume_step(&paused);
+    own(&mut ws, "3");
+    own(&mut ws, "4");
+    ws.end_step(step);
+    assert_eq!(text(&ws), "4321aone");
+    ws.execute_command(CommandId::Undo);
+    assert_eq!(text(&ws), "aone");
+    ws.execute_command(CommandId::Undo);
+    assert_eq!(text(&ws), "one");
+
+    // Someone types: the two halves and the typing are three steps.
+    let mut ws = Workspace::with_text("one");
+    ws.handle_key(KeyInput::char('i'));
+    let step = ws.begin_step();
+    own(&mut ws, "1");
+    own(&mut ws, "2");
+    let paused = ws.pause_step(step);
+    for c in "xyz".chars() {
+        ws.handle_key(KeyInput::char(c));
+    }
+    let typed = text(&ws);
+    let step = ws.resume_step(&paused);
+    own(&mut ws, "3");
+    own(&mut ws, "4");
+    ws.end_step(step);
+    ws.execute_command(CommandId::Undo);
+    assert_eq!(text(&ws), typed);
+    ws.execute_command(CommandId::Undo);
+    assert_eq!(text(&ws), "21one", "typing stays one step");
+    ws.execute_command(CommandId::Undo);
+    assert_eq!(text(&ws), "one");
+
+    // An undo in between counts as a change too.
+    own(&mut ws, "a");
+    let step = ws.begin_step();
+    own(&mut ws, "1");
+    let paused = ws.pause_step(step);
+    ws.execute_command(CommandId::Undo);
+    let step = ws.resume_step(&paused);
+    own(&mut ws, "3");
+    ws.end_step(step);
+    ws.execute_command(CommandId::Undo);
+    assert_eq!(text(&ws), "aone");
+}

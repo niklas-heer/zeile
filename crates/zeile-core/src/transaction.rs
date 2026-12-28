@@ -491,10 +491,20 @@ impl UndoHistory {
         mark
     }
 
+    /// [`Self::mark`] for changes that belong to those since `earlier`.
+    pub(crate) fn mark_again(&mut self, earlier: HistoryMark) -> HistoryMark {
+        HistoryMark {
+            recorded: earlier.recorded,
+            ..self.mark()
+        }
+    }
+
     /// Makes everything recorded since `mark` one entry. `typing` says that the person goes
     /// on typing, so a group that was open then opens again.
     pub(crate) fn merge_since(&mut self, mark: HistoryMark, typing: bool) {
         let new = usize::try_from(self.recorded - mark.recorded).unwrap_or(usize::MAX);
+        // They count as one from now on, also for a step that goes on later.
+        self.recorded = mark.recorded + u64::from(new > 0);
         let first = self.undo.len().saturating_sub(new);
         let mut rest = self.undo.split_off(first).into_iter();
         if let Some(mut entry) = rest.next() {

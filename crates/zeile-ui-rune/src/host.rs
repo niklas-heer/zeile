@@ -32,6 +32,24 @@ pub enum OpenDialog {
     Folder,
 }
 
+/// A paste command that waits for the system clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteRequest {
+    pub command: CommandId,
+    /// Tells it from every other request of the host, which counts from 1. `0` when a later
+    /// paste overtook it.
+    pub id: u64,
+}
+
+impl PasteRequest {
+    /// The person has pasted again before this one was answered. Its text still goes in, but
+    /// nothing else that waited for it happens.
+    #[must_use]
+    pub fn overtaken(self) -> Self {
+        Self { id: 0, ..self }
+    }
+}
+
 /// A callback other threads run when new data is ready, waking the UI loop.
 pub type UiWaker = Arc<dyn Fn() + Send + Sync>;
 
@@ -346,14 +364,14 @@ pub trait EditorHost: std::any::Any {
     }
 
     /// The paste command that waits for the system clipboard. [`EditorHost::paste`] runs it.
-    fn take_paste_request(&mut self) -> Option<CommandId> {
+    fn take_paste_request(&mut self) -> Option<PasteRequest> {
         None
     }
 
     /// Pastes `text` from the system clipboard, or the yanked text when it has none. `None`
-    /// for `command` pastes at the caret, as `Cmd+V` does everywhere on a Mac.
-    fn paste(&mut self, command: Option<CommandId>, text: Option<&str>) {
-        let _ = (command, text);
+    /// for `request` pastes at the caret, as `Cmd+V` does everywhere on a Mac.
+    fn paste(&mut self, request: Option<PasteRequest>, text: Option<&str>) {
+        let _ = (request, text);
     }
 
     /// The system dialog the host wants, with the folder it starts in. What the person picks

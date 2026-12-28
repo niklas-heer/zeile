@@ -35,7 +35,7 @@ pub use transaction::{
 };
 pub use workspace::{
     AppliedTransaction, BufferKind, CommandLineState, Direction, GeneratedBuffer, GeneratedLine,
-    ImePreedit, Pane, PanelBuffer, ProjectionKind, PromptKind, Rect, ReloadError,
+    ImePreedit, Pane, PanelBuffer, PausedStep, ProjectionKind, PromptKind, Rect, ReloadError,
     SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MAX, SPLIT_RATIO_MIN, SPLIT_RESIZE_STEP, Severity, SplitAxis,
     SplitNode, SplitTree, StatusMessage, StepMark, TextDocument, TextFaceSpan, Workspace,
 };

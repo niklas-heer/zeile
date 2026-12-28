@@ -11,7 +11,7 @@ use rune::{Ime, Key, KeyEvent, Mods, Tx};
 use zeile_core::{CommandId, KeyInput, Mode};
 
 use crate::git_workbench::git_text;
-use crate::host::UiCommand;
+use crate::host::{PasteRequest, UiCommand};
 use crate::settings::settings_text;
 use crate::state::UiState;
 
@@ -25,8 +25,10 @@ enum Input {
 
 #[derive(Default)]
 pub(crate) struct Clipboard {
-    /// When the paste in progress asked for the clipboard.
-    asked: Option<Instant>,
+    /// The paste in progress, and when it asked for the clipboard.
+    asked: Option<(u64, Instant)>,
+    /// Pastes so far. An answer that took too long may come after the next paste began.
+    pastes: u64,
     waiting: VecDeque<Input>,
     /// Texts copied so far, and whether the last one has yet to arrive.
     copies: u64,
@@ -35,7 +37,7 @@ pub(crate) struct Clipboard {
 
 impl Clipboard {
     fn busy(&self) -> bool {
-        self.asked.is_some_and(|at| at.elapsed() < PATIENCE)
+        self.asked.is_some_and(|(_, at)| at.elapsed() < PATIENCE)
     }
 }
 
@@ -90,19 +92,25 @@ pub(crate) fn sync(s: &mut UiState, tx: &mut Tx) {
             }
         });
     }
-    if let Some(cmd) = s.host.take_paste_request() {
-        paste(s, tx, Some(cmd));
+    if let Some(request) = s.host.take_paste_request() {
+        paste(s, tx, Some(request));
     }
 }
 
-/// Pastes into the editor with `cmd`, or the way the desktop's shortcut does.
-fn paste(s: &mut UiState, tx: &mut Tx, cmd: Option<CommandId>) {
+/// Does what the host asked for with `request`, or pastes the way the desktop's shortcut does.
+fn paste(s: &mut UiState, tx: &mut Tx, request: Option<PasteRequest>) {
     // The clipboard is about to hold the register, which has the text already.
     if s.clipboard.copying {
-        s.host.paste(cmd, None);
+        s.clipboard.pastes += 1;
+        s.host.paste(request, None);
         return;
     }
-    read(s, tx, move |s, text, _| s.host.paste(cmd, text));
+    let this = s.clipboard.pastes + 1;
+    read(s, tx, move |s, text, _| {
+        let latest = s.clipboard.pastes == this;
+        let request = request.map(|r| if latest { r } else { r.overtaken() });
+        s.host.paste(request, text);
+    });
 }
 
 fn read(
@@ -110,10 +118,15 @@ fn read(
     tx: &mut Tx,
     done: impl FnOnce(&mut UiState, Option<&str>, &mut Tx) + 'static,
 ) {
-    s.clipboard.asked = Some(Instant::now());
+    s.clipboard.pastes += 1;
+    let this = s.clipboard.pastes;
+    s.clipboard.asked = Some((this, Instant::now()));
     tx.wake_after(PATIENCE);
     tx.read_clipboard(move |s: &mut UiState, content, tx| {
-        s.clipboard.asked = None;
+        // Keys go on waiting when they wait for a later one.
+        if s.clipboard.asked.is_some_and(|(asked, _)| asked == this) {
+            s.clipboard.asked = None;
+        }
         done(s, Some(content.text()).filter(|t| !t.is_empty()), tx);
         crate::follow_caret(s, tx);
         release(s, tx);

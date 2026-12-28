@@ -26,6 +26,10 @@ use crate::transaction::{
 #[derive(Debug)]
 pub struct StepMark(Vec<(BufferId, HistoryMark)>);
 
+/// A step that waits for something from outside, see [`Workspace::pause_step`].
+#[derive(Debug)]
+pub struct PausedStep(BTreeMap<BufferId, (HistoryMark, Revision)>);
+
 /// What applying a transaction produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedTransaction {
@@ -1916,6 +1920,35 @@ impl Workspace {
                 doc.history.merge_since(mark, typing);
             }
         }
+    }
+
+    /// Ends `step` for now. The person goes on with other things until
+    /// [`Self::resume_step`].
+    pub fn pause_step(&mut self, step: StepMark) -> PausedStep {
+        let marks = step.0.clone();
+        self.end_step(step);
+        let seen = marks.into_iter().filter_map(|(id, mark)| {
+            let doc = self.buffers.get(&id)?.as_text_document()?;
+            Some((id, (mark, doc.revision())))
+        });
+        PausedStep(seen.collect())
+    }
+
+    /// Goes on with a paused step. In a buffer whose text changed meanwhile, what comes now
+    /// is a step of its own, so one undo never takes back what happened in between.
+    pub fn resume_step(&mut self, paused: &PausedStep) -> StepMark {
+        let docs = self.buffers.iter_mut().filter_map(|(id, buffer)| {
+            let BufferKind::Text(doc) = buffer else {
+                return None;
+            };
+            let same = paused.0.get(id).filter(|(_, at)| *at == doc.revision);
+            let mark = match same {
+                Some((earlier, _)) => doc.history.mark_again(*earlier),
+                None => doc.history.mark(),
+            };
+            Some((*id, mark))
+        });
+        StepMark(docs.collect())
     }
 
     /// Applies a change made outside the editor as one step of undo, and counts the text as

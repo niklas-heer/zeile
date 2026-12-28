@@ -18,9 +18,9 @@ use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
 use crate::host::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, GitCommitComposer,
     GitCreateReviewComposer, GitPromptKind, GitPromptState, GitSectionKind,
-    GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView, QuitConfirm,
-    SettingsCmd, SettingsView, SidebarPanel, StartPage, StyleLayer, StyleOwner, StyleStack,
-    SurfaceItem, UiCommand, UiOverlay, UiWaker, ViewPrefs,
+    GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView, PasteRequest,
+    QuitConfirm, SettingsCmd, SettingsView, SidebarPanel, StartPage, StyleLayer, StyleOwner,
+    StyleStack, SurfaceItem, UiCommand, UiOverlay, UiWaker, ViewPrefs,
 };
 use crate::live::{LIVE_KEYS, LiveCmd, LiveModuleLayout, LiveUi, StyleEdit};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
@@ -78,7 +78,9 @@ pub struct SimpleHost {
     style: Vec<StyleLayer>,
     style_rev: u64,
     live_ask: bool,
-    paste_request: Option<CommandId>,
+    paste_request: Option<PasteRequest>,
+    pastes: u64,
+    pasted: Vec<PasteRequest>,
     typed: usize,
     live_layouts: Vec<(u64, Vec<LiveModuleLayout>)>,
     popups: HashMap<String, PopupFn>,
@@ -109,6 +111,11 @@ impl SimpleHost {
     /// What the UI asked to have drawn, oldest first.
     pub fn popup_data(&self) -> Vec<PopupData> {
         self.popup_data.borrow().clone()
+    }
+
+    /// The requests the UI answered, oldest first.
+    pub fn pasted(&self) -> &[PasteRequest] {
+        &self.pasted
     }
 
     /// Shows live sessions, or takes them off offer.
@@ -975,7 +982,11 @@ impl EditorHost for SimpleHost {
         if let CommandOutcome::Host(req) = &out
             && matches!(req.command, CommandId::PasteAfter | CommandId::PasteBefore)
         {
-            self.paste_request = Some(req.command.clone());
+            self.pastes += 1;
+            self.paste_request = Some(PasteRequest {
+                command: req.command.clone(),
+                id: self.pastes,
+            });
         }
         self.version += 1;
         !matches!(out, CommandOutcome::Unhandled)
@@ -989,13 +1000,16 @@ impl EditorHost for SimpleHost {
         self.ws.take_clipboard_copy()
     }
 
-    fn take_paste_request(&mut self) -> Option<CommandId> {
+    fn take_paste_request(&mut self) -> Option<PasteRequest> {
         self.paste_request.take()
     }
 
-    fn paste(&mut self, command: Option<CommandId>, text: Option<&str>) {
-        match command {
-            Some(command) => self.ws.paste_clipboard(command, text),
+    fn paste(&mut self, request: Option<PasteRequest>, text: Option<&str>) {
+        match request {
+            Some(request) => {
+                self.pasted.push(request.clone());
+                self.ws.paste_clipboard(request.command, text)
+            }
             None => self.ws.paste_clipboard_at_caret(text),
         };
         self.version += 1;

@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use zeile_core::{CommandId, KeyRun, Severity, StepMark};
-use zeile_plugin_host::AdviceLimits;
+use zeile_core::{CommandId, KeyRun, PausedStep, Severity, StepMark};
+use zeile_plugin_host::{AdviceLimits, PluginVersion};
 use zeile_protocol::{Action, Advice as Declared, AdviceKind};
 use zeile_ui_rune::UiCommand;
 
@@ -60,6 +60,12 @@ impl AdviceTable {
         }
         Ok(())
     }
+
+    fn holds(&self, entry: &Entry) -> bool {
+        self.0
+            .get(&entry.command)
+            .is_some_and(|all| all.contains(entry))
+    }
 }
 
 /// Advice in force.
@@ -68,15 +74,25 @@ pub(crate) struct Advice {
     table: AdviceTable,
     /// A command runs with its advice now. Whatever that starts is not advised again.
     running: bool,
-    /// A paste that waits for the system clipboard, and what comes after it.
-    waiting: Option<Rest>,
+    /// The latest paste, while it waits for the system clipboard.
+    waiting: Option<Waiting>,
     /// What one run may use.
     pub(crate) limits: AdviceLimits,
 }
 
 impl Advice {
+    /// Puts `table` in force. What waits for the clipboard and is not in it never runs, also
+    /// when it comes back before the clipboard answers.
     pub(crate) fn replace(&mut self, table: AdviceTable) {
+        if let Some(waiting) = &mut self.waiting {
+            waiting.after.retain(|(entry, _)| table.holds(entry));
+        }
         self.table = table;
+    }
+
+    /// Another paste takes the place of the one that waits.
+    pub(crate) fn forget_paste(&mut self) {
+        self.waiting = None;
     }
 
     /// Whether commands run without advice from now on. Returns what it was.
@@ -93,10 +109,20 @@ impl Advice {
 }
 
 /// The end of an advised command.
-struct Rest {
+pub(crate) struct Rest {
     after: Vec<Entry>,
     step: StepMark,
     /// Buffer ids start again with the next project.
+    epoch: u64,
+}
+
+/// The [`Rest`] of a paste whose text is still on its way. The person goes on meanwhile, so
+/// plugins and texts may be others when it arrives.
+struct Waiting {
+    /// The [`zeile_ui_rune::PasteRequest`] it belongs to.
+    request: u64,
+    after: Vec<(Entry, PluginVersion)>,
+    step: PausedStep,
     epoch: u64,
 }
 
@@ -156,7 +182,7 @@ impl Controller {
     pub(crate) fn perform(&mut self, command: &CommandId, original: Original) -> bool {
         match self.extensions.advice.of(command) {
             None => self.run_original(original),
-            Some(entries) => self.run_advised(command, &entries, original),
+            Some(entries) => self.run_advised(&entries, original),
         }
     }
 
@@ -208,13 +234,12 @@ impl Controller {
         }
     }
 
-    fn run_advised(&mut self, command: &CommandId, entries: &[Entry], original: Original) -> bool {
+    fn run_advised(&mut self, entries: &[Entry], original: Original) -> bool {
         let of_kind = |kind| entries.iter().filter(move |e| e.kind == kind);
         let epoch = self.workspace_epoch;
         // One undo takes all of it back.
         let step = self.ws.begin_step();
         self.extensions.advice.running = true;
-        self.extensions.advice.waiting = None;
         for entry in of_kind(AdviceKind::Before) {
             self.run_entry(entry);
         }
@@ -222,6 +247,7 @@ impl Controller {
         let instead = of_kind(AdviceKind::Instead)
             .rfind(|e| self.plugins.advice_enabled(&e.plugin))
             .filter(|entry| !self.run_entry(entry));
+        let pastes = self.pastes;
         let used = match instead {
             Some(entry) => {
                 if let Original::Key(run) = &original {
@@ -232,33 +258,57 @@ impl Controller {
             }
             None => self.run_original(original),
         };
-        let rest = Rest {
-            after: of_kind(AdviceKind::After).cloned().collect(),
-            step,
-            epoch,
-        };
-        let pastes = matches!(command, CommandId::PasteAfter | CommandId::PasteBefore);
-        if pastes && self.waits_for_paste() {
-            self.extensions.advice.waiting = Some(rest);
+        let after = of_kind(AdviceKind::After).cloned();
+        if self.pastes == pastes {
+            self.finish_advised(Rest {
+                after: after.collect(),
+                step,
+                epoch,
+            });
         } else {
-            self.finish_advised(rest);
+            let version = |e: &Entry| Some(self.plugins.plugin(&e.plugin)?.version());
+            self.extensions.advice.waiting = Some(Waiting {
+                request: self.pastes,
+                after: after
+                    .filter_map(|e| Some((version(&e)?, e)))
+                    .map(|(v, e)| (e, v))
+                    .collect(),
+                step: self.ws.pause_step(step),
+                epoch,
+            });
         }
         self.extensions.advice.running = false;
         used
     }
 
-    /// The text of a paste arrived and is in the buffer.
-    pub(crate) fn finish_advised_paste(&mut self) {
-        if let Some(rest) = self.extensions.advice.waiting.take() {
-            self.extensions.advice.running = true;
-            self.finish_advised(rest);
-            self.extensions.advice.running = false;
+    /// The text for paste `request` arrived and goes into the buffer next. Returns what comes
+    /// after it, for [`Self::finish_advised`]. Only the versions of plugins that were asked
+    /// then, and whose advice still counts, have a part in it.
+    pub(crate) fn resume_advised(&mut self, request: u64) -> Option<Rest> {
+        let waiting = self.extensions.advice.waiting.as_ref()?;
+        if waiting.request != request || waiting.epoch != self.workspace_epoch {
+            return None;
         }
+        // Plugins may have come and gone since the last look at them.
+        self.settle_layers();
+        let waiting = self.extensions.advice.waiting.take()?;
+        let runs = |(entry, version): (Entry, PluginVersion)| {
+            let plugin = self.plugins.plugin(&entry.plugin)?;
+            (plugin.version() == version).then_some(entry)
+        };
+        Some(Rest {
+            after: waiting.after.into_iter().filter_map(runs).collect(),
+            step: self.ws.resume_step(&waiting.step),
+            epoch: waiting.epoch,
+        })
     }
 
-    fn finish_advised(&mut self, rest: Rest) {
+    /// Runs what comes after a command, and makes all of it one step of undo.
+    pub(crate) fn finish_advised(&mut self, rest: Rest) {
+        let running = self.extensions.advice.quiet(true);
         if rest.epoch != self.workspace_epoch {
             // The command opened another project, and nothing here is about that one.
+            self.extensions.advice.quiet(running);
             return;
         }
         for entry in &rest.after {
@@ -270,6 +320,7 @@ impl Controller {
         if rest.epoch == self.workspace_epoch {
             self.ws.end_step(rest.step);
         }
+        self.extensions.advice.quiet(running);
     }
 
     /// Runs one action and commits its writes, all or none. Returns whether the command has

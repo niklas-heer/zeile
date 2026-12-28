@@ -32,8 +32,8 @@ use zeile_services::{
 };
 use zeile_ui_rune::{
     BufferTab, CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, HoverCard,
-    LiveModuleLayout, LiveUi, OpenDialog, QuitConfirm, SidebarPanel, StartPage, ThemePalette,
-    UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
+    LiveModuleLayout, LiveUi, OpenDialog, PasteRequest, QuitConfirm, SidebarPanel, StartPage,
+    ThemePalette, UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 
 use crate::advice::Original;
@@ -382,7 +382,9 @@ pub struct Controller {
     pub(crate) chosen_theme: Option<String>,
     pub(crate) shortcuts_requested: bool,
     /// A paste that waits for the system clipboard.
-    paste_request: Option<CommandId>,
+    paste_request: Option<PasteRequest>,
+    /// Pastes that asked for the clipboard so far.
+    pub(crate) pastes: u64,
     /// The system dialog to show next.
     pub(crate) open_dialog: Option<OpenDialog>,
     pub(crate) chosen_keymap: Option<KeymapPreset>,
@@ -573,6 +575,7 @@ impl Controller {
             chosen_theme: None,
             shortcuts_requested: false,
             paste_request: None,
+            pastes: 0,
             open_dialog: None,
             chosen_keymap: None,
             outline_cursor: None,
@@ -2315,7 +2318,12 @@ impl Controller {
         }
         match &req.command {
             CommandId::PasteAfter | CommandId::PasteBefore => {
-                self.paste_request = Some(req.command.clone());
+                self.pastes += 1;
+                self.paste_request = Some(PasteRequest {
+                    command: req.command.clone(),
+                    id: self.pastes,
+                });
+                self.extensions.advice.forget_paste();
             }
             CommandId::Save => self.save_live_tab(req.buffer_id, false),
             CommandId::SaveAll => {
@@ -3216,11 +3224,6 @@ impl Controller {
         self.app_command(&input)
     }
 
-    /// A paste command waits for the UI to read the system clipboard.
-    pub(crate) const fn waits_for_paste(&self) -> bool {
-        self.paste_request.is_some()
-    }
-
     /// Does what a control of the window asks for, see [`Self::perform_ui`].
     pub(crate) fn ui_command(&mut self, command: UiCommand) {
         match command {
@@ -3796,18 +3799,21 @@ impl EditorHost for Controller {
         self.ws.take_clipboard_copy()
     }
 
-    fn take_paste_request(&mut self) -> Option<CommandId> {
+    fn take_paste_request(&mut self) -> Option<PasteRequest> {
         self.paste_request.take()
     }
 
-    fn paste(&mut self, command: Option<CommandId>, text: Option<&str>) {
+    fn paste(&mut self, request: Option<PasteRequest>, text: Option<&str>) {
         self.note_input();
-        let out = match command {
-            Some(command) => self.ws.paste_clipboard(command, text),
+        let rest = request.as_ref().and_then(|r| self.resume_advised(r.id));
+        let out = match request {
+            Some(request) => self.ws.paste_clipboard(request.command, text),
             None => self.ws.paste_clipboard_at_caret(text),
         };
         self.handle_outcome(out);
-        self.finish_advised_paste();
+        if let Some(rest) = rest {
+            self.finish_advised(rest);
+        }
         self.note_focus();
         self.sync();
         self.refresh_inspector();

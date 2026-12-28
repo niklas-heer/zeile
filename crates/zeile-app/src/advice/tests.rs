@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use zeile_core::{CommandId, KeyAction, KeyInput, KeymapPreset, LanguageId, LogicalKey, Mode};
-use zeile_ui_rune::{EditorHost as _, UiCommand};
+use zeile_ui_rune::{EditorHost as _, PasteRequest, UiCommand};
 
 use crate::controller::{Controller, ControllerOptions};
 use crate::test_dir;
@@ -99,6 +99,12 @@ impl Editor {
         let declared = format!("advice: [{}]", advice(command, kind, "act"));
         let own = format!("editor.Event::Action(_) => {{\n{body}\nstate\n}},\n_ => state,");
         self.install(name, &source(&declared).replace(ACTIONS, &own));
+    }
+
+    /// Presses `keys` and takes the clipboard request they made.
+    fn ask(&mut self, keys: &str) -> Option<PasteRequest> {
+        self.keys(keys);
+        self.c.take_paste_request()
     }
 
     fn advise(&mut self, name: &str, advice: &[String]) {
@@ -320,7 +326,7 @@ fn what_comes_after_a_paste_waits_for_the_clipboard() {
     e.keys("p");
     assert_eq!(e.text(), "abc", "nothing arrived yet");
     let request = e.c.take_paste_request();
-    assert_eq!(request, Some(CommandId::PasteAfter));
+    assert_eq!(request.as_ref().unwrap().command, CommandId::PasteAfter);
     e.c.paste(request, Some("X"));
     assert_eq!(e.text(), "after aXbc");
     e.undo();
@@ -334,6 +340,159 @@ fn a_plugin_that_goes_takes_its_advice_along() {
     e.plugin("gone", "");
     e.keys("d");
     assert_eq!(e.text(), "bc");
+}
+
+#[test]
+fn the_way_out_stops_what_waits_for_the_clipboard() {
+    for presses in [1, 2] {
+        let mut e = Editor::open("advice-paste-pause", "abc");
+        e.c.use_system_clipboard();
+        e.advise(
+            "paste",
+            &[
+                advice("paste_after", "Before", "before"),
+                advice("paste_after", "After", "after"),
+            ],
+        );
+        let request = e.ask("p");
+        // Also when everything is back before the clipboard answers.
+        for _ in 0..presses {
+            e.c.command(UiCommand::PauseOverrides);
+        }
+        e.c.paste(request, Some("X"));
+        assert_eq!(e.text(), "before aXbc", "{presses}");
+        e.undo();
+        assert_eq!(e.text(), "abc", "{presses}: still one step");
+    }
+}
+
+#[test]
+fn what_waits_for_the_clipboard_belongs_to_one_version_of_a_plugin() {
+    let after = [advice("paste_after", "After", "after")];
+    for what in ["reloaded", "changed", "without advice", "gone", "back"] {
+        let mut e = Editor::open("advice-paste-version", "abc");
+        e.c.use_system_clipboard();
+        e.advise("paste", &after);
+        let request = e.ask("p");
+        match what {
+            // With the same advice as before.
+            "reloaded" => {
+                let more = format!(r#"commands: ["go": "Go"], advice: [{}]"#, after[0]);
+                e.plugin("paste", &more);
+            }
+            "changed" => e.advise("paste", &[advice("paste_after", "After", "other")]),
+            "without advice" => e.plugin("paste", ""),
+            // Nothing looks at the plugins between this and the answer.
+            _ => assert!(e.c.plugins.unload("paste")),
+        }
+        if what == "back" {
+            let path = e.root.join("paste.mr");
+            e.c.plugins.load_from_file("paste", &path).unwrap();
+            e.c.plugins.approve_plugin("paste").unwrap();
+        }
+        e.c.paste(request, Some("X"));
+        assert_eq!(e.text(), "aXbc", "{what}");
+    }
+    // News about another plugin is nobody else's business.
+    let mut e = Editor::open("advice-paste-version", "abc");
+    e.c.use_system_clipboard();
+    e.advise("paste", &after);
+    let request = e.ask("p");
+    e.advise("other", &[advice("move_right", "After", "other")]);
+    e.c.paste(request, Some("X"));
+    assert_eq!(e.text(), "after aXbc");
+}
+
+#[test]
+fn an_edit_while_a_paste_waits_stays_a_step_of_its_own() {
+    let mut e = Editor::open("advice-paste-steps", "abc");
+    e.c.use_system_clipboard();
+    e.advise(
+        "paste",
+        &[
+            advice("paste_after", "Before", "before"),
+            advice("paste_after", "After", "after"),
+        ],
+    );
+    let request = e.ask("p");
+    assert_eq!(e.text(), "before abc");
+    e.c.run_command(CommandId::DeleteSelection);
+    assert_eq!(e.text(), "before bc");
+    e.c.paste(request, Some("X"));
+    assert_eq!(e.text(), "after before bXc");
+    for left in ["before bc", "before abc", "abc"] {
+        e.undo();
+        assert_eq!(e.text(), left);
+    }
+}
+
+#[test]
+fn a_paste_that_waits_leaves_other_buffers_alone() {
+    let mut e = Editor::open("advice-paste-buffers", "abc");
+    e.c.use_system_clipboard();
+    e.advise("paste", &[advice("paste_after", "After", "after")]);
+    let first = e.c.ws.active_buffer_id();
+    let other = e.root.join("other.txt");
+    e.c.open_text(&other, "xyz", LanguageId::Plain);
+    let second = e.c.ws.active_buffer_id();
+
+    // An edit elsewhere stays out of the step.
+    e.c.show_text_buffer(first);
+    let request = e.ask("p");
+    e.c.show_text_buffer(second);
+    e.c.run_command(CommandId::DeleteSelection);
+    e.c.run_command(CommandId::DeleteSelection);
+    e.c.show_text_buffer(first);
+    e.c.paste(request, Some("X"));
+    assert_eq!(e.text(), "after aXbc");
+    e.undo();
+    assert_eq!(e.text(), "abc");
+    e.c.show_text_buffer(second);
+    assert_eq!(e.text(), "z");
+    e.undo();
+    assert_eq!(e.text(), "yz", "one undo for each of the two");
+    e.undo();
+
+    // A paste goes where the person is by then, and the advice with it.
+    e.c.show_text_buffer(first);
+    let request = e.ask("p");
+    e.c.show_text_buffer(second);
+    e.c.paste(request, Some("X"));
+    assert_eq!(e.text(), "after xXyz");
+    e.undo();
+    assert_eq!(e.text(), "xyz");
+}
+
+#[test]
+fn only_the_latest_paste_brings_its_advice() {
+    let mut e = Editor::open("advice-paste-latest", "abc");
+    e.c.use_system_clipboard();
+    e.advise("paste", &[advice("paste_after", "After", "after")]);
+    // The first answer comes after the second paste has begun.
+    let (first, second) = (e.ask("p"), e.ask("p"));
+    e.c.paste(first, Some("1"));
+    assert_eq!(e.text(), "a1bc");
+    e.c.paste(second, Some("2"));
+    assert_eq!(e.text(), "after a12bc");
+    e.undo();
+    assert_eq!(e.text(), "a1bc");
+    e.undo();
+
+    // A paste without advice takes its place too, and so does the desktop's shortcut.
+    let (first, second) = (e.ask("p"), e.ask("P"));
+    e.c.paste(second, Some("2"));
+    e.c.paste(first, Some("1"));
+    assert!(!e.text().contains("after"), "{}", e.text());
+    let request = e.ask("p").map(PasteRequest::overtaken);
+    e.c.paste(request, Some("3"));
+    assert!(e.text().contains('3') && !e.text().contains("after"));
+
+    // Another command with advice does not.
+    e.advise("mover", &[advice("move_right", "After", "moved")]);
+    let request = e.ask("p");
+    e.c.run_command(CommandId::MoveRight);
+    e.c.paste(request, Some("4"));
+    assert!(e.text().starts_with("after moved "), "{}", e.text());
 }
 
 #[test]
