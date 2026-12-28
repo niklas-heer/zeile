@@ -31,6 +31,7 @@ use crate::toast::toast_stack;
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.prune();
     crate::swell::begin(s, cx);
+    s.window.set(cx.window_size());
     s.panel_inputs.begin_frame();
     s.popup_row.replace(None);
     crate::popup::begin_frame(s);
@@ -138,7 +139,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     } else if let Some(g) = s.host.git_workbench() {
         let room = cx.window_layout("git-workbench");
         s.git_crowded.set(!question_fits(room, cx.window_size()));
-        Some(git_workbench(s, &t, g, cx.window_size().0))
+        Some(git_workbench(s, &t, g, cx.window_size()))
     } else {
         s.host
             .settings_view()

@@ -23,8 +23,14 @@ pub(crate) fn paint(color: Rgba) -> Color {
     lin(color.rgb()).alpha(f32::from(color.a) / 255.0)
 }
 
-/// The theme with every style layer applied.
+/// The theme with every style layer applied, where the window has room for all of it.
+#[cfg(test)]
 pub(crate) fn themed(base: &ThemePalette, stack: StyleStack<'_>) -> Theme {
+    themed_for(base, stack, (f32::INFINITY, f32::INFINITY))
+}
+
+/// The theme with every style layer applied, for a `window` of that size.
+pub(crate) fn themed_for(base: &ThemePalette, stack: StyleStack<'_>, window: (f32, f32)) -> Theme {
     if stack.layers.is_empty() {
         return Theme::from_palette(base);
     }
@@ -37,13 +43,15 @@ pub(crate) fn themed(base: &ThemePalette, stack: StyleStack<'_>) -> Theme {
             .get(name)
             .or_else(|| palette.token(name).map(Rgba::from_rgb))
     };
-    let (styles, _) = StyleTable::resolve(&layers, &color);
+    let (mut styles, _) = StyleTable::resolve(&layers, &color);
+    let sized = crate::fit::into_window(&mut styles, window);
     let mut theme = Theme::from_palette(&palette);
     theme.base_caret = lin(base.caret);
     theme.caret_tokens_touched = ["caret", "bg", "active_row", "accent_soft"]
         .iter()
         .any(|name| tokens.get(name).is_some());
     theme.styles = Rc::new(styles);
+    theme.sized = sized;
     theme.bake_styles();
     theme
 }
@@ -383,24 +391,45 @@ impl Look {
         self.touched && crate::swell::larger(&self.now, &self.hover).is_some()
     }
 
+    /// How wide and tall a square button around an icon of `icon` points is, `built` points
+    /// without a rule. A thick border lies beside the icon.
+    pub(crate) fn side(&self, built: f32, icon: f32) -> f32 {
+        let border = self.now.border_width.map_or(0.0, f32::from);
+        let height = self.now.height.map_or(built, f32::from);
+        height.max(icon + 2.0 + 2.0 * border)
+    }
+
+    /// For a button that only holds an icon of `icon` points: `side` points wide and tall, with
+    /// a border that leaves the icon its place.
+    pub(crate) fn tile(mut self, side: f32, icon: f32) -> Self {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let whole = |points: f32| points.max(0.0) as u16;
+        self.now.width = Some(whole(side));
+        self.now.height = self.now.width;
+        self.now.pad_x = None;
+        let border = whole((side - icon) / 2.0);
+        self.now.border_width = self.now.border_width.map(|w| w.min(border));
+        self
+    }
+
     /// Whether no rule changes this control.
     pub(crate) fn is_plain(&self) -> bool {
         !self.touched && self.now == PartStyle::PLAIN
     }
 
     /// The least height of a bar that holds this control with a little air around it, or 0
-    /// when no rule can make it taller than built.
+    /// when no rule can make it taller than built. What the control holds is `content` points
+    /// tall as built.
     /// It counts the size under the pointer, so the bar stays as it is when the pointer comes.
-    pub(crate) fn room(&self) -> f32 {
+    pub(crate) fn room(&self, content: f32) -> f32 {
         const AIR: f32 = 4.0;
-        const TEXT: f32 = 16.0;
-        let grown = crate::swell::larger(&self.now, &self.hover);
-        let text = self.fit(if grown.is_some() { TEXT } else { 0.0 });
-        let largest = grown.unwrap_or(self.now);
-        let border = 2.0 * largest.border_width.map_or(0.0, f32::from);
-        let tall = if text > 0.0 { text + border } else { 0.0 };
-        let tall = tall.max(largest.height.map_or(0.0, f32::from));
-        if tall > 0.0 { tall + AIR } else { 0.0 }
+        let largest = crate::swell::larger(&self.now, &self.hover).unwrap_or(self.now);
+        let border = largest.border_width.unwrap_or(0);
+        if border == 0 && largest.size.is_none() && largest.height.is_none() {
+            return 0.0;
+        }
+        let around = self.fit(content) + 2.0 * f32::from(border);
+        around.max(largest.height.map_or(0.0, f32::from)) + AIR
     }
 
     /// How much wider than built a rule makes a control with `chars` letters of `size` points,
@@ -595,9 +624,23 @@ pub(crate) trait Dress: Sized {
     /// Apply everything `style` sets for a box. What it leaves alone stays as built. Size,
     /// weight, slant, letter spacing, shape and motion belong to the text or the caret inside.
     fn dress(self, style: &PartStyle) -> Self;
+    /// [`Self::dress`] with the height as the least it takes: larger text and borders make it
+    /// grow.
+    fn least(self, style: &PartStyle) -> Self;
 }
 
 impl Dress for El {
+    fn least(self, style: &PartStyle) -> Self {
+        let e = self.dress(&PartStyle {
+            height: None,
+            ..*style
+        });
+        match style.height {
+            Some(height) => e.min_h(f32::from(height)),
+            None => e,
+        }
+    }
+
     fn dress(mut self, style: &PartStyle) -> Self {
         // The common case, tested first: nobody restyled this part.
         if *style == PartStyle::PLAIN {

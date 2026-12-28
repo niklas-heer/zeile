@@ -12,6 +12,7 @@ mod chrome;
 mod clipboard;
 mod compose;
 mod dock;
+mod fit;
 mod git_workbench;
 mod graph;
 mod host;
@@ -416,6 +417,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     show_open_dialog(s, tx);
     changed |= reader::poll(s, tx);
     popup::follow_row(s, tx);
+    overlay::follow_choice(s, tx);
     follow_caret(s, tx);
     sync_pane_scroll(s, tx);
     follow_canvas_selection(s, tx);
@@ -429,10 +431,14 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
 /// scrolled into view as the keyboard moves them.
 fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
     if let Some(g) = s.host.git_workbench() {
+        // Another style may give the rows another height.
         let key = (g.tab, g.selected_index, g.selected_hunk);
+        let look = s.host.style().rev;
         let prev = s.followed_git.get();
+        let prev = prev.filter(|(.., style)| *style == look);
+        let prev = prev.map(|(tab, row, hunk, _)| (tab, row, hunk));
         if prev != Some(key) {
-            s.followed_git.set(Some(key));
+            s.followed_git.set(Some((key.0, key.1, key.2, look)));
             let len = g.list_len();
             if len > 0 && prev.is_none_or(|(tab, row, _)| tab != g.tab || row != g.selected_index) {
                 tx.scroll_into_view_in(

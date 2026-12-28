@@ -387,13 +387,33 @@ pub(crate) fn settings_studio(s: &UiState, t: &Theme, v: &SettingsView, window_w
         .min_w(0.0)
         .fill(t.bg)
         .transition(Transition::opacity())
-        .child(top_bar(t, v))
+        .child(top_bar(t, v, window_w))
         .child(body)
 }
 
 // ----- Top bar -----------------------------------------------------------------------------
 
-fn top_bar(t: &Theme, v: &SettingsView) -> El {
+/// The built width of the buttons in the top bar, with their names and without.
+const ACTIONS_W: (f32, f32) = if cfg!(target_os = "macos") {
+    (446.0, 160.0)
+} else {
+    (340.0, 125.0)
+};
+/// The width of the search box, and the least it keeps.
+const SEARCH_W: (f32, f32) = (380.0, 200.0);
+/// The width of the sign and the name in front of the search box.
+const TITLE_W: f32 = 97.0;
+/// The padding of the top bar and its two gaps.
+const TOP_AROUND: f32 = 60.0;
+
+fn top_bar(t: &Theme, v: &SettingsView, window_w: f32) -> El {
+    let room = window_w - TOP_AROUND;
+    // The search box is in the middle while both sides have room beside it. Then it moves and
+    // shrinks, the buttons lose their names, and last the title does.
+    let centred = room >= SEARCH_W.0 + 2.0 * ACTIONS_W.0;
+    let icons_only = room < TITLE_W + SEARCH_W.1 + ACTIONS_W.0;
+    let named = room >= TITLE_W + SEARCH_W.1 + ACTIONS_W.1;
+    let pill = centred || room >= TITLE_W + 80.0 + SEARCH_W.0 + ACTIONS_W.0;
     let path = if v.config_path.is_empty() {
         "config.mr".to_owned()
     } else {
@@ -403,7 +423,11 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
         .key("settings-title")
         .grow(1.0)
         .w(0.0)
-        .min_w(0.0)
+        .min_w(match (centred, named) {
+            (true, _) => 0.0,
+            (false, true) => TITLE_W,
+            (false, false) => 26.0,
+        })
         .gap(9.0)
         .center_y()
         .child(
@@ -414,13 +438,13 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
                 .fill(t.accent_soft)
                 .child(icons::glyph("sliders", 14.0, t.accent)),
         )
-        .child(
+        .children(named.then(|| {
             text("Settings")
                 .font(TextStyle::new(15.0, 700.0))
                 .color(t.text)
-                .shrink_by(0.0),
-        )
-        .child(
+                .shrink_by(0.0)
+        }))
+        .children(pill.then(|| {
             row()
                 .key("settings-live-pill")
                 .h(22.0)
@@ -445,20 +469,25 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
                         .color(t.muted)
                         .min_w(0.0)
                         .truncate_head(),
-                ),
-        );
+                )
+                .shrink_by(if centred { 0.0 } else { 1.0 })
+        }));
     let right = row().key("settings-actions").grow(1.0);
-    let right = if t.look(Part::Button, None).is_plain() {
+    let grown = t.look(Part::Button, None).wider(8, 12.0, 9.0, 1, 7.0) > 0.0;
+    let right = if grown {
+        // Wide buttons take the room of the name, then a line below.
+        right.min_w(0.0).shrink_by(1.0).flex_wrap()
+    } else if centred {
         right.w(0.0).min_w(0.0)
     } else {
-        // Large buttons take the room of the name and the search box.
-        right.shrink_by(0.0)
+        right.grow(0.0).shrink_by(0.0)
     };
     let right = right.gap(6.0).center_y().justify_end();
     #[cfg(target_os = "macos")]
     let right = right.child(
         bar_button(
             t,
+            icons_only,
             "settings-updates",
             "refresh-cw",
             "Updates…",
@@ -471,6 +500,7 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
     let right = right
         .child(bar_button(
             t,
+            icons_only,
             "settings-edit-source",
             "code",
             "Edit config.mr",
@@ -480,6 +510,7 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
         ))
         .child(bar_button(
             t,
+            icons_only,
             "settings-reset",
             "rotate-ccw",
             "Reset",
@@ -489,6 +520,7 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
         ))
         .child(bar_button(
             t,
+            icons_only,
             "settings-close",
             "x",
             "Close",
@@ -496,20 +528,22 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
             false,
             settings(SettingsCmd::Close),
         ));
-    row()
+    let bar = row()
         .key("settings-top")
         .w_full()
-        // Large buttons make the bar taller.
+        // Tall buttons make the bar taller.
         .min_h(TOP_H)
         .py(4.0)
         .shrink_by(0.0)
         .px(16.0)
         .gap(14.0)
-        .center_y()
-        .fill(t.chrome)
+        .center_y();
+    let bar = if grown { bar.flex_wrap() } else { bar };
+    bar.fill(t.chrome)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .child(left)
-        .child(search_box(t, v))
+        // Without the title it gives way to the buttons.
+        .child(search_box(t, v).min_w(if named { SEARCH_W.1 } else { 70.0 }))
         .child(right)
 }
 
@@ -520,8 +554,8 @@ fn search_box(t: &Theme, v: &SettingsView) -> El {
     let look = t.look(Part::Input, focused.then_some(PartState::Focused));
     let mut field = row()
         .key("settings-search")
-        .w(380.0)
-        .min_w(200.0)
+        .w(SEARCH_W.0)
+        .min_w(SEARCH_W.1)
         .shrink()
         .tall(30.0, &look)
         .pl(10.0)
@@ -606,8 +640,10 @@ fn search_box(t: &Theme, v: &SettingsView) -> El {
 }
 
 /// A top-bar button: icon, label, and an optional keycap.
+#[allow(clippy::too_many_arguments)]
 fn bar_button(
     t: &Theme,
+    icon_only: bool,
     key: &'static str,
     icon: &'static str,
     label: &'static str,
@@ -619,8 +655,12 @@ fn bar_button(
     let mut b = row()
         .key(key)
         .tall(28.0, &look)
-        .pl(9.0)
-        .pr(if keys.is_some() { 5.0 } else { 10.0 })
+        .pl(if icon_only { 7.0 } else { 9.0 })
+        .pr(match keys {
+            _ if icon_only => 7.0,
+            Some(_) => 5.0,
+            None => 10.0,
+        })
         .gap(7.0)
         .radius(7.0)
         .center_y()
@@ -645,15 +685,17 @@ fn bar_button(
         .help(label)
         .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
         .child(icons::glyph(icon, 13.0, if primary { t.accent } else { t.muted }).ink(&look))
-        .child(
+        .children((!icon_only).then(|| {
             text(label)
                 .font(look.font(TextStyle::new(12.0, 600.0)))
                 .color(if primary { t.accent } else { t.text })
                 .ink(&look)
-                .nowrap(),
-        );
+                .nowrap()
+        }));
     if let Some(k) = keys {
-        b = b.help_keys([k]).child(keycap(t, k));
+        b = b
+            .help_keys([k])
+            .children((!icon_only).then(|| keycap(t, k)));
     }
     motion::quick(b)
 }
@@ -1732,6 +1774,7 @@ fn source_block(t: &Theme, source: &str, key: &str, max_lines: usize) -> El {
 fn open_source_button(t: &Theme, key: &'static str) -> El {
     bar_button(
         t,
+        false,
         key,
         "arrow-up-right",
         "Open in Editor",

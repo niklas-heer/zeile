@@ -153,43 +153,84 @@ pub(crate) struct Bars {
 }
 
 impl Bars {
-    pub(crate) fn of(t: &Theme, compact: bool) -> Self {
-        let line = |part: Part| t.part(part).border_width.map_or(0.0, f32::from);
-        // A bar grows with text that is too large for it and with what it holds. A height of
-        // its own never cuts either, nor what the bar holds as built (`least`).
-        let height = |part: Part, built_in: f32, least: f32| {
-            let bar = t.look(part, None);
-            bar.fit(match bar.now().height {
-                Some(height) => f32::from(height).max(least + line(part)),
-                None => built_in + (line(part) - 1.0).max(0.0),
-            })
-        };
-        // The room for the largest of `parts` in a bar, beside the bar's own line.
-        let holds = |bar: Part, parts: &[Part]| {
-            let room = parts
-                .iter()
-                .flat_map(|&part| {
-                    [None, Some(PartState::Selected)].map(|state| t.look(part, state).room())
-                })
-                .fold(0.0, f32::max);
-            if room > 0.0 { room + line(bar) } else { 0.0 }
-        };
+    /// The bars of the theme `t`. They are measured once per theme, so this only reads them.
+    pub(crate) const fn of(t: &Theme, compact: bool) -> Self {
+        t.bars[compact as usize]
+    }
+
+    /// The bars without any rule.
+    pub(crate) const fn built(compact: bool) -> Self {
         Self {
-            strip: height(
-                Part::Toolbar,
-                strip_h(compact),
-                if compact { 22.0 } else { 26.0 },
-            )
-            .max(holds(
-                Part::Toolbar,
-                &[Part::Button, Part::Input, Part::Key],
-            )),
-            tabs: height(Part::Tabs, tab_h(compact), 22.0)
-                .max(holds(Part::Tabs, &[Part::Tab, Part::Button])),
+            strip: strip_h(compact),
+            tabs: tab_h(compact),
+            crumb: CRUMB_H,
+            status: STATUS_H,
+            divider: DIVIDER_HIT,
+        }
+    }
+
+    /// The bars of `t` with its rules. A bar grows with its own text and line and with what it
+    /// holds, in whichever state that takes the most room.
+    pub(crate) fn measure(t: &Theme, compact: bool) -> Self {
+        const RESTS: [Option<PartState>; 2] = [None, Some(PartState::Selected)];
+        let built = Self::built(compact);
+        let line = |part: Part| t.part(part).border_width.map_or(0.0, f32::from);
+        // `least` is what the bar holds as built, `holds` what a rule makes larger. The line of
+        // the bar runs beside both, on `sides` of it.
+        let height = |part: Part, built: f32, least: f32, sides: f32, holds: f32| {
+            let bar = t.look(part, None);
+            let own = match bar.now().height {
+                Some(height) => f32::from(height),
+                None => built + (line(part) - 1.0).max(0.0),
+            };
+            own.max(bar.fit(least).max(holds) + sides * line(part))
+        };
+        // The room for `part` inside `bar`, whose built-in content is `content` points tall.
+        let room = |part: Part, bar: Part, states: &[Option<PartState>], content: f32| {
+            states
+                .iter()
+                .map(|&state| t.look(part, state).within(t.part(bar)).room(content))
+                .fold(0.0, f32::max)
+        };
+        // The search field holds the keys that open the palette.
+        let keys = t.look(Part::Key, None).room(13.0);
+        let field = |state| {
+            let look = t.look(Part::Input, state).within(t.part(Part::Toolbar));
+            look.room(keys.max(16.0))
+        };
+        let strip = keys
+            .max(field(None))
+            .max(field(Some(PartState::Focused)))
+            .max(room(Part::Button, Part::Toolbar, &RESTS, 17.0));
+        let away = t.look_away(Part::Tab).within(t.part(Part::Tabs));
+        let mut tabs = room(Part::Button, Part::Tabs, &RESTS, 15.0)
+            .max(room(Part::Tab, Part::Tabs, &RESTS, 16.0))
+            .max(away.room(16.0));
+        if compact {
+            // The path is in the row of tabs then.
+            tabs = tabs.max(t.look(Part::Breadcrumb, None).fit(0.0));
+        }
+        let modes = [
+            None,
+            Some(PartState::Normal),
+            Some(PartState::Insert),
+            Some(PartState::Select),
+            Some(PartState::Inactive),
+        ];
+        let mode = modes
+            .iter()
+            .map(|&state| t.look(Part::StatusMode, state).room(13.0))
+            .fold(0.0, f32::max);
+        let status = mode
+            .max(room(Part::StatusItem, Part::Status, &RESTS, 15.0))
+            .max(t.look(Part::CommandLine, None).room(16.0));
+        let least = if compact { 22.0 } else { 26.0 };
+        Self {
+            strip: height(Part::Toolbar, built.strip, least, 1.0, strip),
+            tabs: height(Part::Tabs, built.tabs, 22.0, 1.0, tabs),
             // Its border runs all around.
-            crumb: height(Part::Breadcrumb, CRUMB_H, 16.0).max(16.0 + 2.0 * line(Part::Breadcrumb)),
-            status: height(Part::Status, STATUS_H, 18.0)
-                .max(holds(Part::Status, &[Part::StatusItem, Part::StatusMode])),
+            crumb: height(Part::Breadcrumb, built.crumb, 16.0, 2.0, 0.0),
+            status: height(Part::Status, built.status, 18.0, 1.0, status),
             divider: t
                 .part(Part::Divider)
                 .width

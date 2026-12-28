@@ -59,15 +59,7 @@ impl Popup for El {
         } else {
             crate::swell::swollen(self, rest, hover)
         };
-        // A height is the least a row takes: larger text and borders make it grow.
-        let free = PartStyle {
-            height: None,
-            ..rest
-        };
-        let mut row = this.dress(&free);
-        if let Some(height) = rest.height {
-            row = row.min_h(f32::from(height));
-        }
+        let mut row = this.least(&rest);
         if rest.border_width.is_some_and(|w| w >= 1) && rest.border.is_some() {
             row = row.border_layout();
         }
@@ -299,7 +291,7 @@ pub(crate) fn field_look(e: El, t: &Theme) -> El {
     let hover = t.part_in(Part::PaletteInput, PartState::Hover);
     let e = e
         .part_tag(Part::PaletteInput, Some(PartState::Focused))
-        .dress(style);
+        .least(style);
     if *hover == PartStyle::PLAIN {
         return e;
     }
@@ -343,7 +335,7 @@ pub(crate) fn command_field(
         .gap(2.0)
         .center_y()
         .part_tag(Part::CommandLine, None)
-        .dress(t.part(Part::CommandLine))
+        .least(t.part(Part::CommandLine))
         .child(
             text(sign)
                 .font(ink.scaled(TextStyle::new(size, 800.0).mono()))
@@ -429,6 +421,8 @@ pub(crate) fn document(
         .w_full()
         .min_w(0.0)
         .max_h(max_h.max(40.0))
+        .min_h(0.0)
+        .shrink_by(1.0)
         .scroll(ScrollSpec::default())
         // Room for the ring around a focused row, which the scroll area would cut.
         .padding(2.0)

@@ -12,16 +12,92 @@ use crate::icons;
 use crate::metrics::Bars;
 use crate::motion;
 use crate::state::UiState;
-use crate::style::Wear;
+use crate::style::{Look, Wear};
 use crate::theme::Theme;
+
+/// How the strip shares the width of its window.
+pub(crate) struct StripRoom {
+    /// The project and the branch are gone.
+    tight: bool,
+    /// The words in the search field are gone too.
+    tiny: bool,
+    pad: f32,
+    gap: f32,
+    /// The sides of a button and its icon as built.
+    built: f32,
+    icon: f32,
+    /// The most a button may take so that all of them stay in the window.
+    most: f32,
+}
+
+impl StripRoom {
+    /// How many buttons the strip has, and the narrowest search field, with words and without.
+    const BUTTONS: f32 = 10.0;
+    const FIELD_W: f32 = 80.0;
+    const FIELD_ICON_W: f32 = 30.0;
+    /// The brand mark alone.
+    const MARK_W: f32 = 18.0;
+
+    /// `names` is the room for the mark, the project and the branch.
+    fn of(t: &Theme, compact: bool, width: f32, names: f32) -> Self {
+        let bar = t.part(Part::Toolbar);
+        let frame = |tiny: bool| {
+            let (pad, gap) = match (tiny, compact) {
+                (true, _) => (6.0, 4.0),
+                (_, true) => (8.0, 8.0),
+                (_, false) => (10.0, 12.0),
+            };
+            (
+                bar.pad_x.map_or(pad, f32::from),
+                bar.gap.map_or(gap, f32::from),
+            )
+        };
+        let around = |(pad, gap): (f32, f32)| 2.0 * (pad + gap);
+        let (built, icon) = if compact { (22.0, 13.5) } else { (26.0, 15.0) };
+        let between = Self::between(compact);
+        let side = t.look(Part::Button, None).side(built, icon);
+        let side = side.max(t.look_on(Part::Button, true).side(built, icon));
+        let buttons = Self::BUTTONS * (side + between);
+        let left = width - around(frame(false)) - buttons - Self::FIELD_W;
+        let tight = width < 600.0 || left < names;
+        let tiny = width < 460.0 || left < Self::MARK_W;
+        let (pad, gap) = frame(tiny);
+        let room = width - around((pad, gap)) - Self::MARK_W - Self::FIELD_ICON_W;
+        Self {
+            tight,
+            tiny,
+            pad,
+            gap,
+            built,
+            icon,
+            most: (room / Self::BUTTONS - between).floor().max(1.0),
+        }
+    }
+
+    /// The space between two buttons.
+    const fn between(compact: bool) -> f32 {
+        if compact { 1.0 } else { 2.0 }
+    }
+
+    /// How wide and tall a button with `look` is, and that look with sizes that fit it.
+    pub(crate) fn button(&self, look: Look) -> (f32, Look) {
+        let look = look.square();
+        let side = look.side(self.built, self.icon).min(self.most);
+        let now = look.now();
+        if now.height.is_none() && now.border_width.is_none() {
+            (side, look)
+        } else {
+            (side, look.tile(side, self.icon))
+        }
+    }
+}
 
 /// The strip.
 ///
 /// In a window of phone width the project and branch go first, then the words in the search
-/// field. The buttons and the way to the palette stay.
+/// field, and so they do when a rule makes the buttons large. The buttons and the way to the
+/// palette stay: when there is no more room, the buttons get smaller.
 pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: f32) -> El {
-    let tight = width < 600.0;
-    let tiny = width < 460.0;
     let bar = *t.part(Part::Toolbar);
     let outside = t;
     let t = &*t.inside(&bar);
@@ -33,11 +109,13 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
     // Both sides are equally wide, which centres the search field. In a narrow window the
     // names and buttons keep their room and the field gives way.
     let names = match (plugin_items.is_some(), compact) {
-        _ if tight => 18.0,
         (true, _) => 60.0,
         (false, true) => 130.0,
         (false, false) => 156.0,
     };
+    let room = StripRoom::of(t, compact, width, names);
+    let StripRoom { tight, tiny, .. } = room;
+    let names = if tight { StripRoom::MARK_W } else { names };
     let left = row()
         .key("strip-left")
         .grow(1.0)
@@ -55,29 +133,36 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
     let palette_open = matches!(s.host.overlay(), Some(UiOverlay::Picker(_)));
     let center = palette_launcher(t, ws, palette_open, compact, tiny);
     let agent_live = chrome.agent_running || chrome.agent_following;
-    let press = t.look(Part::Button, None).square();
-    let button = if compact { 23.0 } else { 28.0 };
-    let button = button
-        + press
-            .now()
-            .width
-            .map_or(0.0, |w| (f32::from(w) + 2.0 - button).max(0.0));
-    let extra = if plugin_items.is_some() { 60.0 } else { 0.0 };
+    let side = |on| room.button(t.look_on(Part::Button, on)).0;
+    let button = side(false).max(side(true)) + StripRoom::between(compact);
+    // What plugins add gets its room after the buttons.
+    let field = if tiny {
+        StripRoom::FIELD_ICON_W
+    } else {
+        StripRoom::FIELD_W
+    };
+    let free = width - 2.0 * (room.pad + room.gap) - names - field - StripRoom::BUTTONS * button;
+    let extra = if plugin_items.is_some() {
+        free.clamp(0.0, 60.0)
+    } else {
+        0.0
+    };
     let right = row()
         .key("strip-right")
         .grow(1.0)
         .w(0.0)
-        .min_w(10.0 * button + extra)
-        .gap(if compact { 1.0 } else { 2.0 })
+        .min_w(StripRoom::BUTTONS * button + extra)
+        .gap(StripRoom::between(compact))
         .center_y()
         .justify_end()
         .children(plugin_items)
-        .child(crate::shortcuts::button(s))
-        .child(crate::inspect::toolbar_toggle(s, t, compact))
+        .child(crate::shortcuts::button(s, &room))
+        .child(crate::inspect::toolbar_toggle(s, t, compact, &room))
         .child(icon_button(
             t,
             ws,
             compact,
+            &room,
             IconButton {
                 key: "btn-split",
                 icon: "split",
@@ -93,6 +178,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
             t,
             ws,
             compact,
+            &room,
             IconButton {
                 key: "btn-terminal",
                 icon: "terminal",
@@ -108,6 +194,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
             t,
             ws,
             compact,
+            &room,
             IconButton {
                 key: "btn-git",
                 icon: "git-branch",
@@ -123,6 +210,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
             t,
             ws,
             compact,
+            &room,
             IconButton {
                 key: "btn-agent",
                 icon: "bot",
@@ -140,6 +228,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
             t,
             ws,
             compact,
+            &room,
             IconButton {
                 key: "btn-compact",
                 icon: "layers",
@@ -159,6 +248,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
             t,
             ws,
             compact,
+            &room,
             IconButton {
                 key: "btn-zen",
                 icon: "zen",
@@ -174,6 +264,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
             t,
             ws,
             compact,
+            &room,
             IconButton {
                 key: "btn-sidebar",
                 icon: "panel-right",
@@ -189,6 +280,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
             t,
             ws,
             compact,
+            &room,
             IconButton {
                 key: "btn-settings",
                 icon: "sliders",
@@ -226,8 +318,8 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
                 .center_y()
                 .justify_end()
                 .children(crate::surface::toolbar_items(s, t, compact, Some(plugin)))
-                .child(crate::shortcuts::button(s))
-                .child(crate::inspect::toolbar_toggle(s, t, compact))
+                .child(crate::shortcuts::button(s, &room))
+                .child(crate::inspect::toolbar_toggle(s, t, compact, &room))
                 .child(crate::surface::restore_default(t, "toolbar", h, plugin)),
         ),
         None => (left, right),
@@ -237,20 +329,8 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
         .w_full()
         .h(Bars::of(t, compact).strip)
         .shrink_by(0.0)
-        .px(if tiny {
-            6.0
-        } else if compact {
-            8.0
-        } else {
-            10.0
-        })
-        .gap(if tiny {
-            4.0
-        } else if compact {
-            8.0
-        } else {
-            12.0
-        })
+        .px(room.pad)
+        .gap(room.gap)
         .center_y()
         .fill(t.chrome)
         // The hairline faces the panes, whichever edge the layout docks the strip to.
@@ -380,11 +460,15 @@ fn palette_launcher(t: &Theme, ws: &Workspace, open: bool, compact: bool, icon: 
     let mut r = row()
         .key("palette-launcher")
         .w(match (icon, compact) {
-            (true, _) => 30.0,
+            (true, _) => StripRoom::FIELD_ICON_W,
             (_, true) => 360.0,
             (_, false) => 440.0,
         })
-        .min_w(if icon { 30.0 } else { 80.0 })
+        .min_w(if icon {
+            StripRoom::FIELD_ICON_W
+        } else {
+            StripRoom::FIELD_W
+        })
         .shrink()
         .tall(if compact { 20.0 } else { 24.0 }, &look)
         .pl(if compact { 7.0 } else { 9.0 })
@@ -400,6 +484,10 @@ fn palette_launcher(t: &Theme, ws: &Workspace, open: bool, compact: bool, icon: 
         .on_press(|s: &mut UiState| s.host.command(UiCommand::OpenCommandPalette))
         .child(icons::glyph("search", if compact { 12.0 } else { 13.0 }, t.dim).ink(&look));
     if icon {
+        if !look.is_plain() {
+            // Whatever a rule sets beside the words, the icon alone sits in the middle.
+            r = r.px(0.0).justify_center();
+        }
         return motion::quick(r.help("Search"));
     }
     r = r.child(
@@ -490,7 +578,7 @@ struct IconButton {
     dot: Option<Color>,
 }
 
-fn icon_button(t: &Theme, ws: &Workspace, compact: bool, b: IconButton) -> El {
+fn icon_button(t: &Theme, ws: &Workspace, compact: bool, room: &StripRoom, b: IconButton) -> El {
     let IconButton {
         key,
         icon,
@@ -501,8 +589,7 @@ fn icon_button(t: &Theme, ws: &Workspace, compact: bool, b: IconButton) -> El {
         cmd,
         dot,
     } = b;
-    let size = if compact { 22.0 } else { 26.0 };
-    let look = t.look_on(Part::Button, active).square();
+    let (size, look) = room.button(t.look_on(Part::Button, active));
     let mut e = el()
         .key(key)
         .size(size, size)

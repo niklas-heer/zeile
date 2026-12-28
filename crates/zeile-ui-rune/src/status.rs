@@ -212,7 +212,10 @@ fn status_left(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .key("status-left")
         .gap(item_gap(t))
         .center_y()
-        .shrink_by(0.0)
+        // Without room for both sides, each keeps its outer end: the mode and the badges.
+        .shrink_by(1.0)
+        .min_w(0.0)
+        .clip_x()
         .child(mode_pill(
             t,
             ws.mode(),
@@ -292,6 +295,8 @@ fn status_center(s: &UiState, t: &Theme) -> El {
         .justify_center()
         .center_y();
     if ws.command_line().is_some() {
+        // What you type stays in sight, however wide the rest is.
+        let center = center.min_w((s.window.get().0 * 0.4).min(240.0));
         // A plugin that draws the line shows it in a card over this one.
         let field = crate::popup::drawn_command_line(s)
             .is_none()
@@ -338,7 +343,10 @@ fn status_right(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .key("status-right")
         .gap(item_gap(t))
         .center_y()
-        .shrink_by(0.0);
+        .justify_end()
+        .shrink_by(1.0)
+        .min_w(0.0)
+        .clip_x();
     if prefs.dev_stats
         && let Some(tel) = &chrome.telemetry
     {

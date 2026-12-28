@@ -1441,6 +1441,16 @@ impl StyleTable {
         &self.styles[slot(part, state)]
     }
 
+    /// Change every look a rule reaches. A renderer uses it to keep sizes inside its window.
+    pub fn adjust(&mut self, mut change: impl FnMut(Part, &mut PartStyle)) {
+        for part in Part::ALL.iter().filter(|p| self.touched[**p as usize]) {
+            let first = slot(*part, None);
+            for style in &mut self.styles[first..first + STATES] {
+                change(*part, style);
+            }
+        }
+    }
+
     /// Whether any rule reaches `part` in any state.
     #[inline]
     #[must_use]

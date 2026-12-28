@@ -161,6 +161,10 @@ pub struct UiState {
     hscroll: RefCell<HashMap<PaneId, (f32, f32)>>,
     theme: RefCell<Option<(ThemePalette, u64, Rc<Theme>)>>,
     plain_theme: RefCell<Option<(ThemePalette, Rc<Theme>)>>,
+    /// The size of the window in the frame drawn last, endless before the first one.
+    pub(crate) window: Cell<(f32, f32)>,
+    /// The size [`Self::theme`] was made for.
+    themed_window: Cell<(f32, f32)>,
     /// Source lines of the rows built since the last poll, per pane.
     visible: RefCell<HashMap<PaneId, (usize, usize)>>,
     /// Height of each pane's body (below its header) in the last frame.
@@ -198,7 +202,7 @@ pub struct UiState {
     /// The Git Workbench row under the pointer (its quick actions show).
     pub(crate) git_hover: Option<(GitWorkbenchTab, usize)>,
     /// The Git Workbench selection last scrolled into view: tab, row, and hunk.
-    pub(crate) followed_git: Cell<Option<(GitWorkbenchTab, usize, usize)>>,
+    pub(crate) followed_git: Cell<Option<(GitWorkbenchTab, usize, usize, u64)>>,
     /// The Config Studio setting last scrolled into view.
     pub(crate) followed_setting: RefCell<Option<String>>,
     /// The Config Studio's `config.mr` footer card is expanded.
@@ -215,6 +219,8 @@ pub struct UiState {
     pub(crate) popup_page: Option<crate::popup::Page>,
     /// The notice of a plugin whose button the person clicked once.
     pub(crate) chosen_toast: Option<u64>,
+    /// The chosen row of the native list that is open, as last scrolled to.
+    pub(crate) followed_choice: Option<crate::overlay::Choice>,
     /// The version of the host after which a poll last looked for that row.
     pub(crate) popup_look: u64,
     pub(crate) studio_ui: crate::agent_studio::StudioUi,
@@ -261,6 +267,8 @@ impl UiState {
             hscroll: RefCell::new(HashMap::new()),
             theme: RefCell::default(),
             plain_theme: RefCell::default(),
+            window: Cell::new((f32::INFINITY, f32::INFINITY)),
+            themed_window: Cell::default(),
             visible: RefCell::new(HashMap::new()),
             pane_heights: RefCell::new(HashMap::new()),
             zen: Cell::new(false),
@@ -294,6 +302,7 @@ impl UiState {
             named_rows: RefCell::default(),
             popup_page: None,
             chosen_toast: None,
+            followed_choice: None,
             popup_look: 0,
             inspect: Default::default(),
             guide: Default::default(),
@@ -496,13 +505,16 @@ impl UiState {
     /// The host's palette with every style layer applied.
     pub(crate) fn theme(&self) -> Rc<Theme> {
         let (palette, stack) = (self.host.theme(), self.host.style());
+        let window = self.window.get();
         let mut held = self.theme.borrow_mut();
         if let Some((p, rev, theme)) = &*held
             && (*p, *rev) == (palette, stack.rev)
+            && (!theme.sized || self.themed_window.get() == window)
         {
             return Rc::clone(theme);
         }
-        let theme = Rc::new(crate::style::themed(&palette, stack));
+        let theme = Rc::new(crate::style::themed_for(&palette, stack, window));
+        self.themed_window.set(window);
         *held = Some((palette, stack.rev, Rc::clone(&theme)));
         theme
     }
