@@ -4,6 +4,7 @@
 
 use rune::tok::TextStyle;
 use rune::{Align, Color, Cx, El, ScrollSpec, Side, Span, Transition, col, el, row, text};
+use zeile_protocol::{MAX_POPUP_ITEMS, Part, PartStyle, PopupData, PopupItem};
 
 use crate::chrome::{keycap, keycaps};
 use crate::host::ThemeFilter;
@@ -18,7 +19,9 @@ use crate::metrics::{PREVIEW_MIN_WINDOW_W, STATUS_H, THEME_SHEET_W};
 use crate::motion;
 use crate::pane::caret_key;
 use crate::parts::{PartTag as _, part_of_key};
+use crate::popup::{Ink, Popup, document, drawn, field_ink, field_look, match_spans, page};
 use crate::state::UiState;
+use crate::style::Dress;
 use crate::theme::{Theme, ThemePalette, lin};
 
 /// Rows shown at once in a list overlay.
@@ -81,7 +84,8 @@ fn query_line(
     label: &str,
     chosen: Option<String>,
 ) -> El {
-    row()
+    let ink = field_ink(t, 13.5);
+    let field = row()
         .child(crate::reader::prompt(label, query, chosen))
         .w_full()
         .h(34.0)
@@ -90,7 +94,8 @@ fn query_line(
         .gap(8.0)
         .center_y()
         .fill(t.raised)
-        .border(1.0, t.hairline)
+        .border(1.0, t.hairline);
+    field_look(field, t)
         .child(
             el().px(6.0)
                 .h(20.0)
@@ -113,11 +118,12 @@ fn query_line(
                 .gap(1.0)
                 .clip_x()
                 .children((!query.is_empty()).then(|| {
-                    text(query.to_owned())
-                        .a11y_hidden()
-                        .font(TextStyle::new(13.5, 450.0))
-                        .color(t.text)
-                        .nowrap()
+                    ink.label(
+                        text(query.to_owned()).a11y_hidden(),
+                        TextStyle::new(13.5, 450.0),
+                        t.text,
+                    )
+                    .nowrap()
                 }))
                 .child(el().w(1.5).h(15.0).radius(0.75).fill(t.caret)),
         )
@@ -179,19 +185,15 @@ fn prefix_hints(t: &Theme) -> El {
     r
 }
 
-/// Fuzzy-match highlights over `label`.
-fn match_spans(t: &Theme, label: &str, matched: &[(usize, usize)]) -> Vec<Span> {
-    matched
-        .iter()
-        .filter(|(s, e)| s < e && *e <= label.len())
-        .filter(|(s, e)| label.is_char_boundary(*s) && label.is_char_boundary(*e))
-        .map(|&(s, e)| Span::new(s, e).color(t.accent).weight(700.0))
-        .collect()
-}
-
 /// The unified palette: files, commands, and buffers behind one query, with a live
 /// preview beside the list in wide windows.
-fn picker(t: &Theme, p: &PickerOverlay, window_w: f32, features: CodeFeatures) -> El {
+fn picker(
+    s: &UiState,
+    t: &Theme,
+    p: &PickerOverlay,
+    window: (f32, f32),
+    features: CodeFeatures,
+) -> El {
     let prompt = match p.kind {
         PickerKind::Files => "files",
         PickerKind::Commands => ">",
@@ -200,21 +202,54 @@ fn picker(t: &Theme, p: &PickerOverlay, window_w: f32, features: CodeFeatures) -
     let preview = p
         .preview
         .as_ref()
-        .filter(|_| window_w >= PREVIEW_MIN_WINDOW_W);
-    let list_w = 620.0;
+        .filter(|_| window.0 >= PREVIEW_MIN_WINDOW_W);
+    // A styled width is that of the whole card; the list gives way, the preview does not.
+    let beside = if preview.is_some() { 420.0 } else { 0.0 };
+    let look = t.part(Part::Palette);
+    let list_w = look.width.map_or(620.0, |w| {
+        let pad = look.pad_x.map_or(10.0, f32::from);
+        (f32::from(w) - 2.0 * pad - beside).max(120.0)
+    });
+    let rows = window_of(p.rows.len(), p.selected, VISIBLE_ROWS);
+    let doc = matches!(p.kind, PickerKind::Commands)
+        .then(|| {
+            drawn(s, "command_palette", || PopupData {
+                title: p.title.clone(),
+                query: p.query.clone(),
+                text: p.status.clone(),
+                ..page(rows.clone(), p.rows.len(), p.selected, |i| {
+                    crate::popup::palette_item(&p.rows[i])
+                })
+            })
+        })
+        .flatten();
     let mut list = col().w(list_w).min_w(0.0).gap(1.0);
-    if p.rows.is_empty() {
-        list = list.child(
-            row().w_full().py(18.0).justify_center().child(
-                text("No matches")
-                    .font(TextStyle::new(12.5, 450.0))
-                    .color(t.muted),
+    if let Some(doc) = &doc {
+        let chosen = p.rows.get(p.selected);
+        list = list
+            .gap(6.0)
+            .children(chosen.map(|r| crate::popup::chosen_command(t, p.selected, r)))
+            .child(document(
+                s,
+                t,
+                "command_palette",
+                rows.start,
+                doc,
+                (window.1 - 230.0).min(VISIBLE_ROWS as f32 * 31.0),
+            ));
+    } else if p.rows.is_empty() {
+        list = list.child(row().w_full().py(18.0).justify_center().child(
+            Ink::card(t, Part::Palette, 13.0).label(
+                text("No matches"),
+                TextStyle::new(12.5, 450.0),
+                t.muted,
             ),
-        );
+        ));
     }
-    for i in window(p.rows.len(), p.selected) {
+    for i in rows.filter(|_| doc.is_none()) {
         let r = &p.rows[i];
         let sel = i == p.selected;
+        let ink = Ink::row(t, Part::Palette, Part::PaletteRow, sel, 13.0);
         let icon_name = match p.kind {
             PickerKind::Commands => "sparkles",
             PickerKind::Choices => "layers",
@@ -224,24 +259,22 @@ fn picker(t: &Theme, p: &PickerOverlay, window_w: f32, features: CodeFeatures) -
                 &r.detail
             }),
         };
+        let tone = icons::file_tone(t, icon_name);
         let mut line = list_row(t, format!("picker-row-{i}"), sel, i)
-            .child(icons::glyph(
-                icon_name,
-                14.0,
-                icons::file_tone(t, icon_name),
-            ))
+            .row_look(t, Part::PaletteRow, sel)
+            .child(ink.icon(icons::glyph(icon_name, 14.0, tone), tone))
             .child(
-                text(r.label.clone())
-                    .font(TextStyle::new(13.0, if sel { 600.0 } else { 450.0 }))
-                    .color(t.text)
-                    .spans(match_spans(t, &r.label, &r.matched))
-                    .shrink_by(0.0)
-                    .nowrap(),
+                ink.label(
+                    text(r.label.clone()),
+                    TextStyle::new(13.0, if sel { 600.0 } else { 450.0 }),
+                    t.text,
+                )
+                .spans(match_spans(t, &r.label, &r.matched, sel))
+                .shrink_by(0.0)
+                .nowrap(),
             )
             .child(
-                text(r.detail.clone())
-                    .font(TextStyle::new(11.5, 400.0))
-                    .color(t.dim)
+                ink.detail(t, r.detail.clone(), TextStyle::new(11.5, 400.0), t.dim, sel)
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate_head(),
@@ -268,12 +301,9 @@ fn picker(t: &Theme, p: &PickerOverlay, window_w: f32, features: CodeFeatures) -
         .children(
             matches!(p.kind, PickerKind::Commands | PickerKind::Files).then(|| prefix_hints(t)),
         );
-    let width = if preview.is_some() {
-        list_w + 420.0
-    } else {
-        list_w
-    } + 20.0;
-    let mut card = panel_card(t, "picker-card", width).child(header);
+    let mut card = panel_card(t, "picker-card", list_w + beside + 20.0)
+        .card_look(t, Part::Palette, motion::MORPH)
+        .child(header);
     let body = row().w_full().gap(10.0).items_start().child(list);
     card = card.child(match preview {
         Some(pv) => body.child(preview_pane(t, pv, features)),
@@ -360,14 +390,16 @@ fn preview_pane(t: &Theme, pv: &PalettePreview, features: CodeFeatures) -> El {
 }
 
 fn search(t: &Theme, s: &SearchOverlay) -> El {
-    let mut card = panel_card(t, "search-card", 760.0).child(query_line(
-        t,
-        "#",
-        &s.query,
-        &s.status,
-        "Search in files",
-        (!s.rows.is_empty()).then(|| format!("search-row-{}", s.selected)),
-    ));
+    let mut card = panel_card(t, "search-card", 760.0)
+        .card_look(t, Part::Palette, motion::MORPH)
+        .child(query_line(
+            t,
+            "#",
+            &s.query,
+            &s.status,
+            "Search in files",
+            (!s.rows.is_empty()).then(|| format!("search-row-{}", s.selected)),
+        ));
     for i in window(s.rows.len(), s.selected) {
         let r = &s.rows[i];
         let sel = i == s.selected;
@@ -382,28 +414,28 @@ fn search(t: &Theme, s: &SearchOverlay) -> El {
             Vec::new()
         };
         let icon_name = icons::file_icon(&r.path);
+        let tone = icons::file_tone(t, icon_name);
+        let ink = Ink::row(t, Part::Palette, Part::PaletteRow, sel, 12.5);
+        let place = format!("{}:{}", r.path, r.line);
         card = card.child(
             list_row(t, format!("search-row-{i}"), sel, i)
-                .child(icons::glyph(
-                    icon_name,
-                    14.0,
-                    icons::file_tone(t, icon_name),
-                ))
+                .row_look(t, Part::PaletteRow, sel)
+                .child(ink.icon(icons::glyph(icon_name, 14.0, tone), tone))
                 .child(
-                    text(format!("{}:{}", r.path, r.line))
-                        .font(TextStyle::new(11.5, 550.0).mono())
-                        .color(t.muted)
+                    ink.detail(t, place, TextStyle::new(11.5, 550.0).mono(), t.muted, sel)
                         .w(230.0)
                         .truncate_head(),
                 )
                 .child(
-                    text(r.snippet.trim_end().to_owned())
-                        .font(TextStyle::new(12.5, 400.0).mono())
-                        .color(t.text)
-                        .spans(spans)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
+                    ink.label(
+                        text(r.snippet.trim_end().to_owned()),
+                        TextStyle::new(12.5, 400.0).mono(),
+                        t.text,
+                    )
+                    .spans(spans)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
                 ),
         );
     }
@@ -426,16 +458,27 @@ fn at_caret(s: &UiState, card: El, key: &str, cx: &mut Cx<UiState>, top: f32) ->
 }
 
 fn hover(s: &UiState, t: &Theme, h: &HoverCard, cx: &mut Cx<UiState>) -> El {
-    let mut card = panel_card(t, "hover-card", 520.0).gap(3.0).child(
+    let ink = Ink::card(t, Part::Hover, 13.0);
+    let mut card =
+        panel_card(t, "hover-card", 520.0)
+            .gap(3.0)
+            .card_look(t, Part::Hover, motion::MORPH);
+    let doc = drawn(s, "hover", || PopupData {
+        title: h.title.clone(),
+        text: h.markdown.clone(),
+        selected: -1,
+        ..PopupData::default()
+    });
+    if let Some(doc) = doc {
+        let card = card.child(document(s, t, "hover", 0, &doc, cx.window_size().1 * 0.6));
+        return at_caret(s, card, "overlay-hover", cx, 84.0);
+    }
+    card = card.child(
         row()
             .w_full()
             .justify_between()
             .pb(3.0)
-            .child(
-                text(h.title.clone())
-                    .font(TextStyle::new(12.5, 650.0))
-                    .color(t.text),
-            )
+            .child(ink.label(text(h.title.clone()), TextStyle::new(12.5, 650.0), t.text))
             .child(keycap(t, "esc")),
     );
     let mut in_code = false;
@@ -450,10 +493,12 @@ fn hover(s: &UiState, t: &Theme, h: &HoverCard, cx: &mut Cx<UiState>) -> El {
             TextStyle::new(13.0, 400.0)
         };
         card = card.child(
-            text(if line.is_empty() { " " } else { line })
-                .font(style)
-                .color(if in_code { t.code_fg } else { t.text })
-                .wrap(),
+            ink.label(
+                text(if line.is_empty() { " " } else { line }),
+                style,
+                if in_code { t.code_fg } else { t.text },
+            )
+            .wrap(),
         );
     }
     at_caret(s, card, "overlay-hover", cx, 84.0)
@@ -462,24 +507,42 @@ fn hover(s: &UiState, t: &Theme, h: &HoverCard, cx: &mut Cx<UiState>) -> El {
 fn completion(s: &UiState, t: &Theme, c: &CompletionOverlay, cx: &mut Cx<UiState>) -> El {
     let mut card = panel_card(t, "completion-card", 420.0)
         .gap(1.0)
-        .padding(5.0);
-    for i in window(c.rows.len(), c.selected) {
+        .padding(5.0)
+        .card_look(t, Part::Completion, motion::MORPH);
+    let rows = window(c.rows.len(), c.selected);
+    let doc = drawn(s, "completion", || {
+        page(rows.clone(), c.rows.len(), c.selected, |i| PopupItem {
+            label: c.rows[i].label.clone(),
+            detail: c.rows[i].detail.clone(),
+            kind: c.rows[i].kind.to_lowercase(),
+            ..PopupItem::default()
+        })
+    });
+    if let Some(doc) = doc {
+        let tall = VISIBLE_ROWS as f32 * 27.0;
+        let card = card.child(document(s, t, "completion", rows.start, &doc, tall));
+        return at_caret(s, card, "overlay-completion", cx, 120.0);
+    }
+    for i in rows {
         let r = &c.rows[i];
         let sel = i == c.selected;
+        let ink = Ink::row(t, Part::Completion, Part::CompletionRow, sel, 12.5);
+        let icon = icons::glyph(completion_icon(&r.kind), 13.0, t.keyword);
         card = card.child(
             list_row(t, format!("completion-row-{i}"), sel, i)
                 .h(26.0)
-                .child(icons::glyph(completion_icon(&r.kind), 13.0, t.keyword))
+                .row_look(t, Part::CompletionRow, sel)
+                .child(ink.icon(icon, t.keyword))
                 .child(
-                    text(r.label.clone())
-                        .font(TextStyle::new(12.5, 500.0).mono())
-                        .color(t.text)
-                        .nowrap(),
+                    ink.label(
+                        text(r.label.clone()),
+                        TextStyle::new(12.5, 500.0).mono(),
+                        t.text,
+                    )
+                    .nowrap(),
                 )
                 .child(
-                    text(r.detail.clone())
-                        .font(TextStyle::new(11.0, 400.0))
-                        .color(t.dim)
+                    ink.detail(t, r.detail.clone(), TextStyle::new(11.0, 400.0), t.dim, sel)
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate(),
@@ -505,29 +568,40 @@ fn completion_icon(kind: &str) -> &'static str {
     }
 }
 
-fn prompt(t: &Theme, p: &PromptOverlay) -> El {
-    let card = panel_card(t, "prompt-card", 560.0)
+fn prompt(s: &UiState, t: &Theme, p: &PromptOverlay, window: (f32, f32)) -> El {
+    let ink = Ink::card(t, Part::Prompt, 13.5);
+    let field = query_line(t, &p.label, &p.input, "", &p.label, None);
+    let doc = drawn(s, "prompt", || PopupData {
+        title: p.title.clone(),
+        query: p.input.clone(),
+        text: p.hint.clone(),
+        selected: -1,
+        ..PopupData::default()
+    });
+    let card = panel_card(t, "prompt-card", 560.0).card_look(t, Part::Prompt, motion::MORPH);
+    if let Some(doc) = doc {
+        let card = card
+            .child(field)
+            .child(document(s, t, "prompt", 0, &doc, window.1 * 0.5));
+        return scrim(t, "overlay-prompt", true).pt(84.0).child(card);
+    }
+    let card = card
         .child(
             row()
                 .w_full()
                 .justify_between()
                 .center_y()
+                .child(ink.label(
+                    text(p.title.clone()).shrink().min_w(0.0).truncate(),
+                    TextStyle::new(13.5, 650.0),
+                    t.text,
+                ))
                 .child(
-                    text(p.title.clone())
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(TextStyle::new(13.5, 650.0))
-                        .color(t.text),
-                )
-                .child(
-                    text(p.hint.clone())
-                        .shrink_by(0.0)
-                        .font(TextStyle::new(11.0, 400.0))
-                        .color(t.dim),
+                    ink.detail(t, p.hint.clone(), TextStyle::new(11.0, 400.0), t.dim, false)
+                        .shrink_by(0.0),
                 ),
         )
-        .child(query_line(t, &p.label, &p.input, "", &p.label, None));
+        .child(field);
     scrim(t, "overlay-prompt", true).pt(84.0).child(card)
 }
 
@@ -600,6 +674,8 @@ fn theme_picker(t: &Theme, p: &ThemePickerOverlay, height: f32) -> El {
                 ),
         )
     };
+    let look = t.part(Part::Palette);
+    let ink = Ink::card(t, Part::Palette, 14.0);
     let mut sheet = col()
         .key("theme-picker-card")
         .w(THEME_SHEET_W)
@@ -611,15 +687,19 @@ fn theme_picker(t: &Theme, p: &ThemePickerOverlay, height: f32) -> El {
         .backdrop_blur(24.0)
         .border_sides([0.0, 0.0, 0.0, 1.0], t.hairline_strong)
         .shadow(0.0, 40.0, t.shadow)
+        // It stands at the edge of the window, so only its colours change.
+        .dress(&PartStyle {
+            fg: look.fg,
+            bg: look.bg,
+            ..PartStyle::PLAIN
+        })
         .on_background_press(|_: &mut UiState| {})
         .child(
             row()
                 .w_full()
                 .center_y()
                 .child(
-                    text("Theme")
-                        .font(TextStyle::new(14.0, 650.0))
-                        .color(t.text)
+                    ink.label(text("Theme"), TextStyle::new(14.0, 650.0), t.text)
                         .grow(1.0),
                 )
                 .child(
@@ -782,10 +862,13 @@ fn theme_row(t: &Theme, r: &ThemeRow, i: usize, sel: bool) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text(r.name.clone())
-                            .font(TextStyle::new(12.5, if sel { 650.0 } else { 550.0 }))
-                            .color(t.text)
-                            .spans(match_spans(t, &r.name, &r.matched))
+                        Ink::row(t, Part::Palette, Part::PaletteRow, sel, 12.5)
+                            .label(
+                                text(r.name.clone()),
+                                TextStyle::new(12.5, if sel { 650.0 } else { 550.0 }),
+                                t.text,
+                            )
+                            .spans(match_spans(t, &r.name, &r.matched, sel))
                             .grow(1.0)
                             .min_w(0.0)
                             .truncate(),
@@ -798,33 +881,43 @@ fn theme_row(t: &Theme, r: &ThemeRow, i: usize, sel: bool) -> El {
 }
 
 fn keymap_picker(t: &Theme, p: &KeymapPickerOverlay) -> El {
-    let mut card = panel_card(t, "keymap-picker-card", 640.0).gap(6.0).child(
-        row()
-            .w_full()
-            .justify_between()
-            .center_y()
-            .pb(4.0)
-            .child(
-                text(if p.sandbox {
-                    "Keymap home · Sandbox"
-                } else {
-                    "Keymap home"
-                })
-                .font(TextStyle::new(13.5, 650.0))
-                .color(t.text),
-            )
-            .child(
-                text(if p.sandbox {
-                    "↑↓ select · esc return to draft"
-                } else {
-                    "↑↓ select · ⏎ switch · esc close"
-                })
-                .font(TextStyle::new(11.0, 400.0))
-                .color(t.dim),
-            ),
-    );
+    let ink = Ink::card(t, Part::Palette, 13.5);
+    let mut card = panel_card(t, "keymap-picker-card", 640.0)
+        .gap(6.0)
+        .card_look(t, Part::Palette, motion::MORPH)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .pb(4.0)
+                .child(ink.label(
+                    text(if p.sandbox {
+                        "Keymap home · Sandbox"
+                    } else {
+                        "Keymap home"
+                    }),
+                    TextStyle::new(13.5, 650.0),
+                    t.text,
+                ))
+                .child(
+                    ink.detail(
+                        t,
+                        if p.sandbox {
+                            "↑↓ select · esc return to draft"
+                        } else {
+                            "↑↓ select · ⏎ switch · esc close"
+                        }
+                        .into(),
+                        TextStyle::new(11.0, 400.0),
+                        t.dim,
+                        false,
+                    ),
+                ),
+        );
     for (i, r) in p.rows.iter().enumerate() {
         let sel = i == p.selected;
+        let ink = Ink::row(t, Part::Palette, Part::PaletteRow, sel, 13.5);
         let badge = el()
             .w(56.0)
             .min_w(56.0)
@@ -860,26 +953,30 @@ fn keymap_picker(t: &Theme, p: &KeymapPickerOverlay) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text(r.label.clone())
-                            .font(TextStyle::new(13.5, 650.0))
-                            .color(t.text)
+                        ink.label(text(r.label.clone()), TextStyle::new(13.5, 650.0), t.text)
                             .nowrap(),
                     )
                     .children(r.active.then(|| icons::glyph("check", 13.0, t.success))),
             )
             .child(
-                text(r.description.clone())
-                    .font(TextStyle::new(11.5, 400.0))
-                    .color(t.muted)
-                    .w_full()
-                    .min_w(0.0)
-                    .truncate(),
+                ink.detail(
+                    t,
+                    r.description.clone(),
+                    TextStyle::new(11.5, 400.0),
+                    t.muted,
+                    sel,
+                )
+                .w_full()
+                .min_w(0.0)
+                .truncate(),
             )
             .child(chords);
         card = card.child(
             list_row(t, format!("keymap-row-{i}"), sel, i)
-                .h(76.0)
                 .gap(12.0)
+                .row_look(t, Part::PaletteRow, sel)
+                // Three lines need their height whatever a one-line row has.
+                .h(76.0)
                 .child(badge)
                 .child(body),
         );
@@ -897,11 +994,11 @@ pub(crate) fn render_overlay(
     cx: &mut Cx<UiState>,
 ) -> El {
     match overlay {
-        UiOverlay::Picker(p) => picker(t, p, cx.window_size().0, s.metrics().features()),
+        UiOverlay::Picker(p) => picker(s, t, p, cx.window_size(), s.metrics().features()),
         UiOverlay::Search(q) => search(t, q),
         UiOverlay::Hover(h) => hover(s, t, h, cx),
         UiOverlay::Completion(c) => completion(s, t, c, cx),
-        UiOverlay::Prompt(p) => prompt(t, p),
+        UiOverlay::Prompt(p) => prompt(s, t, p, cx.window_size()),
         UiOverlay::ThemePicker(p) => theme_picker(t, p, cx.window_size().1),
         UiOverlay::KeymapPicker(p) => keymap_picker(t, p),
         UiOverlay::EnvironmentChooser(p) => environment_chooser(t, p, cx.window_size().0),
@@ -1663,12 +1760,28 @@ pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm, window: (f32, f32)) -> El {
 
 /// The which-key bottom sheet: the chord typed so far as a breadcrumb (`space › g`), then
 /// every key that continues it in columns, groups marked `+label`.
-pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme) -> El {
+pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme, window: (f32, f32)) -> El {
     let ws = s.host.workspace();
     let km = ws.keymap();
     let typed = km.format_keys(km.pending_keys());
     let hints = ws.pending_hints();
     let groups = group_keys(ws, &typed);
+    let is_group = |key: &String| groups.contains(key);
+    let doc = drawn(s, "which_key", || PopupData {
+        title: km.pending_label().unwrap_or_default().to_owned(),
+        query: typed.clone(),
+        selected: -1,
+        ..page(0..hints.len(), hints.len(), 0, |i| {
+            let (key, desc) = &hints[i];
+            PopupItem {
+                label: desc.clone(),
+                hint: key.clone(),
+                kind: if is_group(key) { "group" } else { "command" }.into(),
+                ..PopupItem::default()
+            }
+        })
+    });
+    let ink = Ink::card(t, Part::WhichKey, 12.0);
     let mut crumb = row().key("whichkey-crumb").gap(5.0).center_y();
     for (i, k) in typed.split(' ').filter(|k| !k.is_empty()).enumerate() {
         if i > 0 {
@@ -1678,9 +1791,7 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme) -> El {
     }
     if let Some(label) = km.pending_label().filter(|l| !l.is_empty()) {
         crumb = crumb.child(
-            text(label)
-                .font(TextStyle::new(12.0, 600.0))
-                .color(t.text)
+            ink.label(text(label), TextStyle::new(12.0, 600.0), t.text)
                 .pl(6.0),
         );
     }
@@ -1689,22 +1800,27 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme) -> El {
         .w_full()
         .flex_wrap()
         .gaps(18.0, 4.0);
-    for (key, desc) in hints.iter().take(60) {
-        let group = groups.iter().any(|g| g == key);
+    let native = if doc.is_none() { 60 } else { 0 };
+    for (key, desc) in hints.iter().take(native) {
+        let group = is_group(key);
+        let ink = Ink::row(t, Part::WhichKey, Part::WhichKeyRow, false, 12.0);
         grid = grid.child(
             row()
                 .w(212.0)
                 .gap(8.0)
                 .center_y()
+                .row_look(t, Part::WhichKeyRow, false)
                 .child(keycap(t, key))
                 .child(
-                    text(if group {
-                        format!("+{desc}")
-                    } else {
-                        desc.clone()
-                    })
-                    .font(TextStyle::new(12.0, if group { 600.0 } else { 450.0 }))
-                    .color(if group { t.accent } else { t.text })
+                    ink.label(
+                        text(if group {
+                            format!("+{desc}")
+                        } else {
+                            desc.clone()
+                        }),
+                        TextStyle::new(12.0, if group { 600.0 } else { 450.0 }),
+                        if group { t.accent } else { t.text },
+                    )
                     .min_w(0.0)
                     .truncate(),
                 ),
@@ -1722,15 +1838,28 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme) -> El {
         .backdrop_blur(22.0)
         .border(1.0, t.hairline_strong)
         .shadow(-6.0, 30.0, t.shadow)
-        .child(crumb)
-        .child(grid);
-    motion::morph_in(
+        .dress(t.part(Part::WhichKey))
+        .child(crumb);
+    let sheet = match doc {
+        Some(doc) => {
+            let left_out = hints.len().saturating_sub(MAX_POPUP_ITEMS);
+            sheet
+                .child(document(s, t, "which_key", 0, &doc, window.1 * 0.5))
+                .children((left_out > 0).then(|| {
+                    let more = format!("{left_out} more keys");
+                    ink.detail(t, more, TextStyle::new(11.0, 450.0), t.dim, false)
+                }))
+        }
+        None => sheet.child(grid),
+    };
+    let anchor = motion::morph_in(
         row()
             .key("pending-anchor")
             .pin(Some(16.0), None, Some(16.0), Some(STATUS_H + 10.0))
             .justify_center()
             .child(sheet),
-    )
+    );
+    crate::popup::arriving(anchor, t.part(Part::WhichKey), motion::MORPH)
 }
 
 /// Keys that continue the chord `typed` into a further group rather than a command.

@@ -10,8 +10,8 @@ use zeile_core::{
 };
 use zeile_display::BufferDecorations;
 use zeile_protocol::{
-    EditorConfig, EditorLayout, FONT_FAMILY_AUTO, SettingValue, StyleSheet, UiDocument, UiToast,
-    render_config_mr,
+    EditorConfig, EditorLayout, FONT_FAMILY_AUTO, PopupData, SettingValue, StyleSheet, UiDocument,
+    UiToast, render_config_mr,
 };
 
 use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
@@ -25,6 +25,9 @@ use crate::host::{
 use crate::live::{LiveCmd, LiveModuleLayout, LiveUi, StyleEdit};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
+
+/// Draws a popup in place of a plugin.
+pub type PopupFn = Box<dyn Fn(&PopupData) -> Option<UiDocument>>;
 
 /// A host that edits a workspace directly and records every [`UiCommand`].
 #[derive(Default)]
@@ -78,6 +81,8 @@ pub struct SimpleHost {
     paste_request: Option<CommandId>,
     typed: usize,
     live_layouts: Vec<(u64, Vec<LiveModuleLayout>)>,
+    popups: HashMap<String, PopupFn>,
+    popup_data: std::cell::RefCell<Vec<PopupData>>,
 }
 
 impl SimpleHost {
@@ -95,10 +100,17 @@ impl SimpleHost {
         self.version += 1;
     }
 
-    /// The plugins drawing the status line and the toolbar in place; bumps the version.
-    pub fn set_pane_replacement(&mut self, plugin: &str) {
-        self.pane_replacement = Some(plugin.into());
+    /// Draws popup `surface` with `draw` from now on.
+    pub fn set_popup(&mut self, surface: &str, draw: PopupFn) {
+        self.popups.insert(surface.into(), draw);
+        self.version += 1;
     }
+
+    /// What the UI asked to have drawn, oldest first.
+    pub fn popup_data(&self) -> Vec<PopupData> {
+        self.popup_data.borrow().clone()
+    }
+
     /// Shows live sessions, or takes them off offer.
     pub fn set_live(&mut self, live: Option<LiveUi>) {
         self.live = live;
@@ -204,6 +216,11 @@ impl SimpleHost {
         }
     }
 
+    pub fn set_pane_replacement(&mut self, plugin: &str) {
+        self.pane_replacement = Some(plugin.into());
+    }
+
+    /// The plugins drawing the status line and the toolbar in place; bumps the version.
     pub fn set_chrome_replacements(&mut self, status: Option<&str>, toolbar: Option<&str>) {
         self.status_replacement = status.map(str::to_owned);
         self.toolbar_replacement = toolbar.map(str::to_owned);
@@ -790,6 +807,16 @@ impl EditorHost for SimpleHost {
             layers: &self.style,
         }
     }
+
+    fn draws_popup(&self, surface: &str) -> bool {
+        self.popups.contains_key(surface)
+    }
+
+    fn draw_popup(&self, data: &PopupData) -> Option<std::rc::Rc<UiDocument>> {
+        self.popup_data.borrow_mut().push(data.clone());
+        self.popups.get(&data.surface)?(data).map(std::rc::Rc::new)
+    }
+
     fn workspace(&self) -> &Workspace {
         &self.ws
     }

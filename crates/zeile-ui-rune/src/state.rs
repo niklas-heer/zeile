@@ -193,6 +193,11 @@ pub struct UiState {
     pub(crate) settings_source_open: bool,
     /// The plugin context menu opened by a secondary click in a source pane.
     pub(crate) panel_inputs: crate::panel::PanelInputs,
+    /// The chosen row of the popup a plugin drew this frame, and the one last scrolled to.
+    pub(crate) popup_row: RefCell<Option<String>>,
+    pub(crate) followed_popup_row: Option<String>,
+    /// Whether the last poll asked for one more, to see the row the frame drew.
+    pub(crate) popup_look: bool,
     pub(crate) studio_ui: crate::agent_studio::StudioUi,
     pub(crate) surface_menu: Option<crate::surface::SurfaceMenu>,
     /// Inspect mode: the hover highlight and the keyboard's region cursor.
@@ -261,6 +266,9 @@ impl UiState {
             panel_inputs: Default::default(),
             studio_ui: Default::default(),
             surface_menu: None,
+            popup_row: RefCell::default(),
+            followed_popup_row: None,
+            popup_look: false,
             inspect: Default::default(),
             guide: Default::default(),
             clipboard: Default::default(),

@@ -3,7 +3,7 @@
 
 use rune::tok::TextStyle;
 use rune::{Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, Transition, Tx, col, el, row, text};
-use zeile_core::{BufferKind, CommandId, Mode, PromptKind, Severity, SplitAxis, SplitNode};
+use zeile_core::{BufferKind, CommandId, Mode, Severity, SplitAxis, SplitNode};
 use zeile_protocol::{BarPosition, PanelLayout};
 
 use crate::agent_studio::agent_studio;
@@ -32,6 +32,7 @@ use crate::toast::toast_stack;
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.prune();
     s.panel_inputs.begin_frame();
+    s.popup_row.replace(None);
     s.focus_zones.borrow_mut().clear();
     s.refresh_metrics();
     crate::live::keep_focus(s, cx);
@@ -239,11 +240,12 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if let Some(o) = overlay {
         root = root.child(render_overlay(s, &t, o, cx));
     }
+    root = root.children(crate::popup::command_card(s, &t, cx.window_size()));
     let modal = s.trusted_prompt();
     // The which-key sheet belongs to the editor; any overlay or modal hides it.
     let pending = ws.keymap().is_pending() && overlay.is_none() && !modal && !canvas_open;
     if s.whichkey_due(pending, s.host.view_prefs().whichkey_delay_ms) {
-        root = root.child(whichkey_sheet(s, &t));
+        root = root.child(whichkey_sheet(s, &t, cx.window_size()));
     }
     // The plugin context menu yields to overlays, modals, and the full-canvas studios.
     if overlay.is_none()
@@ -254,9 +256,9 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     {
         root = root.child(menu);
     }
-    let lift = crate::live::toast_lift(s, cx, crate::toast::TOAST_W + 16.0);
+    let lift = crate::live::toast_lift(s, cx, crate::toast::width(&t) + 16.0);
     let news = crate::live::news(s, &t, cx, &chrome.layout);
-    if let Some(toasts) = toast_stack(&t, s.host.toasts(), lift, news) {
+    if let Some(toasts) = toast_stack(s, &t, lift, news) {
         root = root.child(toasts);
     }
     root = root.children(crate::live::top_layer(s, &t, cx));
@@ -354,36 +356,11 @@ fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             ),
     );
     // A floating pill only when there is something to say: the `:` line, or a status toast.
-    let message: Option<El> = if let Some(cl) = ws.command_line() {
-        let prefix = match cl.kind {
-            PromptKind::Command => ":",
-            PromptKind::Search => "/",
-        };
-        Some(
-            row()
-                .gap(2.0)
-                .center_y()
-                .child(crate::reader::prompt(
-                    match cl.kind {
-                        PromptKind::Command => "Command",
-                        PromptKind::Search => "Search",
-                    },
-                    &cl.input,
-                    None,
-                ))
-                .child(
-                    text(prefix)
-                        .font(TextStyle::new(12.5, 800.0).mono())
-                        .color(t.accent),
-                )
-                .child(
-                    text(format!("{}▏", cl.input))
-                        .a11y_hidden()
-                        .font(TextStyle::new(12.5, 500.0).mono())
-                        .color(t.text)
-                        .nowrap(),
-                ),
-        )
+    let message: Option<El> = if ws.command_line().is_some() {
+        crate::popup::drawn_command_line(s)
+            .is_none()
+            .then(|| crate::popup::command_field(s, t, 12.5, t.accent, false))
+            .flatten()
     } else {
         ws.status().map(|msg| {
             let color = match msg.severity {

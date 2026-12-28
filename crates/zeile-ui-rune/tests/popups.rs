@@ -1,0 +1,500 @@
+//! Headless tests for popups a plugin draws, and for the style of the native ones.
+
+use std::sync::Arc;
+
+use rune::{Color, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use zeile_core::{KeyInput, Workspace};
+use zeile_protocol::{
+    Action, NodeKind, POPUP_SURFACES, PopupData, StyleRule, StyleSheet, UiDocument, UiNode, UiToast,
+};
+use zeile_ui_rune::{
+    CapabilityPrompt, CompletionOverlay, CompletionRow, EditorHost, HoverCard, LaunchSpec,
+    PickerKind, PickerOverlay, PickerRow, PromptOverlay, QuitConfirm, SimpleHost, StyleLayer,
+    StyleOwner, SurfaceItem, UiCommand, UiOverlay, UiState,
+};
+
+const SIZE: (f32, f32) = (1050.0, 640.0);
+
+fn runtime(host: SimpleHost) -> Runtime<UiState> {
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime(SIZE, Env::new(true, 2.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+    rt
+}
+
+fn settle(rt: &mut Runtime<UiState>) {
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn host(rt: &Runtime<UiState>) -> &SimpleHost {
+    rt.state.host_as::<SimpleHost>().expect("simple host")
+}
+
+fn find(rt: &Runtime<UiState>, key: &str) -> Option<ElementInfo> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+}
+
+fn el(rt: &Runtime<UiState>, key: &str) -> ElementInfo {
+    find(rt, key).unwrap_or_else(|| panic!("{key} is laid out"))
+}
+
+fn text(rt: &Runtime<UiState>, text: &str) -> ElementInfo {
+    let mut all = rt.elements().into_iter();
+    all.find(|e| e.text.as_deref() == Some(text))
+        .unwrap_or_else(|| panic!("`{text}` is on screen"))
+}
+
+fn shows(rt: &Runtime<UiState>, part: &str) -> bool {
+    let mut all = rt.elements().into_iter();
+    all.any(|e| e.text.is_some_and(|t| t.contains(part)))
+}
+
+/// One button per row and one that closes, whatever the popup is.
+fn draw(data: &PopupData) -> Option<UiDocument> {
+    let node = |id: &str, kind, text: &str, action| UiNode {
+        kind,
+        action,
+        ..UiNode::list_item(id, text, "")
+    };
+    let title = format!("drawn {}", data.surface);
+    let mut nodes = vec![node("mine", NodeKind::Text, &title, None)];
+    for (i, item) in data.items.iter().enumerate() {
+        let pick = Action {
+            int_arg: i64::try_from(i).unwrap(),
+            ..Action::new("pick")
+        };
+        let id = format!("row{i}");
+        nodes.push(node(&id, NodeKind::Button, &item.label, Some(pick)));
+    }
+    let close = Some(Action::new("dismiss"));
+    nodes.push(node("close", NodeKind::Button, "close it", close));
+    Some(UiDocument {
+        roots: (0..nodes.len()).collect(),
+        nodes,
+        ..UiDocument::default()
+    })
+}
+
+fn completion(rows: usize, selected: usize) -> UiOverlay {
+    UiOverlay::Completion(CompletionOverlay {
+        rows: (0..rows)
+            .map(|i| CompletionRow {
+                label: format!("item_{i}"),
+                detail: "fn()".into(),
+                kind: "Function".into(),
+            })
+            .collect(),
+        selected,
+    })
+}
+
+fn palette(rows: usize, selected: usize) -> UiOverlay {
+    UiOverlay::Picker(PickerOverlay {
+        kind: PickerKind::Commands,
+        title: "Commands".into(),
+        query: "sa".into(),
+        rows: (0..rows)
+            .map(|i| PickerRow {
+                label: format!("save {i}"),
+                hint: "space w".into(),
+                matched: vec![(0, 2)],
+                ..PickerRow::default()
+            })
+            .collect(),
+        selected,
+        status: String::new(),
+        preview: None,
+    })
+}
+
+fn menu_items() -> Vec<SurfaceItem> {
+    ["first", "second"]
+        .map(|id| SurfaceItem {
+            plugin: "acme".into(),
+            slot: SurfaceItem::CONTEXT.into(),
+            node: UiNode::list_item(id, id, "").with_action(Action::new(id)),
+            line: None,
+        })
+        .into()
+}
+
+fn toast() -> UiToast {
+    UiToast {
+        severity: "info".into(),
+        title: "Saved".into(),
+        detail: "all of it".into(),
+        action_cmd: "open_it".into(),
+    }
+}
+
+/// A window with popup `surface` open. The menu and the keys need input to open.
+fn open(surface: &str, mut host: SimpleHost) -> Runtime<UiState> {
+    match surface {
+        "completion" if host.overlay().is_some() => {}
+        "command_palette" if host.overlay().is_some() => {}
+        "completion" => host.set_overlay(Some(completion(40, 20))),
+        "command_palette" => host.set_overlay(Some(palette(40, 20))),
+        "hover" => host.set_overlay(Some(UiOverlay::Hover(HoverCard {
+            title: "push".into(),
+            markdown: "Adds an item.".into(),
+        }))),
+        "prompt" => host.set_overlay(Some(UiOverlay::Prompt(PromptOverlay {
+            title: "Rename".into(),
+            label: "Name".into(),
+            input: "typed".into(),
+            hint: "Enter renames".into(),
+        }))),
+        "toasts" => host.set_toasts(vec![toast()]),
+        "context_menu" => host.set_surface_items(menu_items()),
+        "which_key" => {
+            host.handle_key(KeyInput::char(' '));
+        }
+        "command_line" => {
+            host.handle_key(KeyInput::char(':'));
+            host.handle_key(KeyInput::char('w'));
+        }
+        other => panic!("{other} is not a popup"),
+    }
+    let mut rt = runtime(host);
+    if surface == "context_menu" {
+        rt.key(KeyEvent {
+            key: Key::Function(10),
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        settle(&mut rt);
+    }
+    if surface == "which_key" {
+        // The sheet waits for a moment.
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    rt
+}
+
+fn editor() -> SimpleHost {
+    SimpleHost::new(Workspace::with_text("fn main() {}\n"))
+}
+
+fn drawn_by_plugin(surface: &str) -> Runtime<UiState> {
+    let mut host = editor();
+    host.set_popup(surface, Box::new(draw));
+    open(surface, host)
+}
+
+#[test]
+fn a_plugin_draws_every_popup() {
+    for surface in POPUP_SURFACES {
+        let rt = drawn_by_plugin(surface);
+        assert!(shows(&rt, &format!("drawn {surface}")), "{surface}");
+        // Nobody else's popup changed.
+        let rt = open(surface, editor());
+        assert!(!shows(&rt, "drawn"), "{surface}");
+    }
+}
+
+#[test]
+fn a_popup_that_fails_is_native_in_the_same_frame() {
+    for surface in POPUP_SURFACES {
+        let mut failing = editor();
+        failing.set_popup(surface, Box::new(|_| None));
+        let texts = |rt: &Runtime<UiState>| -> Vec<_> {
+            let all = rt.elements().into_iter();
+            all.filter_map(|e| Some((e.key, e.text?, e.rect))).collect()
+        };
+        assert_eq!(
+            texts(&open(surface, failing)),
+            texts(&open(surface, editor())),
+            "{surface}"
+        );
+    }
+}
+
+#[test]
+fn a_pick_runs_what_the_native_row_runs_also_on_page_two() {
+    for (surface, native) in [
+        ("completion", "completion-row-"),
+        ("command_palette", "picker-row-"),
+    ] {
+        let mut rt = drawn_by_plugin(surface);
+        let data = host(&rt).popup_data().pop().expect("asked");
+        assert!(data.first > 0 && data.total == 40, "{surface}: {data:?}");
+        assert_eq!(data.first + usize::try_from(data.selected).unwrap(), 20);
+        assert_eq!(data.items.len(), 14, "only what is visible");
+        let row = data.first + 3;
+        rt.click(&format!("@popup:{}:{surface}:row3", data.first));
+
+        let mut same = open(surface, editor());
+        same.click(&format!("{native}{row}"));
+        assert_eq!(host(&rt).commands(), host(&same).commands(), "{surface}");
+        assert_eq!(host(&rt).commands(), [UiCommand::OverlayPick(row)]);
+    }
+}
+
+#[test]
+fn a_pick_in_the_menu_and_on_a_notice_runs_their_action() {
+    let mut rt = drawn_by_plugin("context_menu");
+    rt.click("@popup:0:context_menu:row1");
+    settle(&mut rt);
+    let second = UiCommand::PluginAction {
+        plugin: "acme".into(),
+        action: Action::new("second"),
+    };
+    assert_eq!(host(&rt).commands(), [second]);
+    assert!(find(&rt, "surface-context-menu").is_none(), "it closed");
+
+    let mut rt = drawn_by_plugin("toasts");
+    rt.click("@popup:0:toasts:row0");
+    rt.click("toast-0-close");
+    let run = UiCommand::ToastAction("open_it".into());
+    assert_eq!(host(&rt).commands(), [run, UiCommand::DismissToast(0)]);
+}
+
+#[test]
+fn the_chosen_row_stays_in_sight_when_rows_are_tall() {
+    let mut host = editor();
+    host.set_popup(
+        "completion",
+        Box::new(|data| {
+            let mut doc = draw(data)?;
+            // The title comes first.
+            doc.nodes[usize::try_from(data.selected).unwrap() + 1].active = true;
+            Some(doc)
+        }),
+    );
+    host.set_overlay(Some(completion(40, 39)));
+    let rt = runtime(host);
+    let (row, list) = (
+        el(&rt, "@popup:26:completion:row13"),
+        el(&rt, "popup-completion-26"),
+    );
+    let bottom = |e: &ElementInfo| e.rect[1] + e.rect[3];
+    assert!(
+        bottom(&row) <= bottom(&list) + 0.5,
+        "{:?} {:?}",
+        row.rect,
+        list.rect
+    );
+}
+
+#[test]
+fn dismiss_closes_each_popup() {
+    for surface in ["completion", "command_palette", "hover", "prompt"] {
+        let mut short = editor();
+        short.set_popup(surface, Box::new(draw));
+        // Few rows, so the button below them is in sight.
+        match surface {
+            "completion" => short.set_overlay(Some(completion(3, 0))),
+            "command_palette" => short.set_overlay(Some(palette(3, 0))),
+            _ => {}
+        }
+        let mut rt = open(surface, short);
+        rt.click(&format!("@popup:0:{surface}:close"));
+        assert_eq!(host(&rt).commands(), [UiCommand::OverlayClose], "{surface}");
+    }
+    for surface in ["which_key", "command_line"] {
+        let mut host = editor();
+        // The button comes first here, since a chord may have more keys than fit.
+        host.set_popup(
+            surface,
+            Box::new(|data| {
+                let mut doc = draw(data)?;
+                doc.nodes.rotate_right(1);
+                Some(doc)
+            }),
+        );
+        let mut rt = open(surface, host);
+        rt.click(&format!("@popup:0:{surface}:close"));
+        settle(&mut rt);
+        let ws = self::host(&rt).workspace();
+        assert!(!ws.keymap().is_pending() && ws.command_line().is_none());
+    }
+}
+
+#[test]
+fn what_is_typed_and_what_enter_runs_stay_native() {
+    let rt = drawn_by_plugin("command_palette");
+    text(&rt, "sa");
+    // The plugin's rows come below the chosen command as Zeile names it.
+    let chosen = el(&rt, "picker-row-20");
+    assert!(shows(&rt, "save 20"));
+    assert!(chosen.rect[1] < el(&rt, "@popup:13:command_palette:row0").rect[1]);
+    find(&rt, "picker-chosen-keys").expect("its shortcut");
+
+    text(&drawn_by_plugin("prompt"), "typed");
+    let rt = drawn_by_plugin("command_line");
+    text(&rt, "w▏");
+    let fields = rt.elements().into_iter();
+    let fields = fields.filter(|e| e.key.as_deref() == Some("command-line"));
+    assert_eq!(fields.count(), 1, "one field, not two");
+}
+
+#[test]
+fn nothing_is_drawn_by_a_plugin_while_the_editor_asks() {
+    type Ask = fn(&mut SimpleHost);
+    let asks: [Ask; 2] = [
+        |h| {
+            h.set_capability_prompt(Some(CapabilityPrompt {
+                plugin: "acme".into(),
+                lines: vec!["Edit text".into()],
+                ..CapabilityPrompt::default()
+            }));
+        },
+        |h| h.set_quit_confirm(Some(QuitConfirm::default())),
+    ];
+    for ask in asks {
+        for surface in ["completion", "toasts"] {
+            let mut host = editor();
+            host.set_popup(surface, Box::new(draw));
+            ask(&mut host);
+            let rt = open(surface, host);
+            assert!(!shows(&rt, "drawn"), "{surface}");
+        }
+    }
+}
+
+fn rule(part: &str, state: &str) -> StyleRule {
+    StyleRule {
+        part: part.into(),
+        state: state.into(),
+        ..StyleRule::default()
+    }
+}
+
+fn styled(host: &mut SimpleHost, rules: Vec<StyleRule>) {
+    host.set_style(vec![StyleLayer {
+        owner: StyleOwner::Config,
+        sheet: Arc::new(StyleSheet {
+            rules,
+            ..StyleSheet::default()
+        }),
+    }]);
+}
+
+/// The colour `#ff0000`, and `#0000ff`.
+fn red_and_blue() -> (Color, Color) {
+    (Color::srgb_u8(255, 0, 0), Color::srgb_u8(0, 0, 255))
+}
+
+fn close(a: Color, b: Color) -> bool {
+    a.hex() == b.hex()
+}
+
+#[test]
+fn every_card_takes_its_style() {
+    let (red, _) = red_and_blue();
+    for (surface, part, card) in [
+        ("completion", "completion", "overlay-completion"),
+        ("hover", "hover", "overlay-hover"),
+        ("which_key", "which_key", "pending-infobox"),
+        ("command_palette", "palette", "picker-card"),
+        ("prompt", "prompt", "prompt-card"),
+        ("context_menu", "context_menu", "surface-context-menu"),
+        ("toasts", "toast", "toast-0"),
+        ("command_line", "command_line", "command-line"),
+    ] {
+        let plain = el(&open(surface, editor()), card);
+        // The line at the bottom has no parent; the cards start from `popup`.
+        let parts = [part, "popup"];
+        for part in parts
+            .iter()
+            .take(if part == "command_line" { 1 } else { 2 })
+        {
+            let mut host = editor();
+            styled(
+                &mut host,
+                vec![StyleRule {
+                    bg: "#ff0000".into(),
+                    pad_x: 21,
+                    ..rule(part, "")
+                }],
+            );
+            let card = el(&open(surface, host), card);
+            assert!(
+                close(card.fill, red),
+                "{surface} by {part}: {:?}",
+                card.fill
+            );
+            assert!(!close(plain.fill, red));
+            assert!((card.inset[3] - 21.0).abs() < 0.1 || (card.inset[0] - 21.0).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn rows_take_their_style_and_the_chosen_one_its_own() {
+    let (red, blue) = red_and_blue();
+    for (surface, part, rows) in [
+        (
+            "completion",
+            "completion.row",
+            ["completion-row-19", "completion-row-20"],
+        ),
+        (
+            "command_palette",
+            "palette.row",
+            ["picker-row-19", "picker-row-20"],
+        ),
+    ] {
+        let mut host = editor();
+        styled(
+            &mut host,
+            vec![
+                StyleRule {
+                    height: 40,
+                    fg: "#ff0000".into(),
+                    radius: 3,
+                    size: 20,
+                    ..rule(part, "")
+                },
+                StyleRule {
+                    bg: "#0000ff".into(),
+                    ..rule(part, "selected")
+                },
+            ],
+        );
+        let rt = open(surface, host);
+        let [resting, chosen] = rows.map(|key| el(&rt, key));
+        assert!((resting.rect[3] - 40.0).abs() < 0.5, "{:?}", resting.rect);
+        assert!((resting.radius - 3.0).abs() < 0.1);
+        assert!(close(chosen.fill, blue) && !close(resting.fill, blue));
+        let label = if surface == "completion" {
+            "item_19"
+        } else {
+            "save 19"
+        };
+        let label = text(&rt, label);
+        assert!(close(label.text_color.expect("text"), red));
+        assert!((label.text_style.expect("text").size - 20.0).abs() < 0.1);
+    }
+}
+
+#[test]
+fn a_question_of_the_editor_is_never_restyled() {
+    let card = |rules: Vec<StyleRule>| {
+        let mut host = editor();
+        styled(&mut host, rules);
+        host.set_capability_prompt(Some(CapabilityPrompt {
+            plugin: "acme".into(),
+            lines: vec!["Edit text".into()],
+            ..CapabilityPrompt::default()
+        }));
+        el(&runtime(host), "capability-card")
+    };
+    let restyled = card(vec![StyleRule {
+        bg: "#ff0000".into(),
+        width: 200,
+        ..rule("popup", "")
+    }]);
+    let plain = card(Vec::new());
+    assert!(close(restyled.fill, plain.fill));
+    assert_eq!(restyled.rect, plain.rect);
+}

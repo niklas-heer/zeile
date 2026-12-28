@@ -94,6 +94,11 @@ impl LiveState {
         self.picture_width > 0.0
     }
 
+    /// The field that asks an agent for a change is open.
+    pub(crate) fn is_asking(&self) -> bool {
+        self.ask.open
+    }
+
     /// The connection prompt is up.
     pub(crate) fn asks_to_connect(&self) -> bool {
         self.grant.shown.is_some()

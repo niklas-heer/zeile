@@ -5,7 +5,7 @@
 
 use rune::tok::TextStyle;
 use rune::{Color, El, el, row, text};
-use zeile_core::{BufferId, BufferKind, KeymapPreset, Mode, PromptKind, Severity};
+use zeile_core::{BufferId, BufferKind, KeymapPreset, Mode, Severity};
 use zeile_display::{DiagSeverity, GutterMark};
 
 use crate::host::{ChromeInfo, UiCommand};
@@ -263,39 +263,13 @@ fn status_center(s: &UiState, t: &Theme) -> El {
         .min_w(0.0)
         .justify_center()
         .center_y();
-    if let Some(cl) = ws.command_line() {
-        let prefix = match cl.kind {
-            PromptKind::Command => ":",
-            PromptKind::Search => "/",
-        };
-        return center.child(
-            row()
-                .key("command-line")
-                .child(crate::reader::prompt(
-                    match cl.kind {
-                        PromptKind::Command => "Command",
-                        PromptKind::Search => "Search",
-                    },
-                    &cl.input,
-                    None,
-                ))
-                .gap(2.0)
-                .center_y()
-                .min_w(0.0)
-                .child(
-                    text(prefix)
-                        .font(TextStyle::new(12.0, 800.0).mono())
-                        .color(t.caret),
-                )
-                .child(
-                    text(format!("{}▏", cl.input))
-                        .a11y_hidden()
-                        .font(TextStyle::new(12.0, 500.0).mono())
-                        .color(t.text)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
+    if ws.command_line().is_some() {
+        // A plugin that draws the line shows it in a card over this one.
+        let field = crate::popup::drawn_command_line(s)
+            .is_none()
+            .then(|| crate::popup::command_field(s, t, 12.0, t.caret, true))
+            .flatten();
+        return center.children(field.map(|field| field.key("command-line")));
     }
     if let Some(msg) = ws.status() {
         let color = match msg.severity {

@@ -248,6 +248,26 @@ pub(crate) fn render_document_with_inputs(
     render_document_for(t, plugin, doc, ui_state_bindings(Some(inputs)))
 }
 
+/// How the scope of a popup's nodes starts. What follows is up to [`crate::popup`].
+pub(crate) const POPUP_SCOPE: &str = "@popup:";
+
+/// Renders the document of a popup. It holds no field and no inspector, and `act` decides
+/// what a press does.
+pub(crate) fn render_popup(
+    t: &Theme,
+    scope: &str,
+    doc: &UiDocument,
+    act: fn(&mut UiState, String, Action),
+) -> El {
+    let bindings = PanelBindings {
+        inputs: None,
+        inputs_mut: None,
+        dispatch: act,
+        inspect: None,
+    };
+    render_document_for(t, scope, doc, bindings)
+}
+
 /// Repeated blocks can use identical node ids. Scope Rune's keys and input
 /// state to the block, then resolve the owning plugin at dispatch time.
 /// A queued click on a source revision that has gone away is harmless.
@@ -325,7 +345,7 @@ fn render_document_for<S: 'static>(
     out
 }
 
-fn node_key(plugin: &str, id: &str, idx: usize) -> String {
+pub(crate) fn node_key(plugin: &str, id: &str, idx: usize) -> String {
     if id.is_empty() {
         format!("{plugin}:#{idx}")
     } else {
@@ -404,7 +424,9 @@ fn mark_node<S: 'static>(
     idx: usize,
     bindings: PanelBindings<'_, S>,
 ) -> El {
-    if let Some(node) = doc.nodes.get(idx) {
+    if let Some(node) = doc.nodes.get(idx)
+        && !plugin.starts_with(POPUP_SCOPE)
+    {
         // Inspect mode finds the owning plugin and node from this marker.
         let id = if node.id.is_empty() {
             format!("#{idx}")

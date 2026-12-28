@@ -27,6 +27,7 @@ mod pane;
 mod panel;
 mod parts;
 mod pointer;
+mod popup;
 mod reader;
 mod ruler;
 mod settings;
@@ -75,7 +76,7 @@ pub use live::{
 };
 pub use metrics::code_font_features;
 pub use settings::{settings_key, settings_text, visible_settings};
-pub use simple::SimpleHost;
+pub use simple::{PopupFn, SimpleHost};
 pub use state::UiState;
 pub use terminal::{
     AgentFollowBanner, TERMINAL_DRAWER_H, TerminalDrawer, TerminalDrawerError, TerminalDrawerLine,
@@ -380,6 +381,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     clipboard::sync(s, tx);
     show_open_dialog(s, tx);
     changed |= reader::poll(s, tx);
+    popup::follow_row(s, tx);
     follow_caret(s, tx);
     sync_pane_scroll(s, tx);
     follow_canvas_selection(s, tx);
