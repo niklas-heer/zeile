@@ -1762,6 +1762,7 @@ impl Controller {
                 None => {}
             }
         }
+        self.git_files_changed();
         if self.git_status_request.is_none() || self.plugin_buffers.contains_key("git_status") {
             self.hub.git_refresh();
             self.refresh_git_status();
@@ -3713,6 +3714,7 @@ impl EditorHost for Controller {
         self.next_timer_deadline()
             .into_iter()
             .chain(self.next_live_tick())
+            .chain(self.next_git_refresh())
             .chain(
                 (!self.offline)
                     .then(|| self.toasts.next_deadline())

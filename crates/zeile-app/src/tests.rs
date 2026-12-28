@@ -4524,6 +4524,42 @@ mod wave6c {
         assert!(c.git_workbench().is_none());
     }
 
+    /// What another program writes shows without a key press, and a burst is read once.
+    #[test]
+    fn an_open_git_workbench_follows_the_files() {
+        if !git_available() {
+            return;
+        }
+        let (mut c, dir) = workbench_repo("wb-follow");
+        assert_eq!(c.next_git_refresh(), None);
+        for i in 0..5 {
+            let path = dir.join(format!("new{i}.md"));
+            std::fs::write(&path, "new\n").unwrap();
+            c.on_file_changed(&path, zeile_services::WatchEventKind::Created);
+        }
+        assert!(c.next_git_refresh().is_some(), "a window at rest wakes");
+        wait_for(&mut c, "the new files", |c| wb(c).status_items.len() == 7);
+        assert_eq!(c.next_git_refresh(), None, "once is enough");
+
+        // The same files with other text: the diff on screen follows.
+        let body = std::fs::read_to_string(dir.join(MAIN_TXT)).unwrap();
+        let body = body.replace("line 15\n", "line 15 changed\n");
+        std::fs::write(dir.join(MAIN_TXT), body).unwrap();
+        c.on_file_changed(
+            &dir.join(MAIN_TXT),
+            zeile_services::WatchEventKind::Modified,
+        );
+        wait_for(&mut c, "the third hunk", |c| wb(c).diff_hunks.len() == 3);
+
+        host(&mut c, CommandId::OpenGitWorkbench);
+        c.close_git_workbench();
+        c.on_file_changed(
+            &dir.join(MAIN_TXT),
+            zeile_services::WatchEventKind::Modified,
+        );
+        assert_eq!(c.next_git_refresh(), None, "nobody looks");
+    }
+
     #[test]
     fn git_workbench_commits_branches_and_stashes() {
         if !git_available() {
