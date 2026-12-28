@@ -328,6 +328,84 @@ fn settings_and_their_controls_keep_apart() {
     }
 }
 
+/// No name in Settings runs over its control or is cut to a letter, in any width.
+#[test]
+fn every_setting_has_room_for_its_names() {
+    let family = "Menlo";
+    let mut host = host();
+    host.set_settings_view(Some(SettingsView {
+        resolved_mono: family.into(),
+        nerd_font_active: true,
+        config: zeile_protocol::EditorConfig {
+            nerd_font: true,
+            ..Default::default()
+        },
+        ..SettingsView::default()
+    }));
+    let mut rt = runtime(host, SMALLEST);
+    for width in [420.0, 520.0, 599.0, 600.0, 700.0, 799.0, 800.0, 1200.0] {
+        let size = (width, 6000.0);
+        resize(&mut rt, size);
+        let all = rt.elements();
+        for d in zeile_protocol::SETTINGS_CATALOG {
+            let card = el(&all, &format!("setting-{}", d.id)).rect;
+            let toggle = format!("setting-toggle-{}", d.id);
+            let end = all
+                .iter()
+                .find(|e| e.key.as_deref() == Some(&toggle))
+                .map_or(card[0] + card[2], |e| e.rect[0]);
+            for word in [d.title, d.mr_field] {
+                let part = all.iter().find(|e| {
+                    e.text.as_deref() == Some(word) && e.path.contains(&format!("setting-{}", d.id))
+                });
+                let [x, _, w, _] = part.expect(word).rect;
+                assert!(x + w <= end + 0.6, "{word} at {width}: {x} {w} {end}");
+            }
+            // The frame of a stepper holds its buttons and nothing else.
+            let stepper = format!("setting-stepper-{}", d.id);
+            if let Some(e) = all.iter().find(|e| e.key.as_deref() == Some(&stepper)) {
+                assert!(e.rect[2] < 140.0, "{stepper} at {width}: {:?}", e.rect);
+            }
+        }
+        let column = el(&all, "settings-column").rect;
+        for e in all
+            .iter()
+            .filter(|e| e.path.contains("settings-nerd-glyphs"))
+        {
+            assert!(e.rect[0] + e.rect[2] <= column[0] + column[2] + 0.6);
+        }
+        let badge = el(&all, "settings-font-badge").rect;
+        for word in [family, "Ligatures ON"] {
+            let of = |e: &&rune::ElementInfo| {
+                e.text.as_deref() == Some(word) && e.path.contains("settings-font-badge")
+            };
+            let part = all.iter().find(of).expect(word);
+            assert!(part.rect[2] >= 30.0, "{word} at {width}: {:?}", part.rect);
+            assert!(part.rect[0] + part.rect[2] <= badge[0] + badge[2] + 0.6);
+        }
+    }
+}
+
+/// The first change does not move the settings away from the pointer.
+#[test]
+fn settings_stay_in_place_when_the_file_is_no_longer_by_hand() {
+    let view = |still: bool| SettingsView {
+        is_handwritten_source: still,
+        was_handwritten: !still,
+        ..SettingsView::default()
+    };
+    for width in [420.0, 520.0, 700.0, 900.0, 1200.0] {
+        let place = |still| {
+            let mut host = host();
+            host.set_settings_view(Some(view(still)));
+            let mut rt = runtime(host, (width, 900.0));
+            resize(&mut rt, (width, 900.0));
+            el(&rt.elements(), "setting-theme").rect
+        };
+        assert_eq!(place(true), place(false), "{width}");
+    }
+}
+
 #[test]
 fn the_header_of_settings_never_overlaps_itself() {
     let mut host = host();

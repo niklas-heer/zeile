@@ -804,8 +804,8 @@ fn canvas(s: &UiState, t: &Theme, v: &SettingsView, split: bool, stacked: bool) 
         .pt(22.0)
         .pb(40.0)
         .gap(18.0);
-    if v.is_handwritten_source {
-        inner = inner.child(handwritten_banner(t));
+    if v.is_handwritten_source || v.was_handwritten {
+        inner = inner.child(handwritten_banner(t, v.is_handwritten_source));
     }
     let query = v.query.trim();
     if v.tab == SettingsCategoryTab::MorrowSource && query.is_empty() {
@@ -874,7 +874,14 @@ fn canvas(s: &UiState, t: &Theme, v: &SettingsView, split: bool, stacked: bool) 
         .child(row().w_full().justify_center().child(inner))
 }
 
-fn handwritten_banner(t: &Theme) -> El {
+fn handwritten_banner(t: &Theme, still: bool) -> El {
+    // Both take the same room, so the settings below stay where they are.
+    let says = if still {
+        "You wrote this config.mr by hand. Zeile backs it up before a change here rewrites it."
+    } else {
+        "You wrote config.mr by hand. Zeile backed it up beside it, and now writes it for you."
+    };
+    let tone = if still { t.warning } else { t.info };
     row()
         .key("settings-handwritten-banner")
         .w_full()
@@ -883,11 +890,15 @@ fn handwritten_banner(t: &Theme) -> El {
         .gap(10.0)
         .radius(10.0)
         .center_y()
-        .fill(t.warning.alpha(0.11))
-        .border(1.0, t.warning.alpha(0.35))
-        .child(icons::glyph("alert", 15.0, t.warning))
+        .fill(tone.alpha(0.11))
+        .border(1.0, tone.alpha(0.35))
+        .child(icons::glyph(
+            if still { "alert" } else { "info" },
+            15.0,
+            tone,
+        ))
         .child(
-            text("Hand-written config.mr detected; saving from the UI backs it up to config.mr.bak first.")
+            text(says)
                 .font(TextStyle::new(12.0, 500.0))
                 .color(t.text)
                 .grow(1.0)
@@ -981,7 +992,10 @@ fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor, stacked: bool
             .min_w(0.0)
             .gap(4.0)
             .child(
+                // The name in the file goes below the title where both have no room.
                 row()
+                    .w_full()
+                    .flex_wrap()
                     .gap(8.0)
                     .center_y()
                     .child(
@@ -989,7 +1003,8 @@ fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor, stacked: bool
                             .font(look.font(TextStyle::new(13.0, 600.0)))
                             .color(t.text)
                             .ink(&look)
-                            .shrink_by(0.0),
+                            .min_w(0.0)
+                            .wrap(),
                     )
                     .child(
                         el().px(5.0)
@@ -1035,7 +1050,15 @@ fn control(t: &Theme, v: &SettingsView, d: &SettingDescriptor, stacked: bool) ->
     let own_line = |e: El| if stacked { e.w_full().flex_wrap() } else { e };
     match d.control {
         SettingControl::Toggle => toggle_control(t, v, d),
-        SettingControl::Stepper { min, max, step, .. } => stepper(t, v, d, min, max, step),
+        SettingControl::Stepper { min, max, step, .. } => {
+            let stepper = stepper(t, v, d, min, max, step);
+            // Its frame keeps the size of what is in it.
+            if stacked {
+                row().child(stepper)
+            } else {
+                stepper
+            }
+        }
         SettingControl::Choice(options) => own_line(choice(t, v, d, options)),
         SettingControl::FontPicker => font_picker(t, v, d, stacked),
         SettingControl::ThemePicker => own_line(theme_control(t, v)),
@@ -1581,21 +1604,12 @@ fn typography_preview(t: &Theme, v: &SettingsView) -> El {
             .shrink_by(0.0),
         )
     };
-    let header = row()
-        .w_full()
-        .h(42.0)
-        .px(16.0)
+    // The font and its size stay together, on a line of their own where they have no room.
+    let font = row()
+        .min_w(0.0)
+        .shrink_by(1.0)
         .gap(8.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-        .child(icons::glyph("typeface", 14.0, t.accent))
-        .child(
-            text("Live preview")
-                .font(TextStyle::new(12.5, 650.0))
-                .color(t.text)
-                .shrink_by(0.0),
-        )
-        .child(el().grow(1.0))
         .child(badge)
         .child(
             text(format!(
@@ -1608,6 +1622,24 @@ fn typography_preview(t: &Theme, v: &SettingsView) -> El {
             .color(t.muted)
             .shrink_by(0.0),
         );
+    let header = row()
+        .w_full()
+        .min_h(42.0)
+        .px(16.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+        .child(icons::glyph("typeface", 14.0, t.accent))
+        .child(
+            text("Live preview")
+                .font(TextStyle::new(12.5, 650.0))
+                .color(t.text)
+                .shrink_by(0.0),
+        )
+        .child(el().grow(1.0))
+        .child(font);
     let sample = crate::metrics::apply_code_ligatures(
         text(TYPE_SAMPLE)
             .key("settings-sample-code")
@@ -1620,7 +1652,12 @@ fn typography_preview(t: &Theme, v: &SettingsView) -> El {
     .nowrap();
     let glyphs: El = if nerd {
         let tones = [t.warning, t.accent, t.info, t.success, t.agent];
-        let mut strip = row().key("settings-nerd-glyphs").gap(16.0).center_y();
+        let mut strip = row()
+            .key("settings-nerd-glyphs")
+            .w_full()
+            .flex_wrap()
+            .gap(16.0)
+            .center_y();
         for (i, (glyph, label)) in NERD_GLYPHS.iter().enumerate() {
             strip = strip.child(
                 row()

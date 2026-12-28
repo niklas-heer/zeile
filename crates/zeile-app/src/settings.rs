@@ -578,6 +578,7 @@ impl Controller {
             || "config.mr (built-in defaults, this session only)".to_owned(),
             display_path,
         );
+        view.was_handwritten |= view.is_handwritten_source;
         view.is_handwritten_source = !self.config_studio.generated;
         view.mono_fonts = fonts.mono.iter().map(font_option).collect();
         view.ui_fonts = fonts.ui.iter().map(font_option).collect();

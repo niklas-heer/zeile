@@ -2191,8 +2191,11 @@ pub struct SettingsView {
     pub rendered_mr: String,
     /// Where the config lives, e.g. `~/.config/zeile/config.mr`.
     pub config_path: String,
-    /// The file on disk is hand-written: saving backs it up to `config.mr.bak` first.
+    /// The file on disk is hand-written: saving backs it up first.
     pub is_handwritten_source: bool,
+    /// It was, when Settings opened. The words about it keep their place, so that nothing
+    /// jumps under the pointer after the first change.
+    pub was_handwritten: bool,
     /// Installed monospace families for the code font picker.
     pub mono_fonts: Vec<FontOption>,
     /// Installed proportional families for the interface font picker.
