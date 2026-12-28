@@ -51,15 +51,7 @@ impl Popup for El {
         {
             return self;
         }
-        // A height is the least a row takes: larger text and borders make it grow.
-        let free = PartStyle {
-            height: None,
-            ..*rest
-        };
-        let mut row = self.dress(&free);
-        if let Some(height) = rest.height {
-            row = row.min_h(f32::from(height));
-        }
+        let mut row = self.least(rest);
         if rest.border_width.is_some_and(|w| w >= 1) && rest.border.is_some() {
             row = row.border_layout();
         }
@@ -281,7 +273,7 @@ pub(crate) fn field_look(e: El, t: &Theme) -> El {
     let hover = t.part_in(Part::PaletteInput, PartState::Hover);
     let e = e
         .part_tag(Part::PaletteInput, Some(PartState::Focused))
-        .dress(style);
+        .least(style);
     if *hover == PartStyle::PLAIN {
         return e;
     }
@@ -325,7 +317,7 @@ pub(crate) fn command_field(
         .gap(2.0)
         .center_y()
         .part_tag(Part::CommandLine, None)
-        .dress(t.part(Part::CommandLine))
+        .least(t.part(Part::CommandLine))
         .child(
             text(sign)
                 .font(ink.scaled(TextStyle::new(size, 800.0).mono()))

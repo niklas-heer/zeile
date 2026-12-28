@@ -3,10 +3,11 @@
 //! and quit modals.
 
 use rune::tok::TextStyle;
-use rune::{Align, Color, Cx, El, ScrollSpec, Side, Span, Transition, col, el, row, text};
-use zeile_protocol::{MAX_POPUP_ITEMS, Part, PartStyle, PopupData, PopupItem};
+use rune::{Align, Color, Cx, El, ScrollSpec, Side, Span, Transition, Tx, col, el, row, text};
+use zeile_protocol::{MAX_POPUP_ITEMS, Part, PartState, PartStyle, PopupData, PopupItem};
 
 use crate::chrome::{keycap, keycaps};
+use crate::fit::card_w;
 use crate::host::ThemeFilter;
 use crate::host::{
     CapabilityAsk, CapabilityPrompt, CompletionOverlay, EnvironmentChooserOverlay,
@@ -62,21 +63,84 @@ pub(crate) fn panel_card(t: &Theme, key: &str, width: f32) -> El {
     )
 }
 
-/// The window of `len` rows that keeps `selected` visible.
-/// How many rows of `part` a list shows in a window `height` points tall. Rows that a rule
-/// makes taller are fewer, so the list ends inside the window.
-fn visible_rows(t: &Theme, part: Part, height: f32) -> usize {
-    let looks = [part, Part::Key, Part::Badge].map(|p| t.look(p, None));
-    if looks.iter().all(crate::style::Look::is_plain) {
-        return VISIBLE_ROWS;
-    }
-    let tallest = looks
-        .iter()
-        .map(|look| look.room(13.0))
-        .fold(31.0, f32::max);
-    (((height - 230.0) / tallest) as usize).clamp(3, VISIBLE_ROWS)
+/// The space a list or its card keeps above the bottom of the window.
+const FLOOR: f32 = 12.0;
+/// The scroll area of the rows of a native list. One overlay is open at a time.
+const LIST: &str = "list-rows";
+
+/// How far below the top of a window `height` points tall a card hangs that has `built`
+/// points of room there. A low window needs that room for the card.
+fn drop_of(built: f32, height: f32) -> f32 {
+    built * (height / 480.0).min(1.0)
 }
 
+/// Lets `card` give way so that it ends inside the window. What it holds does not shrink but
+/// for its [`rows`].
+fn bounded(card: El) -> El {
+    card.shrink_by(1.0).min_h(0.0)
+}
+
+/// Where the rows of a list go. They scroll when the window has no room for all of them, and
+/// the row with key `chosen` stays in sight ([`follow_choice`]).
+fn rows(gap: f32, chosen: Option<String>) -> El {
+    let area = col()
+        .key(LIST)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .shrink_by(1.0)
+        .gap(gap)
+        .scroll(ScrollSpec::default());
+    match chosen {
+        // The room changed: the window, the field above or the text got another size.
+        Some(row) => area.on_layout_tx(move |_: &mut UiState, _, tx: &mut Tx| {
+            tx.scroll_into_view_in(LIST, row.clone());
+            tx.live_only();
+        }),
+        None => area,
+    }
+}
+
+/// The chosen row of a native list, and what decides where it lies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Choice {
+    row: String,
+    query: String,
+    /// The style the rows wear, by its revision.
+    style: u64,
+}
+
+impl Choice {
+    fn of(s: &UiState) -> Option<Self> {
+        let (list, at, query) = match s.host.overlay()? {
+            UiOverlay::Picker(p) => ("picker", p.selected, p.query.as_str()),
+            UiOverlay::Search(p) => ("search", p.selected, p.query.as_str()),
+            UiOverlay::Completion(p) => ("completion", p.selected, ""),
+            UiOverlay::ThemePicker(p) => ("theme", p.selected, p.query.as_str()),
+            UiOverlay::KeymapPicker(p) => ("keymap", p.selected, ""),
+            _ => return None,
+        };
+        Some(Self {
+            row: format!("{list}-row-{at}"),
+            query: query.to_owned(),
+            style: s.host.style().rev,
+        })
+    }
+}
+
+/// Scrolls the chosen row of a native list into view when the keys or the query moved it.
+pub(crate) fn follow_choice(s: &mut UiState, tx: &mut Tx) {
+    let choice = Choice::of(s);
+    if choice == s.followed_choice {
+        return;
+    }
+    if let Some(choice) = &choice {
+        tx.scroll_into_view_in(LIST, choice.row.clone());
+    }
+    s.followed_choice = choice;
+}
+
+/// The window of `len` rows that keeps `selected` visible.
 fn window_of(len: usize, selected: usize, visible: usize) -> std::ops::Range<usize> {
     let start = selected
         .saturating_sub(visible / 2)
@@ -98,7 +162,7 @@ fn query_line(
     let field = row()
         .child(crate::reader::prompt(label, query, chosen))
         .w_full()
-        .h(34.0)
+        .tall(34.0, &t.look(Part::PaletteInput, Some(PartState::Focused)))
         .px(10.0)
         .radius(8.0)
         .gap(8.0)
@@ -177,13 +241,20 @@ const PREFIXES: [(&str, &str); 6] = [
     (",", "settings"),
 ];
 
-fn prefix_hints(t: &Theme) -> El {
+/// Gone where they would take the room of the rows: in a small window, or when a rule makes
+/// the keys large.
+fn prefix_hints(t: &Theme, window: (f32, f32)) -> Option<El> {
+    let key = t.look(Part::Key, None);
+    if window.0 < 520.0 || window.1 < 360.0 || key.room(13.0) > window.1 / 16.0 + 4.0 {
+        return None;
+    }
     let mut r = row()
         .key("palette-prefixes")
         .w_full()
         .gap(10.0)
         .px(4.0)
-        .center_y();
+        .center_y()
+        .wrap_for(&key);
     for (p, what) in PREFIXES {
         r = r.child(
             row()
@@ -193,7 +264,7 @@ fn prefix_hints(t: &Theme) -> El {
                 .child(text(what).font(TextStyle::new(11.0, 450.0)).color(t.dim)),
         );
     }
-    r
+    Some(r)
 }
 
 const PREVIEW_W: f32 = 420.0;
@@ -230,33 +301,34 @@ fn picker(
     let card_w = look
         .width
         .map_or(if preview.is_some() { 1060.0 } else { 640.0 }, f32::from);
+    let card_w = crate::fit::card_w(card_w, window.0);
     let list_w = (card_w - edges - beside).max(120.0);
-    let rows = window_of(p.rows.len(), p.selected, VISIBLE_ROWS);
+    let page_of = window_of(p.rows.len(), p.selected, VISIBLE_ROWS);
     let doc = matches!(p.kind, PickerKind::Commands)
         .then(|| {
             drawn(s, "command_palette", || PopupData {
                 title: p.title.clone(),
                 query: p.query.clone(),
                 text: p.status.clone(),
-                ..page(rows.clone(), p.rows.len(), p.selected, |i| {
+                ..page(page_of.clone(), p.rows.len(), p.selected, |i| {
                     crate::popup::palette_item(&p.rows[i])
                 })
             })
         })
         .flatten();
-    let shown = visible_rows(t, Part::PaletteRow, window.1);
-    let rows = if doc.is_none() && shown < VISIBLE_ROWS {
-        window_of(p.rows.len(), p.selected, shown)
-    } else {
-        rows
-    };
-    let mut list = col().w(list_w).min_w(0.0).gap(1.0);
+    let chosen = (!p.rows.is_empty()).then(|| format!("picker-row-{}", p.selected));
+    let mut list = match doc {
+        Some(_) => col().gap(1.0),
+        None => rows(1.0, chosen.clone()).shrink_by(0.0),
+    }
+    .w(list_w)
+    .min_w(0.0);
     if let Some(doc) = &doc {
         list = list.child(document(
             s,
             t,
             "command_palette",
-            rows.start,
+            page_of.start,
             doc,
             (window.1 - 230.0).min(VISIBLE_ROWS as f32 * 31.0),
         ));
@@ -269,7 +341,7 @@ fn picker(
             ),
         ));
     }
-    for i in rows.filter(|_| doc.is_none()) {
+    for i in page_of.filter(|_| doc.is_none()) {
         let r = &p.rows[i];
         let sel = i == p.selected;
         let ink = Ink::row(t, Part::Palette, Part::PaletteRow, sel, 13.0);
@@ -313,18 +385,13 @@ fn picker(
     let header = col()
         .w_full()
         .gap(8.0)
-        .child(query_line(
-            t,
-            prompt,
-            &p.query,
-            &p.status,
-            &p.title,
-            (!p.rows.is_empty()).then(|| format!("picker-row-{}", p.selected)),
-        ))
+        .child(query_line(t, prompt, &p.query, &p.status, &p.title, chosen))
         .children(
-            matches!(p.kind, PickerKind::Commands | PickerKind::Files).then(|| prefix_hints(t)),
+            matches!(p.kind, PickerKind::Commands | PickerKind::Files)
+                .then(|| prefix_hints(t, window))
+                .flatten(),
         );
-    let mut card = panel_card(t, "picker-card", list_w + beside + edges)
+    let mut card = bounded(panel_card(t, "picker-card", list_w + beside + edges))
         .card_look(t, Part::Palette, motion::MORPH)
         .child(header);
     // Whatever a rule or a plugin does to the card, the name of what Enter runs is above it
@@ -336,14 +403,16 @@ fn picker(
             .shrink_by(0.0)
     });
     let top = if named.is_some() { 48.0 } else { 84.0 };
-    let body = row().w_full().gap(PREVIEW_GAP).items_start().child(list);
+    // As tall as the taller of the two, and both give way together.
+    let body = bounded(row().w_full().gap(PREVIEW_GAP)).child(list);
     card = card.child(match preview {
         Some(pv) => body.child(preview_pane(t, pv, features)),
         None => body,
     });
     scrim(t, "overlay-picker", true)
         .gap(8.0)
-        .pt(top)
+        .pt(drop_of(top, window.1))
+        .pb(FLOOR)
         .children(named)
         .child(card)
 }
@@ -354,7 +423,9 @@ type CodeFeatures = [([u8; 4], u16); 2];
 /// The live, syntax-highlighted preview of the selected palette row, in the code font with
 /// its ligatures.
 fn preview_pane(t: &Theme, pv: &PalettePreview, features: CodeFeatures) -> El {
-    let mut lines = col().w_full().min_w(0.0).gap(0.0);
+    // The page is as tall as a full list, also when the file is short.
+    let tall = VISIBLE_ROWS as f32 * 31.0;
+    let mut lines = col().w_full().min_w(0.0).min_h(tall).gap(0.0);
     for (i, l) in pv.lines.iter().take(28).enumerate() {
         let focus = pv.focus == Some(i);
         let spans: Vec<Span> = l
@@ -399,7 +470,8 @@ fn preview_pane(t: &Theme, pv: &PalettePreview, features: CodeFeatures) -> El {
     col()
         .key("palette-preview")
         .w(PREVIEW_W)
-        .h(VISIBLE_ROWS as f32 * 31.0)
+        .max_h(tall)
+        .min_h(0.0)
         .min_w(0.0)
         .radius(8.0)
         .fill(t.bg)
@@ -425,8 +497,9 @@ fn preview_pane(t: &Theme, pv: &PalettePreview, features: CodeFeatures) -> El {
         .child(lines.py(6.0).clip_fade_x_edges(0.0, 24.0))
 }
 
-fn search(t: &Theme, s: &SearchOverlay, height: f32) -> El {
-    let mut card = panel_card(t, "search-card", 760.0)
+fn search(t: &Theme, s: &SearchOverlay, window: (f32, f32)) -> El {
+    let chosen = (!s.rows.is_empty()).then(|| format!("search-row-{}", s.selected));
+    let card = bounded(panel_card(t, "search-card", card_w(760.0, window.0)))
         .card_look(t, Part::Palette, motion::MORPH)
         .child(query_line(
             t,
@@ -434,13 +507,11 @@ fn search(t: &Theme, s: &SearchOverlay, height: f32) -> El {
             &s.query,
             &s.status,
             "Search in files",
-            (!s.rows.is_empty()).then(|| format!("search-row-{}", s.selected)),
+            chosen.clone(),
         ));
-    for i in window_of(
-        s.rows.len(),
-        s.selected,
-        visible_rows(t, Part::PaletteRow, height),
-    ) {
+    let gap = t.part(Part::Palette).gap.map_or(6.0, f32::from);
+    let mut list = rows(gap, chosen);
+    for i in window_of(s.rows.len(), s.selected, VISIBLE_ROWS) {
         let r = &s.rows[i];
         let sel = i == s.selected;
         let (ms, me) = r.match_range;
@@ -457,7 +528,7 @@ fn search(t: &Theme, s: &SearchOverlay, height: f32) -> El {
         let tone = icons::file_tone(t, icon_name);
         let ink = Ink::row(t, Part::Palette, Part::PaletteRow, sel, 12.5);
         let place = format!("{}:{}", r.path, r.line);
-        card = card.child(
+        list = list.child(
             list_row(t, format!("search-row-{i}"), sel, i)
                 .row_look(t, Part::PaletteRow, sel)
                 .child(ink.icon(icons::glyph(icon_name, 14.0, tone), tone))
@@ -479,7 +550,10 @@ fn search(t: &Theme, s: &SearchOverlay, height: f32) -> El {
                 ),
         );
     }
-    scrim(t, "overlay-search", true).pt(84.0).child(card)
+    scrim(t, "overlay-search", true)
+        .pt(drop_of(84.0, window.1))
+        .pb(FLOOR)
+        .child(card.children((!s.rows.is_empty()).then_some(list)))
 }
 
 /// Where a caret popup hangs: below the active caret when it was drawn last frame, else
@@ -493,16 +567,15 @@ fn at_caret(s: &UiState, card: El, key: &str, cx: &mut Cx<UiState>, top: f32) ->
         el().key(key.to_owned())
             .absolute(0.0, 0.0)
             .pin(None, Some(top), Some(28.0), None)
-            .child(card)
+            .child(card.max_h((cx.window_size().1 - top - FLOOR).max(0.0)))
     }
 }
 
 fn hover(s: &UiState, t: &Theme, h: &HoverCard, cx: &mut Cx<UiState>) -> El {
     let ink = Ink::card(t, Part::Hover, 13.0);
-    let mut card =
-        panel_card(t, "hover-card", 520.0)
-            .gap(3.0)
-            .card_look(t, Part::Hover, motion::MORPH);
+    let mut card = panel_card(t, "hover-card", card_w(520.0, cx.window_size().0))
+        .gap(3.0)
+        .card_look(t, Part::Hover, motion::MORPH);
     let doc = drawn(s, "hover", || PopupData {
         title: h.title.clone(),
         text: h.markdown.clone(),
@@ -522,6 +595,8 @@ fn hover(s: &UiState, t: &Theme, h: &HoverCard, cx: &mut Cx<UiState>) -> El {
             .child(keycap(t, "esc")),
     );
     let mut in_code = false;
+    // A long text scrolls where the window has no room for it.
+    let mut says = rows(t.part(Part::Hover).gap.map_or(3.0, f32::from), None);
     for line in h.markdown.lines().take(40) {
         if line.trim_start().starts_with("```") {
             in_code = !in_code;
@@ -532,26 +607,28 @@ fn hover(s: &UiState, t: &Theme, h: &HoverCard, cx: &mut Cx<UiState>) -> El {
         } else {
             TextStyle::new(13.0, 400.0)
         };
-        card = card.child(
+        says = says.child(
             ink.label(
                 text(if line.is_empty() { " " } else { line }),
                 style,
                 if in_code { t.code_fg } else { t.text },
             )
-            .wrap(),
+            .wrap()
+            .shrink_by(0.0),
         );
     }
-    at_caret(s, card, "overlay-hover", cx, 84.0)
+    at_caret(s, bounded(card.child(says)), "overlay-hover", cx, 84.0)
 }
 
 fn completion(s: &UiState, t: &Theme, c: &CompletionOverlay, cx: &mut Cx<UiState>) -> El {
-    let mut card = panel_card(t, "completion-card", 420.0)
+    let window = cx.window_size();
+    let card = panel_card(t, "completion-card", card_w(420.0, window.0))
         .gap(1.0)
         .padding(5.0)
         .card_look(t, Part::Completion, motion::MORPH);
-    let rows = window_of(c.rows.len(), c.selected, VISIBLE_ROWS);
+    let shown = window_of(c.rows.len(), c.selected, VISIBLE_ROWS);
     let doc = drawn(s, "completion", || {
-        page(rows.clone(), c.rows.len(), c.selected, |i| PopupItem {
+        page(shown.clone(), c.rows.len(), c.selected, |i| PopupItem {
             label: c.rows[i].label.clone(),
             detail: c.rows[i].detail.clone(),
             kind: c.rows[i].kind.to_lowercase(),
@@ -560,17 +637,17 @@ fn completion(s: &UiState, t: &Theme, c: &CompletionOverlay, cx: &mut Cx<UiState
     });
     if let Some(doc) = doc {
         let tall = VISIBLE_ROWS as f32 * 27.0;
-        let card = card.child(document(s, t, "completion", rows.start, &doc, tall));
+        let card = card.child(document(s, t, "completion", shown.start, &doc, tall));
         return at_caret(s, card, "overlay-completion", cx, 120.0);
     }
-    let shown = visible_rows(t, Part::CompletionRow, cx.window_size().1);
-    let rows = window_of(c.rows.len(), c.selected, shown);
-    for i in rows {
+    let gap = t.part(Part::Completion).gap.map_or(1.0, f32::from);
+    let mut list = rows(gap, Some(format!("completion-row-{}", c.selected)));
+    for i in shown {
         let r = &c.rows[i];
         let sel = i == c.selected;
         let ink = Ink::row(t, Part::Completion, Part::CompletionRow, sel, 12.5);
         let icon = icons::glyph(completion_icon(&r.kind), 13.0, t.keyword);
-        card = card.child(
+        list = list.child(
             list_row(t, format!("completion-row-{i}"), sel, i)
                 .min_h(26.0)
                 .row_look(t, Part::CompletionRow, sel)
@@ -591,7 +668,7 @@ fn completion(s: &UiState, t: &Theme, c: &CompletionOverlay, cx: &mut Cx<UiState
                 ),
         );
     }
-    at_caret(s, card, "overlay-completion", cx, 120.0)
+    at_caret(s, card.child(list), "overlay-completion", cx, 120.0)
 }
 
 /// The icon for an LSP completion kind (`Function`, `Struct`, `Module`, ...).
@@ -620,7 +697,11 @@ fn prompt(s: &UiState, t: &Theme, p: &PromptOverlay, window: (f32, f32)) -> El {
         selected: -1,
         ..PopupData::default()
     });
-    let card = panel_card(t, "prompt-card", 560.0).card_look(t, Part::Prompt, motion::MORPH);
+    let card = panel_card(t, "prompt-card", card_w(560.0, window.0)).card_look(
+        t,
+        Part::Prompt,
+        motion::MORPH,
+    );
     if let Some(doc) = doc {
         let card = card
             .child(field)
@@ -644,7 +725,9 @@ fn prompt(s: &UiState, t: &Theme, p: &PromptOverlay, window: (f32, f32)) -> El {
                 ),
         )
         .child(field);
-    scrim(t, "overlay-prompt", true).pt(84.0).child(card)
+    scrim(t, "overlay-prompt", true)
+        .pt(drop_of(84.0, window.1))
+        .child(card)
 }
 
 /// The tone of a command-palette category pill.
@@ -696,7 +779,7 @@ fn swatch(t: &Theme, color: u32, size: f32) -> El {
 /// The theme picker: a sheet on the right with no scrim, so the editor behind it shows each
 /// theme live. Light / Dark / All pills filter it; themes group by family, and every row
 /// previews three lines of code on the theme's own background.
-fn theme_picker(t: &Theme, p: &ThemePickerOverlay, height: f32) -> El {
+fn theme_picker(t: &Theme, p: &ThemePickerOverlay, (width, height): (f32, f32)) -> El {
     let filter = p.filter;
     let shown: Vec<usize> = (0..p.rows.len()).filter(|&i| p.visible(i)).collect();
     let selected_pos = shown.iter().position(|&i| i == p.selected).unwrap_or(0);
@@ -723,7 +806,7 @@ fn theme_picker(t: &Theme, p: &ThemePickerOverlay, height: f32) -> El {
     let ink = Ink::card(t, Part::Palette, 14.0);
     let mut sheet = col()
         .key("theme-picker-card")
-        .w(THEME_SHEET_W)
+        .w(THEME_SHEET_W.min(width))
         .h_full()
         .px(12.0)
         .py(12.0)
@@ -805,6 +888,10 @@ fn theme_picker(t: &Theme, p: &ThemePickerOverlay, height: f32) -> El {
         }
         count -= 1;
     }
+    let chosen = shown
+        .contains(&p.selected)
+        .then(|| format!("theme-row-{}", p.selected));
+    let mut list = rows(8.0, chosen);
     let mut family = "";
     for pos in window_of(shown.len(), selected_pos, count) {
         let i = shown[pos];
@@ -812,7 +899,7 @@ fn theme_picker(t: &Theme, p: &ThemePickerOverlay, height: f32) -> El {
         let fam = family_of(pos);
         if fam != family {
             family = fam;
-            sheet = sheet.child(
+            list = list.child(
                 text(fam.to_owned())
                     .truncate()
                     .font(TextStyle::new(10.5, 650.0))
@@ -820,9 +907,11 @@ fn theme_picker(t: &Theme, p: &ThemePickerOverlay, height: f32) -> El {
                     .pt(4.0),
             );
         }
-        sheet = sheet.child(theme_row(t, r, i, i == p.selected));
+        list = list.child(theme_row(t, r, i, i == p.selected));
     }
-    sheet = sheet.child(
+    sheet = sheet.children((!shown.is_empty()).then_some(list));
+    // A low window needs the room for the rows.
+    let hint = (height >= 320.0).then(|| {
         text(if p.sandbox {
             "Sandbox · esc return to draft"
         } else {
@@ -830,8 +919,9 @@ fn theme_picker(t: &Theme, p: &ThemePickerOverlay, height: f32) -> El {
         })
         .font(TextStyle::new(10.5, 450.0))
         .color(t.dim)
-        .pt(4.0),
-    );
+        .pt(4.0)
+    });
+    sheet = sheet.children(hint);
     motion::sheet_in(
         row()
             .key("overlay-theme-picker")
@@ -925,9 +1015,9 @@ fn theme_row(t: &Theme, r: &ThemeRow, i: usize, sel: bool) -> El {
     )
 }
 
-fn keymap_picker(t: &Theme, p: &KeymapPickerOverlay) -> El {
+fn keymap_picker(t: &Theme, p: &KeymapPickerOverlay, window: (f32, f32)) -> El {
     let ink = Ink::card(t, Part::Palette, 13.5);
-    let mut card = panel_card(t, "keymap-picker-card", 640.0)
+    let card = bounded(panel_card(t, "keymap-picker-card", card_w(640.0, window.0)))
         .gap(6.0)
         .card_look(t, Part::Palette, motion::MORPH)
         .child(
@@ -960,6 +1050,8 @@ fn keymap_picker(t: &Theme, p: &KeymapPickerOverlay) -> El {
                     ),
                 ),
         );
+    let gap = t.part(Part::Palette).gap.map_or(6.0, f32::from);
+    let mut list = rows(gap, Some(format!("keymap-row-{}", p.selected)));
     for (i, r) in p.rows.iter().enumerate() {
         let sel = i == p.selected;
         let ink = Ink::row(t, Part::Palette, Part::PaletteRow, sel, 13.5);
@@ -1016,7 +1108,7 @@ fn keymap_picker(t: &Theme, p: &KeymapPickerOverlay) -> El {
                 .truncate(),
             )
             .child(chords);
-        card = card.child(
+        list = list.child(
             list_row(t, format!("keymap-row-{i}"), sel, i)
                 .gap(12.0)
                 .row_look(t, Part::PaletteRow, sel)
@@ -1027,8 +1119,9 @@ fn keymap_picker(t: &Theme, p: &KeymapPickerOverlay) -> El {
         );
     }
     scrim(t, "overlay-keymap-picker", true)
-        .pt(110.0)
-        .child(card)
+        .pt(drop_of(110.0, window.1))
+        .pb(FLOOR)
+        .child(card.child(list))
 }
 
 /// The open overlay.
@@ -1040,12 +1133,12 @@ pub(crate) fn render_overlay(
 ) -> El {
     match overlay {
         UiOverlay::Picker(p) => picker(s, t, p, cx.window_size(), s.metrics().features()),
-        UiOverlay::Search(q) => search(t, q, cx.window_size().1),
+        UiOverlay::Search(q) => search(t, q, cx.window_size()),
         UiOverlay::Hover(h) => hover(s, t, h, cx),
         UiOverlay::Completion(c) => completion(s, t, c, cx),
         UiOverlay::Prompt(p) => prompt(s, t, p, cx.window_size()),
-        UiOverlay::ThemePicker(p) => theme_picker(t, p, cx.window_size().1),
-        UiOverlay::KeymapPicker(p) => keymap_picker(t, p),
+        UiOverlay::ThemePicker(p) => theme_picker(t, p, cx.window_size()),
+        UiOverlay::KeymapPicker(p) => keymap_picker(t, p, cx.window_size()),
         UiOverlay::EnvironmentChooser(p) => environment_chooser(t, p, cx.window_size().0),
         UiOverlay::EnvironmentImport(p) => environment_import(t, p, cx.window_size().0),
     }
@@ -1918,6 +2011,12 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme, window: (f32, f32)) -> El {
                 ),
         );
     }
+    let above = Bars::of(t, false).status + 10.0;
+    let most = if grown {
+        (window.1 * 0.7).max(120.0)
+    } else {
+        window.1 - above - FLOOR
+    };
     let sheet = col()
         .key("pending-infobox")
         .w_full()
@@ -1942,23 +2041,17 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme, window: (f32, f32)) -> El {
                     ink.detail(t, more, TextStyle::new(11.0, 450.0), t.dim, false)
                 }))
         }
-        // Large hints that no longer fit the window scroll.
-        None if grown => sheet.max_h((window.1 * 0.7).max(120.0)).child(
+        // Hints that do not fit the window scroll.
+        None => sheet.max_h(most).child(
             reading(0.0)
                 .key("whichkey-hints")
                 .child(grid.shrink_by(0.0)),
         ),
-        None => sheet.child(grid),
     };
     let anchor = motion::morph_in(
         row()
             .key("pending-anchor")
-            .pin(
-                Some(16.0),
-                None,
-                Some(16.0),
-                Some(Bars::of(t, false).status + 10.0),
-            )
+            .pin(Some(16.0), None, Some(16.0), Some(above))
             .justify_center()
             .child(sheet),
     );

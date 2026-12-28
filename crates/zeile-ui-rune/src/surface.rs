@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 
 use rune::tok::TextStyle;
-use rune::{Color, El, PointerPress, Tx, col, el, row, text};
+use rune::{Color, El, PointerPress, ScrollSpec, Tx, col, el, row, text};
 use zeile_core::{BufferKind, PaneId};
 use zeile_protocol::{Face, Part, PopupItem, UiNode};
 
@@ -588,7 +588,8 @@ fn menu_size(t: &Theme, rows: usize) -> (f32, f32) {
     let (card, line) = (t.part(Part::ContextMenu), t.part(Part::ContextMenuRow));
     let or = |set: Option<u16>, built: f32| set.map_or(built, f32::from);
     let gaps = rows.saturating_sub(1) as f32 * or(card.gap, 0.0);
-    let lines = rows as f32 * or(line.height, MENU_ROW_H);
+    let text = t.look(Part::ContextMenuRow, None).fit(0.0) + 2.0 * or(line.border_width, 0.0);
+    let lines = rows as f32 * or(line.height, MENU_ROW_H).max(text);
     (
         or(card.width, MENU_W),
         lines + gaps + or(card.pad_y, MENU_PAD) * 2.0,
@@ -643,9 +644,10 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
         .shadow(12.0, 30.0, t.shadow)
         .on_background_press(|_: &mut UiState| {})
         .dress(t.part(Part::ContextMenu));
-    card = if let Some(doc) = &doc {
-        // How tall the plugin's rows are is known after layout only, so the menu hangs from
-        // the pointer on the side with room and scrolls there.
+    let styled = t.styles.touches(Part::ContextMenu) || t.styles.touches(Part::ContextMenuRow);
+    card = if doc.is_some() || styled {
+        // How tall a plugin's rows and restyled ones are is known after layout only, so the
+        // menu hangs from the pointer on the side with room and scrolls there.
         let (below, above) = (window.1 - menu.y - 6.0, menu.y - 6.0);
         let (card, room) = if size.1 <= below || below >= above {
             (card.absolute(x, menu.y), below)
@@ -653,14 +655,13 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
             let bottom = Some(window.1 - menu.y);
             (card.pin(Some(x), None, None, bottom), above)
         };
-        card.child(document(
-            s,
-            t,
-            "context_menu",
-            0,
-            doc,
-            room - 2.0 * MENU_PAD,
-        ))
+        match &doc {
+            Some(doc) => {
+                let room = room - 2.0 * MENU_PAD;
+                card.child(document(s, t, "context_menu", 0, doc, room))
+            }
+            None => card.max_h(room).scroll(ScrollSpec::default()),
+        }
     } else {
         card.absolute(x, y)
     };
@@ -672,7 +673,8 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
         let mut r = row()
             .key(item_key(SurfaceItem::CONTEXT, item))
             .w_full()
-            .h(MENU_ROW_H)
+            .tall(MENU_ROW_H, &t.look(Part::ContextMenuRow, None))
+            .shrink_by(0.0)
             .px(7.0)
             .gap(7.0)
             .radius(5.0)
@@ -685,7 +687,7 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
         } else {
             r = r
                 .part_tag(Part::ContextMenuRow, None)
-                .dress(t.part(Part::ContextMenuRow));
+                .least(t.part(Part::ContextMenuRow));
         }
         // An entry that cannot run stays grey, whatever the style.
         let label = |e: El| {

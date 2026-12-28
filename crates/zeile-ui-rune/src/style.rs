@@ -599,9 +599,23 @@ pub(crate) trait Dress: Sized {
     /// Apply everything `style` sets for a box. What it leaves alone stays as built. Size,
     /// weight, slant, letter spacing, shape and motion belong to the text or the caret inside.
     fn dress(self, style: &PartStyle) -> Self;
+    /// [`Self::dress`] with the height as the least it takes: larger text and borders make it
+    /// grow.
+    fn least(self, style: &PartStyle) -> Self;
 }
 
 impl Dress for El {
+    fn least(self, style: &PartStyle) -> Self {
+        let e = self.dress(&PartStyle {
+            height: None,
+            ..*style
+        });
+        match style.height {
+            Some(height) => e.min_h(f32::from(height)),
+            None => e,
+        }
+    }
+
     fn dress(mut self, style: &PartStyle) -> Self {
         // The common case, tested first: nobody restyled this part.
         if *style == PartStyle::PLAIN {

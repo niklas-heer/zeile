@@ -384,6 +384,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     show_open_dialog(s, tx);
     changed |= reader::poll(s, tx);
     popup::follow_row(s, tx);
+    overlay::follow_choice(s, tx);
     follow_caret(s, tx);
     sync_pane_scroll(s, tx);
     follow_canvas_selection(s, tx);

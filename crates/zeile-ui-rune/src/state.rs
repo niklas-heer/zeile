@@ -200,6 +200,8 @@ pub struct UiState {
     /// The chosen row of the popup a plugin drew this frame, and the one last scrolled to.
     pub(crate) popup_row: RefCell<Option<String>>,
     pub(crate) followed_popup_row: Option<String>,
+    /// The chosen row of the native list that is open, as last scrolled to.
+    pub(crate) followed_choice: Option<crate::overlay::Choice>,
     /// The version of the host after which a poll last looked for that row.
     pub(crate) popup_look: u64,
     pub(crate) studio_ui: crate::agent_studio::StudioUi,
@@ -274,6 +276,7 @@ impl UiState {
             surface_menu: None,
             popup_row: RefCell::default(),
             followed_popup_row: None,
+            followed_choice: None,
             popup_look: 0,
             inspect: Default::default(),
             guide: Default::default(),
