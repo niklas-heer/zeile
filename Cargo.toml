@@ -72,7 +72,9 @@ tree-sitter-go = "0.25"
 # refined-type proofs. Keep `MORROW_VERSION` in zeile-app's cli.rs in step with this pin.
 morrow = { package = "morrow-lang", version = "=1.5.0", default-features = false, features = ["compiler", "std-core", "std-json", "analysis", "debug", "snapshot", "symbolic"] }
 
-# Anomaly Rune UI (strictly isolated inside zeile-ui-rune and zeile-app)
-rune = { git = "https://github.com/anomalyco/rune", rev = "9b4cae24cd9b2e14cee83f0573d31bd42f5417e1", features = ["tooling"] }
+# Anomaly Rune UI (strictly isolated inside zeile-ui-rune and zeile-app). Without
+# `native-file-dialog` the dialogs of "Open file…" and "Open folder…" only report an error,
+# which headless tests do not notice.
+rune = { git = "https://github.com/anomalyco/rune", rev = "9b4cae24cd9b2e14cee83f0573d31bd42f5417e1", features = ["native-file-dialog", "tooling"] }
 rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "9b4cae24cd9b2e14cee83f0573d31bd42f5417e1" }
 
