@@ -144,7 +144,7 @@ fn follow_caret(s: &UiState, tx: &mut Tx) {
         .and_then(|b| b.text())
         .map_or(0, |t| {
             let sel = active.selections.primary();
-            if ws.mode() == Mode::Insert {
+            if ws.has_bar_caret() {
                 sel.head.0
             } else {
                 sel.cursor(t).0

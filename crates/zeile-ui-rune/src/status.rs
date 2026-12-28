@@ -354,9 +354,8 @@ fn status_right(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     let pane = ws.active_pane();
     if let Some(BufferKind::Text(doc)) = ws.buffer(pane.buffer_id) {
         let txt = doc.text();
-        // In Insert mode the caret is the head (the insertion point), not the block cursor.
         let sel = pane.selections.primary();
-        let cursor = if ws.mode() == Mode::Insert {
+        let cursor = if ws.has_bar_caret() {
             sel.head
         } else {
             sel.cursor(txt)

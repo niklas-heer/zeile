@@ -3760,6 +3760,13 @@ impl Workspace {
         self.keymap.preset().default_mode()
     }
 
+    /// Whether the caret stands between characters, at a selection's head, and does not cover
+    /// one: in Insert mode, and always in keymap homes that rest there.
+    #[must_use]
+    pub fn has_bar_caret(&self) -> bool {
+        self.mode == Mode::Insert || self.emacs_region()
+    }
+
     /// Installs a new keymap (for example a different preset with the user's
     /// overrides applied) and drops pending keys. When the preset changes, it
     /// also moves to the new home's resting mode (unless a prompt is open)

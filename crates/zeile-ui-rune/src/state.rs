@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rune::Live;
-use zeile_core::{BufferId, BufferKind, LanguageId, Mode, PaneId, ProjectionKind, Revision};
+use zeile_core::{BufferId, BufferKind, LanguageId, PaneId, ProjectionKind, Revision};
 use zeile_display::{
     BufferDecorations, ParsedMarkdown, ParsedOrg, Projection, ProjectionOptions, RowSpec,
     parse_markdown_document, parse_org_document,
@@ -495,10 +495,7 @@ impl UiState {
         let active = pane_id == ws.active_pane_id();
         let ime = if active { ws.ime_preedit() } else { None };
         let options = ProjectionOptions {
-            // Editors that always type keep the bar at the end of a selection.
-            insert_mode: active
-                && (ws.mode() == Mode::Insert
-                    || (ws.mode() == Mode::Select && ws.resting_mode() == Mode::Insert)),
+            insert_mode: active && ws.has_bar_caret(),
             char_width_px: self.metrics().char_w,
             markdown: (!active && pane.projection == ProjectionKind::MarkdownRich).then_some(
                 zeile_display::MarkdownOptions {
@@ -713,7 +710,7 @@ impl UiState {
         entry.rows.clear();
         let computed = self.with_projection(pane, |p| {
             let ws = self.host.workspace();
-            let insert = pane == ws.active_pane_id() && ws.mode() == Mode::Insert;
+            let insert = pane == ws.active_pane_id() && ws.has_bar_caret();
             let active_row = ws.pane(pane).and_then(|pn| {
                 let text = ws.buffer(pn.buffer_id)?.text()?;
                 let sel = pn.selections.primary();
