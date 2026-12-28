@@ -1384,6 +1384,10 @@ impl Controller {
                 path.as_deref().and_then(|p| self.languages.grammar(p)),
             );
         } else if changed {
+            // The answers of the workers replace these, but may take a while.
+            if let Some(deco) = self.decorations.get_mut(&id) {
+                deco.follow(&edits);
+            }
             self.hub.syntax_edit(id, revision, edits, &text);
         }
         if changed || reopened {

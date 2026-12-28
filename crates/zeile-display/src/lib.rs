@@ -20,6 +20,7 @@
 //! - [`themes`]: the built-in palette catalog and WCAG contrast helpers.
 #![forbid(unsafe_code)]
 
+mod decorations;
 pub mod diff;
 pub mod heights;
 pub mod links;
