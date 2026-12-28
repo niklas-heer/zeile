@@ -25,6 +25,8 @@ You can now [restyle every part of the window](styling.md), and plugins can [cha
 
 `Ctrl+Alt+Escape` now also switches off the styles, keys, command changes and popups of installed plugins. It also ends a plugin mode and a typing filter. A second press brings everything back except those two. Before, it only paused live changes, and a second press did nothing.
 
+Programs that talk to a live session as in 1.8 need no change. For the new style rules, `null` for one property takes back that property. A rule with only a part and a state takes back everything the session set there.
+
 ## Moving from 1.7
 
 Copying, cutting and deleting now put the text on the clipboard you share with your other apps, in every keymap. `y`, `d` and `x` in Helix and Neovim do this too, and `p` pastes what another app copied. So if you delete text in Zeile, it replaces what you copied before.

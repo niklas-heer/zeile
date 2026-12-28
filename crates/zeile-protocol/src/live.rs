@@ -207,7 +207,9 @@ pub enum LiveRequest {
         #[serde(default)]
         settings: BTreeMap<String, Value>,
         /// Folded into what this session already styled ([`crate::StyleSheet::patch`]): an
-        /// empty token value and a rule without properties take back what they name.
+        /// empty token value and a rule without properties take back what they name, and
+        /// `clear` in a rule takes back single properties: `{"part": "status", "clear":
+        /// ["height"]}`.
         #[serde(default, skip_serializing_if = "crate::StyleSheet::is_empty")]
         sheet: crate::StyleSheet,
     },
@@ -497,6 +499,23 @@ mod tests {
         let text = serde_json::to_string(&call).unwrap();
         assert!(!text.contains('\n'));
         assert_eq!(serde_json::from_str::<LiveCall>(&text).unwrap(), call);
+    }
+
+    #[test]
+    fn a_style_of_an_older_client_is_read_as_before() {
+        let read = |line: &str| match serde_json::from_str::<LiveCall>(line).unwrap().request {
+            LiveRequest::Style { settings, sheet } => (settings, sheet),
+            other => panic!("{other:?}"),
+        };
+        // As Zeile 1.8 sends it.
+        let (settings, sheet) =
+            read(r#"{"id":1,"op":"style","settings":{"font_size":16,"theme":null}}"#);
+        assert_eq!((settings.len(), sheet.is_empty()), (2, true));
+        // A rule without `clear` still takes back the whole part, and one with it does not.
+        let (_, sheet) = read(
+            r#"{"id":1,"op":"style","sheet":{"rules":[{"part":"status"},{"part":"tabs","clear":["height"]}]}}"#,
+        );
+        assert!(sheet.rules[0].is_empty() && !sheet.rules[1].is_empty());
     }
 
     #[test]

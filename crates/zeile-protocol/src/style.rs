@@ -178,6 +178,10 @@ pub struct StyleRule {
     pub shape: String,
     /// How long the part takes to move or change, in milliseconds. `0` jumps.
     pub motion_ms: i64,
+    /// Only in a patch: [`Prop`] ids that [`StyleSheet::patch`] takes back from the rule it
+    /// finds. A sheet that styles something never has any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clear: Vec<String>,
 }
 
 record_codec!(
@@ -204,7 +208,8 @@ record_codec!(
         17 => spacing,
         18 => shape,
         19 => motion_ms,
-    ]
+    ],
+    not in Morrow: [clear]
 );
 
 impl Default for StyleRule {
@@ -230,6 +235,7 @@ impl Default for StyleRule {
             spacing: -1,
             shape: String::new(),
             motion_ms: -1,
+            clear: Vec::new(),
         }
     }
 }
@@ -810,6 +816,15 @@ fn token_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+fn check_token_name(name: &str) -> Result<(), StyleError> {
+    if token_name(name) {
+        return Ok(());
+    }
+    Err(StyleError(format!(
+        "`{name}` is no token name; use lowercase letters, digits and `_`"
+    )))
+}
+
 fn color_ref(text: &str) -> Option<ColorRef<'_>> {
     let Some(token) = text.strip_prefix('$') else {
         return Rgba::parse(text).map(ColorRef::Value);
@@ -872,6 +887,7 @@ impl StyleRule {
     /// Set `prop` from text as [`Self::get`] returns it. `None` leaves the property alone
     /// again. Fails when the text is no number for a property that wants one.
     pub fn set(&mut self, prop: Prop, value: Option<&str>) -> Result<(), StyleError> {
+        self.clear.retain(|name| name != prop.id());
         let number = || match value {
             None => Ok(-1),
             Some(text) => text.trim().parse::<i64>().map_err(|_| {
@@ -905,10 +921,18 @@ impl StyleRule {
         Ok(())
     }
 
-    /// Whether the rule changes nothing.
+    /// Make this rule of a patch take `prop` back.
+    pub fn take_back(&mut self, prop: Prop) {
+        // Taking a value away always works.
+        let _ = self.set(prop, None);
+        self.clear.push(prop.id().to_owned());
+    }
+
+    /// Whether the rule only names a part and a state. In a patch that takes back everything
+    /// set there.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        Prop::ALL.iter().all(|p| self.get(*p).is_none())
+        self.clear.is_empty() && Prop::ALL.iter().all(|p| self.get(*p).is_none())
     }
 
     fn target(&self) -> Result<(Part, Option<PartState>), StyleError> {
@@ -935,6 +959,17 @@ impl StyleRule {
     /// Check the names and ranges of one rule.
     pub fn validate(&self) -> Result<(), StyleError> {
         let (part, _) = self.target()?;
+        let missing = |name: &&String| {
+            let prop = Prop::from_id(name);
+            !prop.is_some_and(|prop| part.props().contains(&prop))
+        };
+        if let Some(name) = self.clear.iter().find(missing) {
+            return Err(StyleError(format!(
+                "`{}`: there is no `{name}` to take back; choose from: {}",
+                self.part,
+                list(part.props(), Prop::id)
+            )));
+        }
         for prop in Prop::ALL {
             let (text, number) = (self.text(*prop), self.number(*prop));
             if text.is_empty() && number.is_none() {
@@ -998,19 +1033,32 @@ impl StyleSheet {
             )));
         }
         for (name, value) in &self.tokens {
-            if !token_name(name) {
-                return Err(StyleError(format!(
-                    "`{name}` is no token name; use lowercase letters, digits and `_`"
-                )));
-            }
-            if color_ref(value).is_none() {
-                return Err(StyleError(format!(
-                    "token `{name}` is `{value}`; write #RRGGBB, #RRGGBBAA, $token or $token/40"
-                )));
-            }
-            self.follow(name)?;
+            self.check_token(name, value)?;
         }
         self.rules.iter().try_for_each(StyleRule::validate)
+    }
+
+    /// As [`Self::validate`], for a sheet meant for [`Self::patch`]. What it takes back counts
+    /// too: a name that cannot exist is a mistake there as well.
+    pub fn validate_patch(&self) -> Result<(), StyleError> {
+        for (name, value) in &self.tokens {
+            if value.is_empty() {
+                check_token_name(name)?;
+            } else {
+                self.check_token(name, value)?;
+            }
+        }
+        self.rules.iter().try_for_each(StyleRule::validate)
+    }
+
+    fn check_token(&self, name: &str, value: &str) -> Result<(), StyleError> {
+        check_token_name(name)?;
+        if color_ref(value).is_none() {
+            return Err(StyleError(format!(
+                "token `{name}` is `{value}`; write #RRGGBB, #RRGGBBAA, $token or $token/40"
+            )));
+        }
+        self.follow(name)
     }
 
     /// Fails when `name` leads back to itself.
@@ -1029,7 +1077,8 @@ impl StyleSheet {
 
     /// Fold `patch` in: tokens and rules replace those with the same name, part and state
     /// property by property. An empty token value and a rule without properties remove what
-    /// they name.
+    /// they name, and [`StyleRule::clear`] removes single properties before the rule sets its
+    /// own.
     pub fn patch(&mut self, patch: &Self) {
         for (name, value) in &patch.tokens {
             if value.is_empty() {
@@ -1042,10 +1091,25 @@ impl StyleSheet {
             let same = |r: &StyleRule| r.part == rule.part && r.state == rule.state;
             if rule.is_empty() {
                 self.rules.retain(|r| !same(r));
-            } else if let Some(held) = self.rules.iter_mut().rev().find(|r| same(r)) {
+                continue;
+            }
+            let taken_back = rule.clear.iter().filter_map(|name| Prop::from_id(name));
+            for prop in taken_back {
+                for held in self.rules.iter_mut().filter(|r| same(r)) {
+                    // Taking a value away always works.
+                    let _ = held.set(prop, None);
+                }
+            }
+            if let Some(held) = self.rules.iter_mut().rev().find(|r| same(r)) {
                 held.absorb(rule);
             } else {
-                self.rules.push(rule.clone());
+                self.rules.push(StyleRule {
+                    clear: Vec::new(),
+                    ..rule.clone()
+                });
+            }
+            if !rule.clear.is_empty() {
+                self.rules.retain(|r| !same(r) || !r.is_empty());
             }
         }
     }
@@ -1506,6 +1570,86 @@ mod tests {
         assert_eq!(sheet.rules[0].shape, "bar");
         sheet.patch(&patch(rule("editor.caret", "insert")));
         assert!(sheet.is_empty());
+    }
+
+    #[test]
+    fn a_patch_takes_single_properties_back() {
+        let status = |set: &[(Prop, &str)], back: &[Prop]| {
+            let mut rule = rule("status", "");
+            for (prop, value) in set {
+                rule.set(*prop, Some(value)).unwrap();
+            }
+            for prop in back {
+                rule.take_back(*prop);
+            }
+            assert_eq!(rule.validate(), Ok(()));
+            StyleSheet {
+                rules: vec![rule],
+                ..StyleSheet::default()
+            }
+        };
+        let set = |set| status(set, &[]);
+        let mut sheet = set(&[(Prop::Height, "30"), (Prop::Gap, "4")]);
+        // As a config may have it: a second rule for the same part.
+        sheet
+            .rules
+            .push(set(&[(Prop::Height, "32")]).rules.remove(0));
+        sheet.patch(&status(&[(Prop::Bg, "#112233")], &[Prop::Height]));
+        let mut left = set(&[(Prop::Gap, "4")]);
+        left.rules
+            .push(set(&[(Prop::Bg, "#112233")]).rules.remove(0));
+        let mut kept = StyleSheet::default();
+        for part in [&left, &sheet] {
+            kept.patch(part);
+        }
+        assert_eq!(
+            kept.rules,
+            set(&[(Prop::Gap, "4"), (Prop::Bg, "#112233")]).rules
+        );
+
+        // The last one takes the rule along, and one that is not there changes nothing.
+        sheet.patch(&status(&[], &[Prop::Gap, Prop::Bg]));
+        assert!(sheet.is_empty(), "{sheet:?}");
+        sheet.patch(&status(&[], &[Prop::Gap]));
+        assert!(sheet.is_empty(), "{sheet:?}");
+        sheet.patch(&status(&[(Prop::Gap, "5")], &[Prop::Height]));
+        assert_eq!(sheet, set(&[(Prop::Gap, "5")]), "no trace of what went");
+        // Whatever was said last about a property counts.
+        let mut rule = rule("status", "");
+        rule.take_back(Prop::Gap);
+        rule.set(Prop::Gap, Some("6")).unwrap();
+        assert!(rule.clear.is_empty());
+    }
+
+    #[test]
+    fn what_a_patch_takes_back_is_checked_and_travels() {
+        let mut patch = StyleSheet {
+            rules: vec![rule("syntax.type", "")],
+            ..StyleSheet::default()
+        };
+        patch.rules[0].take_back(Prop::Fg);
+        let line = serde_json::to_string(&patch).unwrap();
+        assert!(line.contains(r#""clear":["fg"]"#), "{line}");
+        assert_eq!(serde_json::from_str::<StyleSheet>(&line).unwrap(), patch);
+        let plain = serde_json::to_string(&rule("status", "")).unwrap();
+        assert!(!plain.contains("clear"), "{plain}");
+
+        patch.tokens.insert("brand".into(), String::new());
+        assert_eq!(patch.validate_patch(), Ok(()));
+        for name in ["height", "colour"] {
+            patch.rules[0].clear = vec![name.to_owned()];
+            let error = patch.validate_patch().unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("fg, bg"), "{error}");
+        }
+        for value in ["", "#ff8800"] {
+            let tokens = [("bad-name".to_owned(), value.to_owned())].into();
+            let patch = StyleSheet {
+                tokens,
+                ..StyleSheet::default()
+            };
+            let error = patch.validate_patch().unwrap_err().to_string();
+            assert!(error.contains("`bad-name` is no token name"), "{error}");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ zeile live style editor.caret:insert shape=bar width=3
 zeile live style '$accent' '#ff8800'
 ```
 
-Zeile asks you before the first change. Undo a change with **Undo** in the bar at the bottom. **Keep** writes your changes to `config.mr`.
+Zeile asks you before the first change. Take back one property with `null`, as in `zeile live style editor.caret:insert width=null`. Undo a change with **Undo** in the bar at the bottom. **Keep** writes your changes to `config.mr`.
 
 ## Write it in config.mr
 

@@ -64,7 +64,8 @@ Commands:
   remove NAME                        take a module away
   style SETTING VALUE                change a setting for this session, `null` restores it
   style PART[:STATE] PROPERTY=VALUE...
-                                     restyle a part: style editor.caret:insert shape=bar width=3
+                                     restyle a part: style editor.caret:insert shape=bar width=3;
+                                     `width=null` takes one property back, `null` alone all
   style '$NAME' COLOUR               change a colour everywhere: style '$accent' '#ff8800'
   bind KEY COMMAND                   give a key another meaning for this session, such as
                                      bind insert:C-j move_down; `null` gives it back

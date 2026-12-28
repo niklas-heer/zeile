@@ -306,7 +306,7 @@ zeile live style status height=30 'bg=$accent/20'
 zeile live style '$accent' '#ff8800'
 ```
 
-The part comes first, with a state behind the colon if you want only that one. `$accent` is the accent colour of your theme, and `$accent/20` is the same at 20 % opacity. `null` takes a part or a colour back: `zeile live style status null`. `zeile live api style` lists every part with its states and what you can change, and `zeile live look` shows what this client restyled. If one part of a request is wrong, nothing changes and the answer says what to fix.
+The part comes first, with a state behind the colon if you want only that one. `$accent` is the accent colour of your theme, and `$accent/20` is the same at 20 % opacity. `null` takes something back: one property with `zeile live style status height=null`, everything you set for a part with `zeile live style status null`, or a colour with `zeile live style '$accent' null`. What you take back looks as it did without your change. `zeile live api style` lists every part with its states and what you can change, and `zeile live look` shows what this client restyled. If one part of a request is wrong, nothing changes and the answer says what to fix.
 
 Styles stack. The theme comes first, then `config.mr`, then plugins as `config.mr` lists them, then live sessions in the order they changed the look, then what you change yourself in the [Style view](inspect.md#change-how-a-part-looks). The later one wins. A rule for a state, such as `editor.caret:insert`, wins over one for the part in general.
 

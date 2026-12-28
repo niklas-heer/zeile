@@ -555,6 +555,10 @@ fn parts_and_colours_are_restyled_and_taken_back() {
     ] {
         assert!(out.contains(line), "{out}");
     }
+    cli(&env, &["style", "status", "height=30", "gap=4"]);
+    cli(&env, &["style", "status", "height=null", "bg=null"]);
+    let (_, out, _) = cli(&env, &["status"]);
+    assert!(out.contains("style status gap=4\n"), "{out}");
     cli(&env, &["style", "status", "null"]);
     cli(&env, &["style", "$accent", "null"]);
     let (_, out, _) = cli(&env, &["status"]);

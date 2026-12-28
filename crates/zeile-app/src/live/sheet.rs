@@ -100,12 +100,19 @@ fn with_rule(sheet: &StyleSheet, rule: &StyleRule) -> StyleSheet {
     next
 }
 
+fn sets_nothing(rule: &StyleRule) -> bool {
+    Prop::ALL.iter().all(|prop| rule.get(*prop).is_none())
+}
+
 /// What a patch changed, for the timeline. One thing in full, several by name.
 pub(super) fn note(patch: &StyleSheet) -> Vec<String> {
     if patch.tokens.len() + patch.rules.len() == 1 {
         let taken_back = match (patch.tokens.first_key_value(), patch.rules.first()) {
             (Some((name, value)), _) if value.is_empty() => Some(format!("${name}")),
             (_, Some(rule)) if rule.is_empty() => Some(target_words(rule)),
+            (_, Some(rule)) if sets_nothing(rule) => {
+                Some(format!("{} {}", target_words(rule), rule.clear.join(", ")))
+            }
             _ => None,
         };
         return match taken_back {
@@ -191,10 +198,8 @@ impl Controller {
         let invalid = |e: zeile_protocol::StyleError| {
             LiveError::new(LiveErrorCode::Invalid, format!("Nothing changed: {e}."))
         };
-        // Also those that only take something back, which the patched sheet would not show.
-        for rule in &patch.rules {
-            rule.validate().map_err(invalid)?;
-        }
+        // Also what only takes something back, which the patched sheet would not show.
+        patch.validate_patch().map_err(invalid)?;
         let own = self.live.sessions.get(session);
         let mut next = own.map(|s| s.sheet.clone()).unwrap_or_default();
         next.patch(patch);
@@ -410,6 +415,10 @@ mod tests {
         let one = sheet(&[("status", &[("height", "30")])]);
         assert_eq!(note(&one), ["status height=30"]);
         assert_eq!(note(&sheet(&[("status", &[])])), ["status as before"]);
+        let back = sheet(&[("status", &[("height", "null"), ("gap", "null")])]);
+        assert_eq!(note(&back), ["status height, gap as before"]);
+        let both = sheet(&[("status", &[("height", "null"), ("gap", "4")])]);
+        assert_eq!(note(&both), ["status gap=4 height=null"]);
         let mut token = StyleSheet::default();
         token.tokens.insert("accent".into(), String::new());
         assert_eq!(note(&token), ["$accent as before"]);

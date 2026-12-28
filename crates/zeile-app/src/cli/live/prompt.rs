@@ -41,7 +41,8 @@ Commands:
   :remove NAME                   take a module away
   :style SETTING VALUE           change a setting for this session, `null` restores it
   :style PART[:STATE] PROPERTY=VALUE...   restyle a part, such as
-                                 :style editor.caret:insert shape=bar width=3
+                                 :style editor.caret:insert shape=bar width=3;
+                                 `width=null` takes one property back, `null` alone all
   :style $NAME COLOUR            change a colour everywhere, such as :style $accent #ff8800
   :bind KEY COMMAND              give a key another meaning, `null` gives it back
   :api [WORDS]                   search the plugin interface; without words, the guide

@@ -84,6 +84,10 @@ macro_rules! unit_enum {
 /// Implements [`HostCodec`] for a record whose Rust fields mirror the Morrow fields in order.
 macro_rules! record_codec {
     ($ty:ident, $type_name:expr, [$($idx:literal => $field:ident),+ $(,)?]) => {
+        record_codec!($ty, $type_name, [$($idx => $field),+], not in Morrow: []);
+    };
+    // Fields a Morrow source can neither set nor see.
+    ($ty:ident, $type_name:expr, [$($idx:literal => $field:ident),+ $(,)?], not in Morrow: [$($own:ident),*]) => {
         impl HostCodec for $ty {
             fn to_host_value(&self) -> HostValue {
                 record($type_name, vec![$(self.$field.to_host_value()),+])
@@ -94,6 +98,7 @@ macro_rules! record_codec {
                 let fields = expect_record(value, $type_name, NAMES)?;
                 Ok(Self {
                     $($field: field(fields, NAMES, $idx)?,)+
+                    $($own: Default::default(),)*
                 })
             }
         }
