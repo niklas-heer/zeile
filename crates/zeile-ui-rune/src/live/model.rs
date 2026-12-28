@@ -3,8 +3,8 @@
 //! Nothing here can be reached by a plugin: a plugin's controls send
 //! [`UiCommand::PluginAction`](crate::UiCommand::PluginAction), never a [`LiveCmd`].
 
-use zeile_protocol::StyleRule;
 use zeile_protocol::live::{LiveRect, LiveScope};
+use zeile_protocol::{StyleRule, StyleSheet};
 
 /// How a change and a question about a session's keys are named: this, and the session. No
 /// plugin has such a name.
@@ -256,13 +256,63 @@ pub struct LiveModuleLayout {
 }
 
 /// What the person changes in the style inspector. Each rule is everything they set for its
-/// part and state, and takes the place of what they set there before.
+/// part and state, and takes the place of what they set there before. [`Self::apply`] says
+/// what that makes of their sheet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StyleEdit {
     /// Show it without making it a change. `None` takes the preview back.
     Preview(Option<StyleRule>),
     /// Make it one change in the timeline. A rule without properties takes theirs away.
     Set(StyleRule),
+    /// The same two for a named colour. An empty value takes theirs away.
+    PreviewToken {
+        name: String,
+        value: String,
+    },
+    SetToken {
+        name: String,
+        value: String,
+    },
+}
+
+impl StyleEdit {
+    /// The person's own `sheet` with this edit in it.
+    #[must_use]
+    pub fn apply(&self, sheet: &StyleSheet) -> StyleSheet {
+        let mut next = sheet.clone();
+        match self {
+            Self::Preview(None) => {}
+            Self::Preview(Some(rule)) | Self::Set(rule) => {
+                next.rules
+                    .retain(|r| r.part != rule.part || r.state != rule.state);
+                if !rule.is_empty() {
+                    next.rules.push(rule.clone());
+                }
+            }
+            Self::PreviewToken { .. } | Self::SetToken { .. } => next.patch(&self.patch()),
+        }
+        next
+    }
+
+    /// What the edit is about, as a sheet that only holds that.
+    #[must_use]
+    pub fn patch(&self) -> StyleSheet {
+        let mut patch = StyleSheet::default();
+        match self {
+            Self::Preview(rule) => patch.rules.extend(rule.clone()),
+            Self::Set(rule) => patch.rules.push(rule.clone()),
+            Self::PreviewToken { name, value } | Self::SetToken { name, value } => {
+                patch.tokens.insert(name.clone(), value.clone());
+            }
+        }
+        patch
+    }
+
+    /// Whether it is a change, and not something to look at for a moment.
+    #[must_use]
+    pub const fn commits(&self) -> bool {
+        matches!(self, Self::Set(_) | Self::SetToken { .. })
+    }
 }
 
 /// What the person does with live sessions.

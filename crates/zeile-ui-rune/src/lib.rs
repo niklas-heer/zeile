@@ -331,7 +331,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     changed |= shortcuts::poll(s, tx);
     changed |= pointer::tick(s, now, tx);
     changed |= live::poll(s, now, tx);
-    changed |= inspect::poll(s);
+    changed |= inspect::poll(s, tx);
     if s.host.agent_studio().is_some_and(|v| {
         v.working()
             && v.thread

@@ -15,6 +15,7 @@ use zeile_protocol::{
 };
 
 use crate::host::StyleStack;
+use crate::parts::{PartMark, PartTag};
 use crate::theme::{Theme, ThemePalette, lin, mix};
 
 /// `color` for Rune.
@@ -77,6 +78,29 @@ fn recolored(base: &ThemePalette, tokens: &TokenTable) -> ThemePalette {
     palette
 }
 
+/// Every colour a rule can name, with what the layers make of it. For the inspector: it is
+/// worked out anew each time, while drawing reads the finished [`Theme`].
+pub(crate) struct Colours {
+    tokens: TokenTable,
+    palette: ThemePalette,
+}
+
+impl Colours {
+    pub(crate) fn of(base: &ThemePalette, stack: StyleStack<'_>) -> Self {
+        let layers: Vec<&StyleSheet> = stack.layers.iter().map(|l| &*l.sheet).collect();
+        let original = |name: &str| base.token(name).map(Rgba::from_rgb);
+        let (tokens, _) = TokenTable::resolve(&layers, &original);
+        let palette = recolored(base, &tokens);
+        Self { tokens, palette }
+    }
+
+    /// The colour a rule gets for `$name`.
+    pub(crate) fn get(&self, name: &str) -> Option<Rgba> {
+        let held = self.tokens.get(name);
+        held.or_else(|| self.palette.token(name).map(Rgba::from_rgb))
+    }
+}
+
 impl Theme {
     /// The style of `part` at rest.
     pub(crate) fn part(&self, part: Part) -> &PartStyle {
@@ -95,10 +119,17 @@ impl Theme {
 
     /// Everything a control needs to wear the style of `part`, in `state` or at rest.
     pub(crate) fn look(&self, part: Part, state: Option<PartState>) -> Look {
+        let mark = Some(PartMark { part, state });
         if !self.styles.touches(part) {
-            return Look::PLAIN;
+            return Look {
+                mark,
+                ..Look::PLAIN
+            };
         }
-        self.look_as(part, *self.styles.get(part, state))
+        Look {
+            mark,
+            ..self.look_as(part, *self.styles.get(part, state))
+        }
     }
 
     /// [`Self::look`] of something that is chosen while `on`.
@@ -122,12 +153,20 @@ impl Theme {
     /// The look of the chosen `part` in a window without the keyboard: what its `inactive`
     /// rules say, over its `selected` look.
     pub(crate) fn look_away(&self, part: Part) -> Look {
+        let state = Some(PartState::Inactive);
+        let mark = Some(PartMark { part, state });
         if !self.styles.touches(part) {
-            return Look::PLAIN;
+            return Look {
+                mark,
+                ..Look::PLAIN
+            };
         }
         let selected = self.part_in(part, PartState::Selected);
         let away = self.part_in(part, PartState::Inactive);
-        self.look_as(part, over(selected, self.part(part), away))
+        Look {
+            mark,
+            ..self.look_as(part, over(selected, self.part(part), away))
+        }
     }
 
     fn look_as(&self, part: Part, now: PartStyle) -> Look {
@@ -136,6 +175,7 @@ impl Theme {
         let hover = over(self.part_in(part, PartState::Hover), rest, &now);
         Look {
             touched: true,
+            mark: None,
             now,
             hover,
             press: over(&hover, rest, self.part_in(part, PartState::Pressed)),
@@ -268,6 +308,8 @@ fn over(under: &PartStyle, rest: &PartStyle, top: &PartStyle) -> PartStyle {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Look {
     touched: bool,
+    /// What wears it, for the inspector.
+    mark: Option<PartMark>,
     now: PartStyle,
     hover: PartStyle,
     press: PartStyle,
@@ -280,6 +322,7 @@ pub(crate) struct Look {
 impl Look {
     const PLAIN: Self = Self {
         touched: false,
+        mark: None,
         now: PartStyle::PLAIN,
         hover: PartStyle::PLAIN,
         press: PartStyle::PLAIN,
@@ -364,7 +407,10 @@ pub(crate) trait Wear: Sized {
 }
 
 impl Wear for El {
-    fn wear(self, look: &Look) -> Self {
+    fn wear(mut self, look: &Look) -> Self {
+        if let Some(mark) = look.mark {
+            self = self.part_tag(mark.part, mark.state);
+        }
         if !look.touched {
             return self;
         }

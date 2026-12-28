@@ -76,6 +76,8 @@ pub struct SimpleHost {
     pane_replacement: Option<String>,
     live: Option<LiveUi>,
     style: Vec<StyleLayer>,
+    /// What the person restyled, without a preview.
+    person_style: StyleSheet,
     style_rev: u64,
     live_ask: bool,
     paste_request: Option<PasteRequest>,
@@ -131,18 +133,17 @@ impl SimpleHost {
         self.version += 1;
     }
 
-    /// Draws what the inspector asks for: the latest rule alone is the person's layer.
+    /// Draws what the inspector asks for, as the person's layer on top.
     fn edit_style(&mut self, edit: &StyleEdit) {
+        let shown = edit.apply(&self.person_style);
+        if edit.commits() {
+            self.person_style = shown.clone();
+        }
         self.style.retain(|l| !l.owner.is_person());
-        if let StyleEdit::Preview(Some(rule)) | StyleEdit::Set(rule) = edit
-            && !rule.is_empty()
-        {
+        if !shown.is_empty() {
             self.style.push(StyleLayer {
                 owner: StyleOwner::Live(StyleOwner::PERSON.to_owned()),
-                sheet: std::sync::Arc::new(StyleSheet {
-                    rules: vec![rule.clone()],
-                    ..StyleSheet::default()
-                }),
+                sheet: std::sync::Arc::new(shown),
             });
         }
         self.style_rev += 1;

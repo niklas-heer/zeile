@@ -411,3 +411,81 @@ fn what_cannot_be_taken_back_is_refused() {
     let e = w.style(&mut agent, json!({"font_sise": 20})).unwrap_err();
     assert!(e.message.contains("`font_size`"), "{}", e.message);
 }
+
+#[test]
+fn the_person_changes_a_colour_undoes_it_and_keeps_it() {
+    let mut w = Window::open("live-sheet-token");
+    let set = |name: &str, value: &str| {
+        edit(StyleEdit::SetToken {
+            name: name.into(),
+            value: value.into(),
+        })
+    };
+    let preview = |value: &str| {
+        edit(StyleEdit::PreviewToken {
+            name: "accent".into(),
+            value: value.into(),
+        })
+    };
+    for value in ["#110000", "#220000"] {
+        w.press(preview(value));
+        assert_eq!(w.top(), [format!("$accent {value}")]);
+    }
+    assert!(w.ui().changes.is_empty(), "a drag is no change yet");
+    w.press(edit(StyleEdit::Preview(None)));
+    assert!(w.layers().is_empty());
+
+    // Colours and rules share one timeline.
+    w.press(set("accent", "#ff8800"));
+    w.press(edit(StyleEdit::Set(rule("status", "", "bg=$accent"))));
+    w.press(set("brand", "$accent/40"));
+    let notes: Vec<String> = w.ui().changes.iter().map(|c| c.note.clone()).collect();
+    assert_eq!(
+        notes,
+        ["$accent #ff8800", "status bg=$accent", "$brand $accent/40"]
+    );
+    assert!(w.ui().changes.iter().all(|c| c.yours));
+    w.press(set("accent", ""));
+    assert_eq!(w.top(), ["$brand $accent/40", "status bg=$accent"]);
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(
+        w.top(),
+        ["$accent #ff8800", "$brand $accent/40", "status bg=$accent"]
+    );
+    // One that leads back to itself, or that a rule still needs, is refused as a whole.
+    let shown = w.top();
+    w.press(set("brand", "$brand/40"));
+    w.press(edit(StyleEdit::Set(rule("toolbar", "", "bg=$brand"))));
+    w.press(set("brand", ""));
+    assert_eq!(w.ui().changes.len(), 4);
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(w.top(), shown);
+
+    w.press(preview("#330000"));
+    w.press(keep_look());
+    assert_eq!(w.layers(), [(StyleOwner::Config, shown.clone())]);
+    assert!(w.config_text().contains(r##""accent": "#ff8800""##));
+    w.c.reload_config();
+    w.frame();
+    assert_eq!(w.layers(), [(StyleOwner::Config, shown)]);
+}
+
+#[test]
+fn a_kept_colour_replaces_the_one_in_the_config() {
+    let mut w = Window::open("live-sheet-token-again");
+    let set = |value: &str| {
+        edit(StyleEdit::SetToken {
+            name: "accent".into(),
+            value: value.into(),
+        })
+    };
+    for value in ["#ff8800", "#0088ff"] {
+        w.press(set(value));
+        w.press(keep_look());
+        assert_eq!(
+            w.layers(),
+            [(StyleOwner::Config, vec![format!("$accent {value}")])]
+        );
+    }
+    assert!(!w.config_text().contains("ff8800"));
+}
