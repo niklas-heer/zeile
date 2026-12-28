@@ -1894,7 +1894,7 @@ fn the_styling_and_override_guides_compile_and_are_valid() {
     compile_module(theme, false).expect("the documented theme compiles");
 
     let overrides = doc_examples(include_str!("../../../docs/overrides.md"));
-    assert_eq!(overrides.len(), 3);
+    assert_eq!(overrides.len(), 4);
     for source in &overrides {
         compile_module(source, false).unwrap_or_else(|e| panic!("{e}\n{source}"));
     }

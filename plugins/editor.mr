@@ -378,9 +378,10 @@ pub enum AdviceKind {
 }
 
 /// Run `action` of this plugin around the built-in `command`, named as in
-/// `keybindings`. The action's text_arg is the command and its int_arg the count. With
-/// `Instead`, call `call_original()` to run the built-in command as well. When the
-/// action fails or takes too long, its changes are dropped and the built-in command runs.
+/// `keybindings`. The action's text_arg is the command. Its int_arg is always 1: Zeile has
+/// no repeat counts. With `Instead`, call `call_original()` to run the built-in command as
+/// well, once your action has returned. When the action fails or takes too long, its changes
+/// are dropped and the built-in command runs.
 pub record Advice {
     command: String,
     kind: AdviceKind = AdviceKind::Before,
@@ -1716,7 +1717,9 @@ pub extern fn fetch_https(id: String, url: String) -> Bool
 // Command overrides (capability: AdviseCommands)
 // ---------------------------------------------------------------------------------------
 
-/// Run the built-in command this action stands in for, once, after this run's own changes.
+/// Run the built-in command this action stands in for, once, after your function returned
+/// and its own changes are made. So this run never sees what the command does. Put work that
+/// comes after it into an `Advice` with `AdviceKind::After`.
 /// Only an `Advice` action with `AdviceKind::Instead` may call it. Anywhere else, and the
 /// second time, it answers `false` and does nothing.
 pub extern fn call_original() -> Bool

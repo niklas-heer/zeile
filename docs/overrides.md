@@ -46,7 +46,42 @@ pub pure fn extensions() -> editor.Extensions {
 | `After` | The command runs, then your action. |
 | `Instead` | Only your action runs. Call `editor.call_original()` in it to run the command as well. |
 
-`update` gets the action. Its `text_arg` is the name of the command.
+`update` gets the action. Its `text_arg` is the name of the command. Its `int_arg` is always 1, because Zeile has no repeat counts.
+
+`zeile live api bind WORD` searches the commands. The list says which ones are sealed. You cannot change those or take their keys.
+
+`editor.call_original()` does not run the command at that point. Zeile runs it once your function has returned. So the rest of your function still sees the text as it was. Put work that comes after the command into an `After` action:
+
+```morrow
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(advice: [
+        editor.Advice(command: "delete_line", kind: editor.AdviceKind::Instead, action: "delete"),
+        editor.Advice(command: "delete_line", kind: editor.AdviceKind::After, action: "deleted"),
+    ])
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.call_original, editor.line_count, editor.set_status,
+] {
+    let lines = editor.line_count().to_string()
+    match ev {
+        editor.Event::Action(a) => if a.name == "delete" {
+            // The line is still there, also after this call.
+            let _ = editor.call_original()
+            editor.StateEnvelope(json: lines)
+        } else if a.name == "deleted" {
+            // Now it is gone.
+            let _ = editor.set_status(state.json + " lines before, " + lines + " after")
+            state
+        } else {
+            state
+        },
+        _ => state,
+    }
+}
+```
+
+An `After` action also runs when an `Instead` action did not run the command.
 
 It makes no difference how the command was started: by a key, from the palette, from a menu or with `:`. Together with your changes it is one undo step.
 
