@@ -34,7 +34,7 @@ pub(crate) fn toast_stack(s: &UiState, t: &Theme, lift: f32, last: Option<El>) -
         } else {
             toast_card(s, t, i, toast)
         };
-        stack = stack.child(card);
+        stack = stack.children(real_name(s, i, toast)).child(card);
     }
     stack = stack.children(last);
     Some(
@@ -93,6 +93,23 @@ fn toast_card(s: &UiState, t: &Theme, i: usize, toast: &UiToast) -> El {
         return card(t, i).child(body).child(close(t, i));
     }
     native_card(s, t, i, toast)
+}
+
+/// What the button of the toast at `index` really does, or `None` without one.
+pub(crate) fn action_name(s: &UiState, index: usize) -> Option<String> {
+    let toast = s.host.toasts().get(index)?;
+    (!toast.action_cmd.is_empty()).then(|| button_label(toast, &s.host.toast_button(index)))
+}
+
+/// That name, once the person clicked the button a plugin drew. It stands above the notice,
+/// which then stays under the pointer.
+fn real_name(s: &UiState, index: usize, toast: &UiToast) -> Option<El> {
+    let id = s.host.toast_button(index).id;
+    if s.chosen_toast != Some(id) || is_ours(toast) || !s.host.draws_popup("toasts") {
+        return None;
+    }
+    let name = action_name(s, index)?;
+    Some(crate::popup::real_name(s, "toasts", index, id, name).w(TOAST_W))
 }
 
 fn native_card(s: &UiState, t: &Theme, i: usize, toast: &UiToast) -> El {

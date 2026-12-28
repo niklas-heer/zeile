@@ -32,6 +32,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.prune();
     s.panel_inputs.begin_frame();
     s.popup_row.replace(None);
+    crate::popup::begin_frame(s);
     s.focus_zones.borrow_mut().clear();
     s.refresh_metrics();
     crate::live::keep_focus(s, cx);

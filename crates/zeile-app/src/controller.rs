@@ -3291,6 +3291,7 @@ impl Controller {
             }
             UiCommand::PluginAction { plugin, action } => self.plugin_action(&plugin, action),
             UiCommand::OverlayPick(i) => self.overlay_pick(i),
+            UiCommand::OverlaySelect(i) => self.overlay_select(i),
             UiCommand::FilterThemes(f) => self.filter_themes(f),
             UiCommand::OverlayClose => self.close_overlay(),
             UiCommand::CapabilityDecision { plugin, approve } => {

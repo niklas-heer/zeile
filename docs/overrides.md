@@ -116,7 +116,11 @@ editor.EditorConfig(replacements: ["completion": "my_popups", "which_key": "my_p
 
 You can replace `completion`, `hover`, `which_key`, `command_palette`, `command_line`, `prompt`, `context_menu` and `toasts`.
 
-The function is `pure`: it gets the visible rows and nothing else about your editor. Zeile keeps the keyboard, the text field, the filter and what a choice does. In the command palette it also shows the real name and shortcut of the selected command. If the function fails or takes longer than 1 ms, you see the built-in popup.
+The function is `pure`: it gets the visible rows and nothing else about your editor. Zeile keeps the keyboard, the text field, the filter and what a choice does. In the command palette it also shows the real name and shortcut of the selected command.
+
+A row you draw may say anything, so the first click on it runs nothing. In the palette, the context menu and on a notice, Zeile then shows what the row really does, and the next click runs it. A double click counts as one click. A row of the completion list needs only one click, because it only inserts text.
+
+If the function fails or takes longer than 1 ms, you see the built-in popup.
 
 Zeile draws some notices itself, in the plain theme: those with a button that can lose work, such as **Discard changes to notes.md**, and those with a button for a command that [cannot be taken](#what-cannot-be-taken).
 

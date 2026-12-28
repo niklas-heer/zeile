@@ -593,6 +593,8 @@ pub enum UiCommand {
     },
     /// Choose the overlay row at `index`.
     OverlayPick(usize),
+    /// Move the selection of the overlay to the row at `index`, without choosing it.
+    OverlaySelect(usize),
     FilterThemes(ThemeFilter),
     OverlayClose,
     /// Approve or deny a pending plugin.

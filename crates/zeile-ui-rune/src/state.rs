@@ -196,6 +196,13 @@ pub struct UiState {
     /// The chosen row of the popup a plugin drew this frame, and the one last scrolled to.
     pub(crate) popup_row: RefCell<Option<String>>,
     pub(crate) followed_popup_row: Option<String>,
+    /// The rows of plugins' popups that Zeile shows by their real name, now and in the frame
+    /// before.
+    pub(crate) named_rows: RefCell<[Vec<crate::popup::Named>; 2]>,
+    /// The row the person clicked in the palette of a plugin, whose page stays where it is.
+    pub(crate) popup_page: Option<crate::popup::Page>,
+    /// The notice of a plugin whose button the person clicked once.
+    pub(crate) chosen_toast: Option<u64>,
     /// The version of the host after which a poll last looked for that row.
     pub(crate) popup_look: u64,
     pub(crate) studio_ui: crate::agent_studio::StudioUi,
@@ -268,6 +275,9 @@ impl UiState {
             surface_menu: None,
             popup_row: RefCell::default(),
             followed_popup_row: None,
+            named_rows: RefCell::default(),
+            popup_page: None,
+            chosen_toast: None,
             popup_look: 0,
             inspect: Default::default(),
             guide: Default::default(),

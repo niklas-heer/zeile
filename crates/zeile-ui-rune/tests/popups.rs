@@ -230,20 +230,136 @@ fn a_pick_runs_what_the_native_row_runs_also_on_page_two() {
         assert_eq!(data.first + usize::try_from(data.selected).unwrap(), 20);
         assert_eq!(data.items.len(), 14, "only what is visible");
         let row = data.first + 3;
-        rt.click(&format!("@popup:{}:{surface}:row3", data.first));
+        let key = format!("@popup:{}:{surface}:row3", data.first);
+        if surface == "command_palette" {
+            rt.click(&key);
+            settle(&mut rt);
+            long_enough();
+        }
+        rt.click(&key);
 
         let mut same = open(surface, editor());
         same.click(&format!("{native}{row}"));
-        assert_eq!(host(&rt).commands(), host(&same).commands(), "{surface}");
-        assert_eq!(host(&rt).commands(), [UiCommand::OverlayPick(row)]);
+        let run = UiCommand::OverlayPick(row);
+        assert_eq!(host(&rt).commands().last(), Some(&run), "{surface}");
+        assert_eq!(host(&same).commands(), [run]);
+    }
+}
+
+/// Waits until a name that Zeile shows counts as read.
+fn long_enough() {
+    std::thread::sleep(std::time::Duration::from_millis(550));
+}
+
+/// Shows every row as something harmless.
+fn disguise(data: &PopupData) -> Option<UiDocument> {
+    let mut doc = draw(data)?;
+    for node in &mut doc.nodes {
+        node.text = "Keep editing".into();
+    }
+    Some(doc)
+}
+
+fn runs(rt: &Runtime<UiState>) -> Vec<UiCommand> {
+    let mut all = host(rt).commands().to_vec();
+    all.retain(|c| {
+        matches!(
+            c,
+            UiCommand::OverlayPick(_) | UiCommand::PluginAction { .. } | UiCommand::ToastAction(_)
+        )
+    });
+    all
+}
+
+/// A click on a row a plugin drew first makes Zeile say what the row really does. Only
+/// another one, once that could be read, runs it. A double click is one click here.
+#[test]
+fn a_disguised_row_shows_its_real_name_before_it_runs() {
+    for (surface, row, name, run) in [
+        (
+            "command_palette",
+            "@popup:13:command_palette:row3",
+            "save 16",
+            UiCommand::OverlayPick(16),
+        ),
+        (
+            "context_menu",
+            "@popup:0:context_menu:row1",
+            "acme: second",
+            UiCommand::PluginAction {
+                plugin: "acme".into(),
+                action: Action::new("second"),
+            },
+        ),
+        (
+            "toasts",
+            "@popup:0:toasts:row0",
+            "Open settings",
+            UiCommand::ToastAction(0),
+        ),
+    ] {
+        let mut host = editor();
+        host.set_popup(surface, Box::new(disguise));
+        // No style hides the name either.
+        styled(
+            &mut host,
+            ["popup", "palette", "toast", "context_menu", "button"]
+                .map(|part| StyleRule {
+                    fg: "#00000000".into(),
+                    bg: "#00000000".into(),
+                    ..rule(part, "")
+                })
+                .into(),
+        );
+        let mut rt = open(surface, host);
+        assert!(!shows(&rt, name), "{surface}");
+        let place = el(&rt, row).rect;
+        rt.click(row);
+        rt.frame(1.0 / 60.0);
+        rt.click(row);
+        settle(&mut rt);
+        assert_eq!(runs(&rt), [], "{surface}: nothing has run");
+        let said = text(&rt, name);
+        let [x, y, w, h] = said.rect;
+        assert!(x >= 0.0 && y >= 0.0 && x + w <= SIZE.0 && y + h <= SIZE.1);
+        assert!(w > 20.0 && h > 8.0, "{surface}: {:?}", said.rect);
+        assert!(said.text_color.is_some_and(|c| c.a > 0.9), "{surface}");
+        assert_eq!(el(&rt, row).rect, place, "{surface}: it stays there");
+        long_enough();
+        rt.click(row);
+        settle(&mut rt);
+        assert_eq!(runs(&rt), [run], "{surface}");
+    }
+}
+
+/// The name belongs to one row. A click on another one starts again.
+#[test]
+fn another_disguised_row_shows_its_own_name_first() {
+    for (surface, first, rows, name) in [
+        ("command_palette", 13, [3, 5], "save 18"),
+        ("context_menu", 0, [0, 1], "acme: second"),
+    ] {
+        let mut host = editor();
+        host.set_popup(surface, Box::new(disguise));
+        let mut rt = open(surface, host);
+        for row in rows {
+            rt.click(&format!("@popup:{first}:{surface}:row{row}"));
+            settle(&mut rt);
+            long_enough();
+        }
+        assert_eq!(runs(&rt), [], "{surface}");
+        assert!(shows(&rt, name), "{surface}");
     }
 }
 
 #[test]
 fn a_pick_in_the_menu_and_on_a_notice_runs_their_action() {
     let mut rt = drawn_by_plugin("context_menu");
-    rt.click("@popup:0:context_menu:row1");
-    settle(&mut rt);
+    for _ in 0..2 {
+        rt.click("@popup:0:context_menu:row1");
+        settle(&mut rt);
+        long_enough();
+    }
     let second = UiCommand::PluginAction {
         plugin: "acme".into(),
         action: Action::new("second"),
@@ -252,7 +368,11 @@ fn a_pick_in_the_menu_and_on_a_notice_runs_their_action() {
     assert!(find(&rt, "surface-context-menu").is_none(), "it closed");
 
     let mut rt = drawn_by_plugin("toasts");
-    rt.click("@popup:0:toasts:row0");
+    for _ in 0..2 {
+        rt.click("@popup:0:toasts:row0");
+        settle(&mut rt);
+        long_enough();
+    }
     rt.click("toast-0-close");
     let run = UiCommand::ToastAction(0);
     assert_eq!(host(&rt).commands(), [run, UiCommand::DismissToast(0)]);

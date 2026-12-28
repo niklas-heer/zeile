@@ -2248,6 +2248,15 @@ impl Controller {
 
     // ----- picking -------------------------------------------------------------------
 
+    /// Moves the selection to overlay row `index`, as the arrow keys do.
+    pub(crate) fn overlay_select(&mut self, index: usize) {
+        if let Some(state) = self.overlay.as_mut() {
+            state.select(index);
+            self.update_preview();
+            self.bump();
+        }
+    }
+
     /// Activates overlay row `index` and closes the overlay.
     pub(crate) fn overlay_pick(&mut self, index: usize) {
         let Some(state) = self.overlay.take() else {

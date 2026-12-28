@@ -1093,6 +1093,13 @@ impl EditorHost for SimpleHost {
                 }
             }
             UiCommand::OverlayClose | UiCommand::OverlayPick(_) => self.overlay = None,
+            UiCommand::OverlaySelect(i) => {
+                if let Some(UiOverlay::Picker(p)) = &mut self.overlay
+                    && i < p.rows.len()
+                {
+                    p.selected = i;
+                }
+            }
             UiCommand::EnvironmentSelect(i) => {
                 if let Some(UiOverlay::EnvironmentChooser(chooser)) = &mut self.overlay
                     && i < chooser.rows.len()

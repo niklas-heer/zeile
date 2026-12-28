@@ -510,6 +510,8 @@ mod tests {
             "{shown:?}"
         );
         assert!(!host(&mut rt).zen_mode);
+        // By now its real name was there to read.
+        std::thread::sleep(std::time::Duration::from_millis(550));
         rt.click("@popup:0:command_palette:r0");
         frames(&mut rt, 5);
         assert!(host(&mut rt).zen_mode, "the first row is the zen command");
