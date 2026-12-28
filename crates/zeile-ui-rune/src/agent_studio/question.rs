@@ -5,13 +5,15 @@
 //! approve a command that Zeile does not show, so [`approve`] looks at the window first: all of
 //! the command was in sight for this question, and nothing lies over it or over the button.
 
+use std::mem::{Discriminant, discriminant};
 use std::time::{Duration, Instant};
 
 use rune::tok::TextStyle;
 use rune::{Cx, El, ScrollSpec, Tx, WakeKey, col, el, row, text};
+use zeile_protocol::UiToast;
 
 use super::{AgentApprovalView, AgentStudioCmd, AgentStudioView, StudioUi};
-use crate::host::UiCommand;
+use crate::host::{UiCommand, UiOverlay};
 use crate::sight::{self, Spot};
 use crate::state::UiState;
 use crate::theme::Theme;
@@ -31,8 +33,8 @@ const LEAST_W: f32 = 420.0;
 const INSET: f32 = 12.0;
 /// How much of what was read stays in sight when the key goes on through a long command.
 const OVERLAP: f32 = 18.0;
-/// A notice that goes is drawn a little longer, where no look at the window finds it. Styles
-/// can make that last 0.6 s.
+/// What goes is drawn a little longer, where no look at the window finds it. Styles can make
+/// that last 0.6 s.
 const LEAVING: Duration = Duration::from_millis(1500);
 /// How often a window at rest looks whether more of the command came into sight.
 const LOOK: Duration = Duration::from_millis(100);
@@ -57,9 +59,50 @@ pub(crate) struct Question {
     read: f32,
     /// The window was drawn again after the end was reached, without the hint.
     told: bool,
-    /// How many notices there are, and when one went.
-    notices: usize,
+    /// What there is that can lie over it, and when some of that went.
+    over: Over,
     left: Option<Instant>,
+}
+
+/// Everything besides the studio that the window draws while that is open.
+#[derive(Default)]
+struct Over {
+    /// What the window shows while the studio is closed.
+    editor: bool,
+    notices: Vec<UiToast>,
+    overlay: Option<Discriminant<UiOverlay>>,
+    command_line: bool,
+    questions: [bool; 3],
+}
+
+impl Over {
+    /// Goes on to what there is now. Returns whether something is gone.
+    fn follow(&mut self, s: &UiState) -> bool {
+        let notices = s.host.toasts();
+        let now = Self {
+            editor: s.host.agent_studio().is_none(),
+            notices: Vec::new(),
+            overlay: s.host.overlay().map(discriminant),
+            command_line: s.host.workspace().command_line().is_some(),
+            questions: [
+                s.host.capability_prompt().is_some(),
+                s.host.quit_confirm().is_some(),
+                s.live.is_asking(),
+            ],
+        };
+        let went = self.editor && !now.editor
+            || self.notices.len() > notices.len()
+            || self.notices.iter().any(|n| !notices.contains(n))
+            || self.overlay.is_some() && self.overlay != now.overlay
+            || self.command_line && !now.command_line
+            || (0..3).any(|i| self.questions[i] && !now.questions[i]);
+        let mut old = std::mem::replace(self, now).notices;
+        if old != notices {
+            old = notices.to_vec();
+        }
+        self.notices = old;
+        went
+    }
 }
 
 impl Question {
@@ -104,25 +147,29 @@ fn place_key(question: &AgentApprovalView) -> String {
 /// message field.
 pub(crate) fn watch(s: &UiState, cx: &Cx<UiState>) {
     let mut state = s.studio_ui.question.borrow_mut();
+    if state.over.follow(s) {
+        state.left = Some(Instant::now());
+    }
     let Some((v, (thread, question))) = s.host.agent_studio().and_then(|v| Some((v, asked(v)?)))
     else {
-        *state = Question::default();
+        if state.about.is_some() {
+            *state = Question {
+                over: std::mem::take(&mut state.over),
+                left: state.left,
+                ..Question::default()
+            };
+        }
         return;
     };
     let same = state.about.as_ref();
     if !same.is_some_and(|(id, about)| id == thread && about == question) {
         *state = Question {
             about: Some((thread.to_owned(), question.clone())),
-            notices: state.notices,
+            over: std::mem::take(&mut state.over),
             left: state.left,
             ..Question::default()
         };
     }
-    let notices = s.host.toasts().len();
-    if notices < state.notices {
-        state.left = Some(Instant::now());
-    }
-    state.notices = notices;
     let command = cx.window_layout(COMMAND);
     // In a place of another width the lines are others.
     let size = |rect: Option<[f32; 4]>| rect.map(|[.., w, h]| (w, h));

@@ -10,8 +10,8 @@ use zeile_protocol::{StyleRule, StyleSheet, UiToast};
 use zeile_ui_rune::{
     AgentApprovalView, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadState,
     ConflictBanner, GitPromptKind, GitPromptState, GitWorkbenchView, LaunchSpec, LiveChangeState,
-    LiveChangeView, LiveClientView, LiveCmd, LiveUi, SimpleHost, StyleLayer, StyleOwner, UiCommand,
-    UiState,
+    LiveChangeView, LiveClientView, LiveCmd, LiveUi, PickerKind, PickerOverlay, PickerRow,
+    SimpleHost, StyleLayer, StyleOwner, UiCommand, UiOverlay, UiState,
 };
 
 const WINDOW: (f32, f32) = (1280.0, 800.0);
@@ -247,6 +247,47 @@ fn a_notice_over_the_button_alone_holds_the_answer_back() {
     assert!(approved(&rt));
 }
 
+fn palette() -> UiOverlay {
+    let row = PickerRow {
+        label: "Save".into(),
+        ..PickerRow::default()
+    };
+    UiOverlay::Picker(PickerOverlay {
+        kind: PickerKind::Commands,
+        title: "Commands".into(),
+        query: String::new(),
+        rows: vec![row; 12],
+        selected: 0,
+        status: String::new(),
+        preview: None,
+    })
+}
+
+/// What closes is still drawn for a moment, and no look at the window finds it there.
+#[test]
+fn a_palette_that_fades_out_over_the_question_holds_the_answer_back() {
+    for what in ["over the studio", "before the studio opens"] {
+        let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+        if what == "over the studio" {
+            host.set_agent_studio(Some(studio()));
+        }
+        host.set_overlay(Some(palette()));
+        let mut rt = open(host, vec![], (750.0, 500.0));
+        let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+        host.set_overlay(None);
+        host.set_agent_studio(Some(studio()));
+        rt.invalidate();
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        alt_a(&mut rt);
+        assert!(!approved(&rt), "{what}: the palette is still drawn");
+        assert_readable(&rt, (750.0, 500.0), what);
+        alt_a(&mut rt);
+        assert!(approved(&rt), "{what}");
+    }
+}
+
 /// The words of the agent cannot push the command away.
 #[test]
 fn a_long_summary_leaves_the_command_in_sight() {
@@ -436,23 +477,6 @@ const CASES: [Case; 3] = [
     ),
 ];
 
-#[test]
-fn no_style_hides_the_choices_of_a_question() {
-    for (what, host, card, _) in CASES {
-        let plain = open(host(), vec![], WINDOW);
-        let expected = words(&plain, card);
-        for sheet in hiding() {
-            let rt = dressed(host(), sheet, WINDOW);
-            let shown = words(&rt, card);
-            assert_eq!(shown.len(), expected.len(), "{what}");
-            for (e, ground) in shown {
-                let seen = contrast(e.text_color.unwrap(), ground);
-                assert!(seen >= 2.5, "{what}: {:?} has contrast {seen}", e.text);
-            }
-        }
-    }
-}
-
 /// Enter throws the changes away, so no notice may lie over what it says yes to.
 #[test]
 fn no_notice_lies_over_the_question_before_a_discard() {
@@ -476,6 +500,23 @@ fn no_notice_lies_over_the_question_before_a_discard() {
             let top = rt.elements_at(x + w * dx, y + h * dy);
             let top = top.first().map(|e| e.path()).unwrap_or_default();
             assert!(top.contains("git-prompt"), "{size:?}: under {top}");
+        }
+    }
+}
+
+#[test]
+fn no_style_hides_the_choices_of_a_question() {
+    for (what, host, card, _) in CASES {
+        let plain = open(host(), vec![], WINDOW);
+        let expected = words(&plain, card);
+        for sheet in hiding() {
+            let rt = dressed(host(), sheet, WINDOW);
+            let shown = words(&rt, card);
+            assert_eq!(shown.len(), expected.len(), "{what}");
+            for (e, ground) in shown {
+                let seen = contrast(e.text_color.unwrap(), ground);
+                assert!(seen >= 2.5, "{what}: {:?} has contrast {seen}", e.text);
+            }
         }
     }
 }

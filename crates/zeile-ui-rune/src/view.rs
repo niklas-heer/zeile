@@ -124,11 +124,11 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             }
         }
     }
+    watch_question(s, cx);
     // The Agent Studio, the Git Workbench, and the Config Studio replace the panes and the
     // sidebar while open.
     let mut full_canvas: Option<El> = if let Some(a) = s.host.agent_studio() {
         s.studio_ui.bar_room.set(crate::live::bar_room(s));
-        watch_question(s, cx);
         Some(agent_studio(
             &t,
             &s.plain_theme(),
