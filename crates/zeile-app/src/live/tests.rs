@@ -2146,11 +2146,15 @@ fn keep_writes_a_style_and_respects_a_handwritten_config() {
         .unwrap();
     // Keeping what was built does not touch the config on the side.
     let before = w.files();
-    w.press(LiveCmd::Keep { module: None });
+    w.module(
+        &mut agent,
+        put("side", &tally("Side", 1), None, LivePlace::Right),
+    );
     w.c.live_line("keep");
     assert_eq!(w.files(), before);
     let how = w.c.toasts().last().unwrap().detail.clone();
     assert!(how.contains(":live keep look"), "{how}");
+    w.approve("side");
     w.c.live_line("keep look");
     assert_eq!(w.c.config.config().font_size, 21);
     assert!(w.ui().changes.is_empty());

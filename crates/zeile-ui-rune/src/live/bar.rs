@@ -9,9 +9,7 @@ use rune::tok::TextStyle;
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
 
 use super::place::{Anchor, Place, floating};
-use super::{
-    LIVE_KEYS, LiveChangeState, LiveChangeView, LiveCmd, LiveUi, grant, mark, plain, send,
-};
+use super::{LiveChangeState, LiveChangeView, LiveCmd, LiveUi, grant, mark, plain, send};
 use crate::icons;
 use crate::motion;
 use crate::state::UiState;
@@ -199,11 +197,10 @@ fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> E
         fit.status_w += 110.0;
     }
     // With modules to keep, the look has its own button on its change.
-    let modules = live.changes.iter().any(keepable);
-    let look = live.changes.iter().any(is_look);
+    let keep = live.to_keep();
     let now = Slots {
         undo: !live.changes.is_empty() && !live.paused,
-        keep: (modules || look || live.changes.iter().any(is_bound)) && !live.paused,
+        keep: keep.is_some() && !live.paused,
     };
     let held = s.live.still.hold(cx, width, now);
     let slots = held.map_or(now, |h| h.slots);
@@ -325,23 +322,20 @@ fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> E
             t,
             &fit,
             Button {
-                help: if modules {
-                    "Install what was built, so it stays"
-                } else if look {
-                    "Write the look to config.mr, so it stays"
-                } else {
-                    "Write the keys to config.mr, so they stay"
+                help: match &keep {
+                    Some(LiveCmd::Keep { module: None }) => "Install what was built, so it stays",
+                    Some(LiveCmd::Keep { module: Some(what) }) if what.is_empty() => {
+                        "Write the look to config.mr, so it stays"
+                    }
+                    _ => "Write the keys to config.mr, so they stay",
                 },
                 on: now.keep,
                 ..Button::new("keep", "check", "Keep")
             },
             move |s, _| {
-                let module = match (modules, look) {
-                    (true, _) => None,
-                    (false, true) => Some(String::new()),
-                    (false, false) => Some(LIVE_KEYS.to_owned()),
-                };
-                send(s, LiveCmd::Keep { module });
+                if let Some(keep) = &keep {
+                    send(s, keep.clone());
+                }
             },
         ));
     }

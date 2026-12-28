@@ -993,3 +993,33 @@ fn keep_leaves_text_alone_that_reads_like_the_module() {
     assert_eq!(w.bound("C-y").as_deref(), Some("insert_text:live_binder"));
     assert_eq!(w.bound("C-t").as_deref(), Some("open_plugin_buffer:binder"));
 }
+
+#[test]
+fn the_line_keeps_what_the_button_keeps() {
+    let mut w = Window::open("keys-keep-line");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.c.live_line("keep");
+    assert!(w.c.toasts().is_empty(), "there is nothing to keep");
+
+    // The look first, as with the button, and the keys are named.
+    w.style(&mut agent, json!({"font_size": 21})).unwrap();
+    w.binds(&mut agent, &[("C-y", Some("toggle_zen_mode"))]);
+    w.c.live_line("keep");
+    assert_eq!(w.c.config.config().font_size, 21);
+    let said: Vec<_> = w.c.toasts().iter().map(|t| t.title.clone()).collect();
+    assert_eq!(said, ["Kept the look", "The keys are not kept"]);
+    assert!(!w.config().contains("toggle_zen_mode"));
+
+    // Then only keys are left.
+    w.c.live_line("keep");
+    let config = w.config();
+    assert!(config.contains(r#""C-y": "toggle_zen_mode""#), "{config}");
+    assert_eq!(w.c.toasts().last().unwrap().title, "Kept the keys");
+    assert!(w.status(&mut agent).keys.is_empty());
+
+    // Nothing is written while it is paused, as the button is off then.
+    w.style(&mut agent, json!({"font_size": 23})).unwrap();
+    w.press(LiveCmd::Pause);
+    w.c.live_line("keep");
+    assert_eq!(w.c.config.config().font_size, 21);
+}

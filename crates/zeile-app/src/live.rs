@@ -1849,12 +1849,22 @@ impl Controller {
                 module: Some(LIVE_KEYS.to_owned()),
             }),
             "keep" => {
-                self.live_command(LiveCmd::Keep { module: None });
-                if self.has_live_keys() {
+                // The same as the button, for what there is by now.
+                self.publish_live();
+                let keep = self.live.ui.as_ref().and_then(|ui| ui.to_keep());
+                let kept = |what: &str| {
+                    matches!(&keep, Some(LiveCmd::Keep { module: Some(kept) }) if kept == what)
+                };
+                let (look, keys) = (kept(""), kept(LIVE_KEYS));
+                if keep.is_none() && self.plugins.live_modules().is_empty() {
+                    self.status(Severity::Info, "No live change to keep");
+                }
+                self.live_command(keep.unwrap_or(LiveCmd::Keep { module: None }));
+                if !keys && self.has_live_keys() {
                     let how = "Type :live keep keys to write them to config.mr.";
                     self.toast("info", "The keys are not kept", how);
                 }
-                if !self.live_style().is_empty() || !self.live_sheet().is_empty() {
+                if !look && !(self.live_style().is_empty() && self.live_sheet().is_empty()) {
                     let how = "Type :live keep look to write it to config.mr.";
                     self.toast("info", "The look is not kept", how);
                 }
