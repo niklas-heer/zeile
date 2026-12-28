@@ -610,6 +610,9 @@ pub enum Reach<'a> {
     View(&'a str),
     /// It runs an action of the plugin with this name.
     Action(&'a str),
+    /// It works on the text in front through an action of the plugin with this name, or of
+    /// whichever one knows its language.
+    TextBy(Option<&'a str>),
     /// It switches on keys of the plugin with this name for the text in front.
     Keys(&'a str),
     /// It runs an action of whichever plugin is in front.
@@ -1486,18 +1489,17 @@ impl CommandId {
             | Self::Hover
             | Self::TriggerCompletion
             | Self::RenameSymbol
-            | Self::FormatBuffer
             | Self::NextDiagnostic
             | Self::PrevDiagnostic
             | Self::CheckPlugin
             | Self::TestPlugin
             | Self::FollowLink
             | Self::ToggleFoldAtCursor
-            | Self::CycleGlobalFolds
-            | Self::OrgCycleTodo
-            | Self::OrgToggleCheckbox
-            | Self::OrgPromote
-            | Self::OrgDemote => Reach::Text,
+            | Self::CycleGlobalFolds => Reach::Text,
+            Self::FormatBuffer => Reach::TextBy(None),
+            Self::OrgCycleTodo | Self::OrgToggleCheckbox | Self::OrgPromote | Self::OrgDemote => {
+                Reach::TextBy(Some("org_mode"))
+            }
             Self::NormalMode
             | Self::CommandMode
             | Self::SaveAll
@@ -6476,7 +6478,7 @@ mod tests {
         let board = |c: &CommandId| match c.reach() {
             Reach::View(p) | Reach::Keys(p) | Reach::Action(p) => p.starts_with("board"),
             Reach::Front => true,
-            Reach::Window | Reach::Text => false,
+            Reach::Window | Reach::Text | Reach::TextBy(_) => false,
         };
         assert_eq!(forms.iter().filter(|c| board(c)).count(), 6);
     }

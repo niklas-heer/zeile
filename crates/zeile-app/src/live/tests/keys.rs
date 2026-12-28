@@ -1103,9 +1103,14 @@ fn every_command_that_reaches_somebody_elses_action_asks() {
         "backspace",
         "change_zeile",
         "delete_forward",
+        "format_buffer",
         "insert_text:live_binder:mark",
         "normal_mode",
         "open_plugin_manager",
+        "org_cycle_todo",
+        "org_demote",
+        "org_promote",
+        "org_toggle_checkbox",
         "plugin_command:live_binder:mark",
         "plugin_key_action:live_binder:mark",
         "plugin_mode:live_binder",
@@ -1142,6 +1147,19 @@ fn every_command_that_reaches_somebody_elses_action_asks() {
     let lines = w.c.capability_prompt().unwrap().lines.join("\n");
     assert!(
         lines.contains("`plugin_key_action:noop`, which does what Enter does"),
+        "{lines}"
+    );
+    w.say_no();
+    w.frame();
+    w.c.live.denied_at = None;
+
+    // The formatter is one of a plugin too, and it may write files.
+    let status = w.binds(&mut two, &[("C-t", Some("format_buffer"))]);
+    assert_eq!(status.keys_waiting.len(), 1, "{status:?}");
+    w.enter();
+    let lines = w.c.capability_prompt().unwrap().lines.join("\n");
+    assert!(
+        lines.contains("runs the formatter of any plugin"),
         "{lines}"
     );
 }

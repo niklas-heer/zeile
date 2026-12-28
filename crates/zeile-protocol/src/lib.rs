@@ -90,8 +90,8 @@ pub use modules::{
 };
 pub use overrides::{
     Advice, AdviceKind, FRONT_COMMAND, INPUT_POPUPS, LOSES_WORK, LOSING_COMMANDS, MAX_POPUP_ITEMS,
-    POPUP_DISMISS, POPUP_EXPORT, POPUP_PICK, POPUP_SURFACES, PopupData, PopupItem, RUNS_FRONT,
-    describe_declared, popup_reach, reach_key, split_layer_key, validate_popup,
+    POPUP_DISMISS, POPUP_EXPORT, POPUP_PICK, POPUP_SURFACES, PopupData, PopupItem, RUNS_FORMATTER,
+    RUNS_FRONT, describe_declared, popup_reach, reach_key, split_layer_key, validate_popup,
 };
 pub use settings::{
     MAX_FONT_FAMILY_CHARS, MAX_THEME_NAME_CHARS, SETTINGS_CATALOG, SOURCE_ONLY_FIELDS,

@@ -19,7 +19,7 @@ use zeile_core::{
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::live::{LiveAnswer, LiveError, LiveErrorCode, live_plugin_name};
 use zeile_protocol::overrides::{MAX_LAYER_KEY_BYTES, MAX_LAYER_KEYS};
-use zeile_protocol::{CapabilityKind, CapabilitySummary, LOSES_WORK, RUNS_FRONT};
+use zeile_protocol::{CapabilityKind, CapabilitySummary, LOSES_WORK, RUNS_FORMATTER, RUNS_FRONT};
 use zeile_ui_rune::{CapabilityAsk, LIVE_KEYS, LiveChangeState, LivePulseTarget};
 
 use super::work::bare;
@@ -166,6 +166,7 @@ pub(super) fn spoken_loss(lost: &Displaced) -> String {
     let loses = match &lost.now {
         Some(now) if now.can_lose_work() => LOSES_WORK,
         Some(now) if now.reach() == Reach::Front => RUNS_FRONT,
+        Some(now) if now.reach() == Reach::TextBy(None) => RUNS_FORMATTER,
         _ => "",
     };
     let now = lost.now.as_ref().map(CommandId::name);
@@ -292,9 +293,11 @@ impl Controller {
     /// module of the same session made. It has permissions of its own, which `of` may not have.
     pub(crate) fn is_foreign(&self, of: &str, command: &CommandId) -> bool {
         let plugin = match command.reach() {
-            Reach::Action(plugin) | Reach::Keys(plugin) => plugin_name(plugin),
-            // Nobody knows now whose view it will be.
-            Reach::Front => return true,
+            Reach::Action(plugin) | Reach::TextBy(Some(plugin)) | Reach::Keys(plugin) => {
+                plugin_name(plugin)
+            }
+            // Nobody knows now whose view or language it will be.
+            Reach::Front | Reach::TextBy(None) => return true,
             // A view cannot write, and what it shows waits for the person.
             Reach::Window | Reach::Text | Reach::View(_) => return false,
         };

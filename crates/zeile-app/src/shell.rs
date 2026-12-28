@@ -527,7 +527,7 @@ impl Controller {
         let (line, command) = bare_command(cmd);
         if let Some(command) = command {
             return match command.reach() {
-                Reach::Text | Reach::Keys(_) | Reach::Front => true,
+                Reach::Text | Reach::TextBy(_) | Reach::Keys(_) | Reach::Front => true,
                 Reach::Window | Reach::View(_) => false,
                 Reach::Action(plugin) => self.action_works_on_text(plugin),
             };

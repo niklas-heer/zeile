@@ -130,6 +130,9 @@ pub const LOSES_WORK: &str = ", which throws unsaved changes away";
 pub const FRONT_COMMAND: &str = "plugin_key_action:";
 /// What a question adds to its name, which would say nothing or something wrong.
 pub const RUNS_FRONT: &str = ", which does what Enter does in the view of any plugin";
+/// The command that formats the text in front, and what a question adds to its name.
+pub const FORMAT_COMMAND: &str = "format_buffer";
+pub const RUNS_FORMATTER: &str = ", which runs the formatter of any plugin for the language";
 const ADVICE: &str = "advice:";
 const POPUP: &str = "popup:";
 
@@ -185,6 +188,8 @@ pub fn describe_declared(name: &str) -> Option<String> {
                     LOSES_WORK
                 } else if command.starts_with(FRONT_COMMAND) {
                     RUNS_FRONT
+                } else if command == FORMAT_COMMAND {
+                    RUNS_FORMATTER
                 } else {
                     ""
                 };
