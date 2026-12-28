@@ -184,6 +184,7 @@ impl KeyInput {
         match self.key {
             LogicalKey::Enter => Some(CommandId::InsertNewline),
             LogicalKey::Backspace => Some(CommandId::Backspace),
+            LogicalKey::Delete => Some(CommandId::DeleteForward),
             _ => None,
         }
     }
@@ -4212,7 +4213,7 @@ impl Workspace {
             RunBy::Binding => self.execute_command(command.clone()),
             RunBy::Region => {
                 let deleted = self.replace_region();
-                if deleted && command == CommandId::Backspace {
+                if deleted && matches!(command, CommandId::Backspace | CommandId::DeleteForward) {
                     self.last_was_kill = false;
                     self.finish_command();
                     CommandOutcome::Handled
@@ -4316,7 +4317,7 @@ impl Workspace {
     }
 
     /// The edit an unbound key makes on an active Emacs region: typing,
-    /// Enter, and Backspace replace the region and return to typing.
+    /// Enter, Backspace, and Delete replace the region and return to typing.
     fn region_key_command(&self, k: KeyInput) -> Option<CommandId> {
         self.emacs_region().then(|| k.region_edit())?
     }
