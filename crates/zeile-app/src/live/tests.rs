@@ -25,6 +25,7 @@ use crate::controller::{Controller, ControllerOptions};
 mod edit;
 mod held;
 mod kept;
+mod keys;
 mod popup;
 mod sheet;
 

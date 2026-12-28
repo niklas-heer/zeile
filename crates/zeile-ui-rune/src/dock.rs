@@ -400,7 +400,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
     )
     .chrome(crate::WINDOW_CHROME)
     .on_key_capture(|s, ev, tx| {
-        if crate::live::way_out(s, ev) {
+        if crate::live::way_out(s, ev, tx) {
             return true;
         }
         if !window_enabled(s) {

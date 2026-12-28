@@ -144,11 +144,14 @@ impl Controller {
             sheet: &self.config.config().style,
             version: Some((self.config.generation(), 0)),
         });
-        // The way out takes back everything but the person's own files.
-        if !self.live_paused() {
+        // The way out takes back everything but the person's own files. A pause of live
+        // sessions alone leaves what installed plugins look like.
+        if !self.suspended() {
+            let live = !self.live_paused();
             let mut running: Vec<_> = self
                 .plugins
                 .active_plugins()
+                .filter(|p| live || p.live().is_none())
                 .filter_map(|p| Some((p, &p.module.as_ref()?.extensions.style)))
                 .filter(|(_, sheet)| !sheet.is_empty())
                 .collect();
@@ -158,7 +161,8 @@ impl Controller {
                 sheet,
                 version: Some((p.version().loaded(), p.version().generation())),
             }));
-            found.extend(self.live_sheets().map(|(owner, sheet)| Source {
+            let sheets = live.then(|| self.live_sheets()).into_iter().flatten();
+            found.extend(sheets.map(|(owner, sheet)| Source {
                 owner,
                 sheet,
                 version: None,

@@ -6,6 +6,10 @@
 use zeile_protocol::StyleRule;
 use zeile_protocol::live::{LiveRect, LiveScope};
 
+/// How a change and a question about a session's keys are named: this, and the session. No
+/// plugin has such a name.
+pub const LIVE_KEYS: &str = "keys:";
+
 /// Live sessions as the window shows them. A host that offers live sessions always returns
 /// one, also while nobody is connected: the Ask field and the way out work from the start.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -124,7 +128,8 @@ pub struct LiveNeed {
 pub struct LiveChangeView {
     /// Grows with every change.
     pub id: u64,
-    /// The plugin name of the module (`live_timer`), or empty for a style change.
+    /// The plugin name of the module (`live_timer`), empty for a style change, or
+    /// [`LIVE_KEYS`] and the session for a change of keys.
     pub module: String,
     pub client: String,
     /// One line, such as `Bigger timer digits`.
@@ -133,6 +138,20 @@ pub struct LiveChangeView {
     pub state: LiveChangeState,
     /// The person wrote it.
     pub yours: bool,
+}
+
+impl LiveChangeView {
+    /// It bound keys.
+    #[must_use]
+    pub fn is_keys(&self) -> bool {
+        self.module.starts_with(LIVE_KEYS)
+    }
+
+    /// The plugin name of the module it changed.
+    #[must_use]
+    pub fn of_module(&self) -> Option<&str> {
+        (!self.module.is_empty() && !self.is_keys()).then_some(&*self.module)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -276,7 +295,8 @@ pub enum LiveCmd {
     /// decide later. It waits in [`LiveUi::permission`].
     PutAside,
     /// Keep one module, or all of them, by installing it the usual way. An empty name
-    /// keeps the live look instead, by writing it to `config.mr`.
+    /// keeps the live look instead, by writing it to `config.mr`. [`LIVE_KEYS`] does the
+    /// same with the keys, of one session when its name follows.
     Keep {
         module: Option<String>,
     },

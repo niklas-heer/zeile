@@ -4,7 +4,7 @@
 
 use rune::tok::TextStyle;
 use rune::{Color, El, el, row, text};
-use zeile_core::{CommandId, KeyAction, KeymapPreset, Workspace};
+use zeile_core::{CommandId, KeyAction, KeyInput, KeyTrie, KeymapPreset, Workspace};
 
 use crate::host::{ChromeInfo, UiCommand, UiOverlay};
 use crate::icons;
@@ -523,7 +523,9 @@ pub fn hint_keys(ws: &Workspace, cmd: CommandId) -> Option<String> {
     let km = ws.keymap();
     let preset = km.preset();
     // VS Code and Zed people read `Ctrl+Shift+P` (or `⇧⌘P`), not `C-S-p`.
-    if let Some(familiar) = familiar_hint(preset, &cmd, cfg!(target_os = "macos")) {
+    if let Some(familiar) = familiar_hint(preset, &cmd, cfg!(target_os = "macos"))
+        && still_bound(ws, &cmd)
+    {
         return Some(familiar.to_owned());
     }
     let action = KeyAction::Command(cmd);
@@ -562,6 +564,25 @@ pub fn hint_keys(ws: &Workspace, cmd: CommandId) -> Option<String> {
     } else {
         keys
     })
+}
+
+/// Whether the chord of [`familiar_hint`] still runs `cmd`. A config, a plugin or a live
+/// session may have given it another meaning.
+fn still_bound(ws: &Workspace, cmd: &CommandId) -> bool {
+    let km = ws.keymap();
+    let Some(chord) = familiar_hint(km.preset(), cmd, false) else {
+        return false;
+    };
+    // `Ctrl+Shift+P` is `C-S-p` in the notation of keymaps.
+    let chord = chord.to_lowercase();
+    let chord = chord.replace("ctrl+", "C-").replace("shift+", "S-");
+    let Ok(key) = KeyInput::parse(&chord) else {
+        return false;
+    };
+    matches!(
+        km.lookup(ws.resting_mode(), &[key.normalized()]),
+        Some(KeyTrie::Leaf(KeyAction::Command(bound))) if bound == cmd
+    )
 }
 
 /// The shortcut a VS Code or Zed user already knows for `cmd`, written the way those
@@ -613,6 +634,26 @@ mod tests {
         let palette = if mac { "⇧⌘P" } else { "Ctrl+Shift+P" };
         assert_eq!(hint(KeymapPreset::VsCode).as_deref(), Some(palette));
         assert_eq!(hint(KeymapPreset::Zed).as_deref(), Some(palette));
+        // Every one of them is what the home really binds, until someone takes it.
+        for preset in [KeymapPreset::VsCode, KeymapPreset::Zed] {
+            let mut ws = ws_with(preset);
+            for cmd in CommandId::all() {
+                assert_eq!(
+                    super::familiar_hint(preset, cmd, false).is_some(),
+                    super::still_bound(&ws, cmd),
+                    "{preset:?} {cmd:?}"
+                );
+            }
+            let taken = [("insert:C-p".to_owned(), "toggle_terminal".to_owned())];
+            let mut keymap = ws.keymap().clone();
+            keymap.apply_config(&taken.into()).unwrap();
+            ws.set_keymap(keymap);
+            let files = super::hint_keys(&ws, CommandId::OpenFilePicker);
+            assert!(
+                !matches!(files.as_deref(), Some("Ctrl+P" | "⌘P")),
+                "{files:?}"
+            );
+        }
         let f = super::familiar_hint;
         assert_eq!(
             f(KeymapPreset::Zed, &CommandId::OpenFilePicker, true),

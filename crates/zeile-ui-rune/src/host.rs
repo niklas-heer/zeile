@@ -468,6 +468,9 @@ impl SurfaceItem {
 pub enum UiCommand {
     #[cfg(target_os = "macos")]
     CheckUpdates,
+    /// `Ctrl+Alt+Escape`: switch off every style, key, command and popup that plugins and
+    /// live sessions changed, or bring them back.
+    PauseOverrides,
     /// Focus a pane without moving its caret.
     FocusPane(PaneId),
     /// Focus `pane` and put its caret at `offset` (absolute buffer bytes).

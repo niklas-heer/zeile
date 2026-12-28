@@ -1931,10 +1931,18 @@ impl Controller {
                 let (score, matched) = palette_match(query, &label)
                     .map(|(s, r)| (s + 2, r))
                     .or_else(|| palette_match(query, &b.chord).map(|(s, _)| (s + 1, Vec::new())))
-                    .or_else(|| palette_match(query, &b.group).map(|(s, _)| (s, Vec::new())))?;
+                    .or_else(|| palette_match(query, &b.group).map(|(s, _)| (s, Vec::new())))
+                    .or_else(|| {
+                        let owner = palette_match(query, b.owner.as_deref()?);
+                        owner.map(|(s, _)| (s, Vec::new()))
+                    })?;
                 let row = PickerRow {
                     label,
-                    detail: name,
+                    // Whoever took a key has to stand behind it.
+                    detail: match b.owner {
+                        Some(owner) => format!("{name} · {owner}"),
+                        None => name,
+                    },
                     hint: b.chord,
                     category: b.group,
                     matched,

@@ -8,6 +8,7 @@
 //! `Extensions.signals`. Receivers run like hooks, with every write refused, so a signal
 //! can never borrow a receiver's capabilities, emit further signals, or queue work.
 mod filters;
+mod layers;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -20,6 +21,8 @@ use zeile_ui_rune::SurfaceItem;
 
 use crate::controller::Controller;
 use crate::plugins::Reads;
+
+pub(crate) use layers::{Suspension, live_binding};
 
 /// Most plugins one signal is delivered to, in plugin-name order.
 const MAX_SIGNAL_RECEIVERS: usize = 8;
@@ -59,6 +62,8 @@ pub(crate) struct ExtensionState {
     // Captures module swaps and manual actions even if they did not edit a file.
     rendered: BTreeMap<String, (u64, u64)>,
     layer: Option<KeyLayer>,
+    pub(crate) layers: layers::Layers,
+    pub(crate) advice: crate::advice::Advice,
     /// Signals committed runs emitted, delivered after their dispatch chain finished.
     pending_signals: VecDeque<PluginSignal>,
 }

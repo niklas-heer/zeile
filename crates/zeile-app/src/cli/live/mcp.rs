@@ -498,6 +498,12 @@ impl StyleArguments {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindArguments {
+    keys: BTreeMap<String, Option<String>>,
+}
+
 /// Turns a tool call into the request for the editor.
 fn request(tool: &str, arguments: Value) -> Result<LiveRequest, String> {
     fn read<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
@@ -574,6 +580,10 @@ fn request(tool: &str, arguments: Value) -> Result<LiveRequest, String> {
                 settings: style.settings,
                 sheet,
             }
+        }
+        "zeile_bind" => {
+            let BindArguments { keys } = read(arguments)?;
+            LiveRequest::Bind { keys }
         }
         _ => return Err(format!("unknown tool `{tool}`")),
     })
@@ -776,6 +786,26 @@ fn tools() -> Vec<Value> {
                 &[],
             ),
         ),
+        tool(
+            "zeile_bind",
+            "Zeile: bind keys",
+            false,
+            "Give keys another meaning for this session, such as \
+             {\"insert:C-j\": \"move_down\", \"g t\": \"todos:add\"}. The mode is normal, insert \
+             or select. The value is a command of Zeile, or MODULE:COMMAND for one that a \
+             module lists in `commands`. `null` gives the key back. All keys count or none. A \
+             free key works at once. When a key does something already, the person is asked, \
+             and the answer lists it under `keys_waiting`. zeile_api with `bind` and a word \
+             lists commands.",
+            (
+                json!({ "keys": {
+                    "type": "object",
+                    "description": "Keys, with the mode in front, and the command of each.",
+                    "additionalProperties": { "type": ["string", "null"] },
+                } }),
+                &["keys"],
+            ),
+        ),
     ]
 }
 
@@ -786,7 +816,7 @@ mod tests {
     #[test]
     fn tools_are_described_for_agents_that_cut_long_texts() {
         let tools = tools();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();
             let text = tool["description"].as_str().unwrap();

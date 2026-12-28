@@ -66,6 +66,8 @@ Commands:
   style PART[:STATE] PROPERTY=VALUE...
                                      restyle a part: style editor.caret:insert shape=bar width=3
   style '$NAME' COLOUR               change a colour everywhere: style '$accent' '#ff8800'
+  bind KEY COMMAND                   give a key another meaning for this session, such as
+                                     bind insert:C-j move_down; `null` gives it back
   api [WORDS]                        search the plugin interface; without words, the guide
   api style [WORD]                   parts, states and properties that `style` knows
   source NAME                        source of a live module or a built-in tool
@@ -594,6 +596,12 @@ impl Ask {
                 name: module(name)?,
             },
             ["style", setting, rest @ ..] if !rest.is_empty() => style_request(setting, rest)?,
+            ["bind", key, command] => LiveRequest::Bind {
+                keys: BTreeMap::from([(
+                    (*key).to_owned(),
+                    (*command != "null").then(|| (*command).to_owned()),
+                )]),
+            },
             ["api", rest @ ..] => LiveRequest::Api {
                 query: rest.join(" "),
             },
@@ -790,6 +798,17 @@ fn status_text(status: &LiveStatus, paint: Paint) -> String {
     }
     for line in sheet_words(&status.sheet) {
         let _ = writeln!(out, "style {}", plain(&line));
+    }
+    for (key, command) in &status.keys {
+        let _ = writeln!(out, "key {} = {}", plain(key), plain(command));
+    }
+    for (key, command) in &status.keys_waiting {
+        let _ = writeln!(
+            out,
+            "key {} = {} · waits until the person allows it",
+            plain(key),
+            plain(command)
+        );
     }
     out
 }

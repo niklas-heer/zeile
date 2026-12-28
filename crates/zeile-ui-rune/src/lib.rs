@@ -70,7 +70,7 @@ pub use host::{
 pub use icons::{icon_exists, icon_names};
 pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use live::{
-    LIVE_ASK_KEYS, LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd,
+    LIVE_ASK_KEYS, LIVE_KEYS, LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd,
     LiveEvalView, LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNeed, LiveNews,
     LivePermission, LivePulse, LivePulseTarget, LiveUi, Painter, Picture, PictureLook, StyleEdit,
 };
@@ -431,6 +431,10 @@ fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
 }
 
 fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Before anything can hold the key back or take it.
+    if live::way_out(s, ev, tx) {
+        return true;
+    }
     if clipboard::hold_key(s, ev) {
         return true;
     }

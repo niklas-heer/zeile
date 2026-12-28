@@ -107,6 +107,13 @@ fn way_out(rt: &mut Runtime<UiState>) {
     chord(rt, Key::Escape, CTRL_ALT);
 }
 
+/// How often the window asked for everything of plugins and sessions to go or to come back.
+fn pauses(rt: &Runtime<UiState>) -> usize {
+    let commands = host(rt).commands();
+    let pause = |c: &&UiCommand| **c == UiCommand::PauseOverrides;
+    commands.iter().filter(pause).count()
+}
+
 fn open_ask(rt: &mut Runtime<UiState>) {
     chord(rt, Key::Command(' '), CTRL_ALT);
 }
@@ -310,15 +317,19 @@ fn end_asks_once_more_when_changes_would_be_lost() {
 }
 
 #[test]
-fn the_way_out_pauses_and_never_resumes() {
+fn the_way_out_pauses_and_the_next_press_resumes() {
     let mut rt = runtime(connected(1));
     way_out(&mut rt);
+    assert_eq!(pauses(&rt), 1);
+    assert!(host(&rt).live().unwrap().paused);
     way_out(&mut rt);
-    assert_eq!(live_commands(&rt), [LiveCmd::Pause]);
+    assert_eq!(pauses(&rt), 2);
+    assert!(!host(&rt).live().unwrap().paused);
     assert_eq!(text(&rt), "one\ntwo\nthree\n");
+    way_out(&mut rt);
     wait(&mut rt, 0.3);
     click(&mut rt, "live-bar-pause");
-    assert_eq!(live_commands(&rt).last(), Some(&LiveCmd::Resume));
+    assert_eq!(live_commands(&rt), [LiveCmd::Resume]);
 }
 
 #[test]
@@ -328,22 +339,35 @@ fn the_way_out_works_from_a_plugin_control_and_from_the_ask_field() {
     wait(&mut rt, 0.1);
     assert!(focused(&rt).is_some());
     way_out(&mut rt);
-    assert_eq!(live_commands(&rt), [LiveCmd::Pause]);
+    assert_eq!(pauses(&rt), 1);
     let mut rt = runtime(connected(1));
     open_ask(&mut rt);
     wait(&mut rt, 0.2);
     way_out(&mut rt);
-    assert_eq!(live_commands(&rt), [LiveCmd::Pause]);
+    assert_eq!(pauses(&rt), 1);
 }
 
 #[test]
-fn without_live_sessions_the_keys_stay_ordinary() {
+fn without_live_sessions_only_the_way_out_works() {
     let mut rt = runtime_at(LiveUi::default(), SIZE, |h| h.set_live(None));
     open_ask(&mut rt);
     way_out(&mut rt);
     wait(&mut rt, 0.2);
     assert!(find(&rt, "live-ask").is_none());
     assert!(live_commands(&rt).is_empty());
+    assert_eq!(pauses(&rt), 1, "plugins change things too");
+    // Also from inside a question, and it does not answer it.
+    rt.state
+        .host_as_mut::<SimpleHost>()
+        .expect("simple host")
+        .set_capability_prompt(Some(CapabilityPrompt {
+            plugin: "acme".into(),
+            ..CapabilityPrompt::default()
+        }));
+    wait(&mut rt, 0.4);
+    way_out(&mut rt);
+    assert_eq!(pauses(&rt), 2);
+    assert!(host(&rt).capability_prompt().is_some());
 }
 
 #[test]
@@ -696,10 +720,8 @@ fn the_way_out_also_turns_the_client_away() {
     let mut rt = runtime(asking());
     wait(&mut rt, 0.2);
     way_out(&mut rt);
-    assert_eq!(
-        live_commands(&rt),
-        [LiveCmd::Deny { id: 7 }, LiveCmd::Pause]
-    );
+    assert_eq!(live_commands(&rt), [LiveCmd::Deny { id: 7 }]);
+    assert_eq!(pauses(&rt), 1);
 }
 
 #[test]
@@ -1229,7 +1251,7 @@ fn escape_while_pointing_returns_to_the_wish_and_the_way_out_does_not() {
     chord_inspect(&mut rt);
     way_out(&mut rt);
     wait(&mut rt, 0.3);
-    assert_eq!(live_commands(&rt).last(), Some(&LiveCmd::Pause));
+    assert_eq!(pauses(&rt), 1);
     assert!(find(&rt, "live-ask").is_none());
     assert!(find(&rt, "inspect-shield").is_none());
 }
@@ -1312,7 +1334,7 @@ fn the_way_out_works_in_a_detached_window() {
         way_out(w);
     })
     .expect("the panel has a window");
-    assert_eq!(live_commands(&rt), [LiveCmd::Pause]);
+    assert_eq!(pauses(&rt), 1);
     // While a prompt has the main window, the way out still turns the client away.
     change_live(&mut rt, |l| l.paused = false);
     change_live(&mut rt, |l| l.grant = asking().grant);
@@ -1323,8 +1345,8 @@ fn the_way_out_works_in_a_detached_window() {
         way_out(w);
     })
     .expect("still open");
-    let sent = live_commands(&rt);
-    assert_eq!(sent[1..], [LiveCmd::Deny { id: 7 }, LiveCmd::Pause]);
+    assert_eq!(live_commands(&rt), [LiveCmd::Deny { id: 7 }]);
+    assert_eq!(pauses(&rt), 2);
 }
 
 #[test]

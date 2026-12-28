@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use zeile_core::{
-    BufferKind, ByteOffset, ChangeSet, CommandId, CommandOutcome, Edit, KeyAction, KeyInput, KeyLayer, KeyStep,
-    KeyTrie, Keymap, KeymapPreset, Mode, Transaction, Workspace,
+    BufferKind, ByteOffset, ChangeSet, CommandId, CommandOutcome, Edit, KeyAction, KeyInput,
+    KeyLayer, KeyStep, KeyTrie, Keymap, KeymapPreset, Mode, Transaction, Workspace,
 };
 
 fn layer(km: &Keymap, keys: &[(&str, &str)]) -> Result<KeyLayer, String> {

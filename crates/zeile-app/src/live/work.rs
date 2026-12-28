@@ -653,9 +653,13 @@ impl Controller {
         self.live.changed();
     }
 
-    fn commit(&mut self, mut run: Running, prepared: Prepared) {
+    fn commit(&mut self, mut run: Running, mut prepared: Prepared) {
         let begun = Instant::now();
         let name = run.name.clone();
+        if prepared.is_live() {
+            let free = self.free_keys(&name, prepared.bound_keys());
+            prepared = prepared.with_free_keys(free);
+        }
         let (place, note, author) = match &run.task {
             Task::Reload(_) | Task::Load(_) | Task::Approve(_) => {
                 return self.commit_file(run, prepared);

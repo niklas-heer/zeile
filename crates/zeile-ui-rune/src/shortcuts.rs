@@ -250,6 +250,13 @@ fn rows(s: &UiState) -> Vec<Row> {
             )],
         );
     }
+    add(
+        "Zeile",
+        &[(
+            "Ctrl+Alt+Esc",
+            "Switch everything off that plugins and live sessions changed, or bring it back",
+        )],
+    );
     if s.host.live().is_some() {
         add(
             "Zeile",
@@ -258,7 +265,6 @@ fn rows(s: &UiState) -> Vec<Row> {
                     "Ctrl+Alt+Space",
                     "Change Zeile live: ask an agent to customize it",
                 ),
-                ("Ctrl+Alt+Esc", "Pause: stop and hide live changes"),
                 ("F6", "Answer a question of an agent with the keyboard"),
             ],
         );
@@ -269,11 +275,14 @@ fn rows(s: &UiState) -> Vec<Row> {
     modes.sort_by_key(|m| *m != ws.mode());
     for mode in modes {
         for b in ws.keymap().bindings_summary_for(mode) {
-            let label = if b.description.is_empty() {
+            let mut label = if b.description.is_empty() {
                 b.command.name()
             } else {
                 b.description
             };
+            if let Some(owner) = b.owner {
+                label = format!("{label} · {owner}");
+            }
             list.push((format!("{mode:?} · {}", b.group), label, b.chord));
         }
     }

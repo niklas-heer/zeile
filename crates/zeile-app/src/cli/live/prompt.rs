@@ -43,6 +43,7 @@ Commands:
   :style PART[:STATE] PROPERTY=VALUE...   restyle a part, such as
                                  :style editor.caret:insert shape=bar width=3
   :style $NAME COLOUR            change a colour everywhere, such as :style $accent #ff8800
+  :bind KEY COMMAND              give a key another meaning, `null` gives it back
   :api [WORDS]                   search the plugin interface; without words, the guide
   :api style [WORD]              parts, states and properties that :style knows
   :source NAME                   source of a live module or a built-in tool
@@ -50,9 +51,9 @@ Commands:
   :quit                          leave (or Ctrl+D)
 PLACE is left, right, top, bottom, floating, surfaces or replace:SURFACE.";
 
-const COMMANDS: [&str; 14] = [
-    "api", "help", "in", "look", "put", "quit", "remove", "send", "source", "status", "style",
-    "undo", "unwatch", "watch",
+const COMMANDS: [&str; 15] = [
+    "api", "bind", "help", "in", "look", "put", "quit", "remove", "send", "source", "status",
+    "style", "undo", "unwatch", "watch",
 ];
 
 /// Prints from any thread without breaking the line being typed.

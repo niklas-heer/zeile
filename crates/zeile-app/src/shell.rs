@@ -15,6 +15,7 @@ use zeile_display::{RulerMark, RulerSources, collect_ruler_marks};
 use zeile_protocol::{SymbolInfo, UiToast};
 use zeile_ui_rune::{BufferTab, RecentProject, StartPage};
 
+use crate::advice::Original;
 use crate::controller::{Controller, plugin_name};
 use crate::session::Session;
 use crate::studio;
@@ -432,8 +433,7 @@ impl Controller {
 
     /// Runs `command` as a key would, including the commands only the host handles.
     pub(crate) fn run_command(&mut self, command: CommandId) {
-        let out = self.ws.execute_command(command);
-        self.handle_outcome(out);
+        self.perform(&command.clone(), Original::Command(command));
     }
 
     // ----- the start page ------------------------------------------------------------

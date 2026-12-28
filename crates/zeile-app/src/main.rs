@@ -6,6 +6,7 @@
 //! subcommands, and `zeile live|mcp` change a running editor (see [`cli`]). `--snap PATH --scene NAME` renders a scene headlessly
 //! (Rune's own flags); see [`scenes::SCENES`] for the names.
 
+mod advice;
 mod agents;
 mod appearance;
 mod authoring;

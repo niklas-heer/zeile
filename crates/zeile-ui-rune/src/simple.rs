@@ -22,7 +22,7 @@ use crate::host::{
     SettingsCmd, SettingsView, SidebarPanel, StartPage, StyleLayer, StyleOwner, StyleStack,
     SurfaceItem, UiCommand, UiOverlay, UiWaker, ViewPrefs,
 };
-use crate::live::{LiveCmd, LiveModuleLayout, LiveUi, StyleEdit};
+use crate::live::{LIVE_KEYS, LiveCmd, LiveModuleLayout, LiveUi, StyleEdit};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
 
@@ -174,8 +174,9 @@ impl SimpleHost {
             }
             LiveCmd::Undo { to: Some(id) } => live.changes.retain(|c| c.id <= *id),
             LiveCmd::Keep { module } => live.changes.retain(|c| match module {
+                Some(module) if module == LIVE_KEYS => !c.is_keys(),
                 Some(module) => *module != c.module,
-                None => c.module.is_empty(),
+                None => c.of_module().is_none(),
             }),
             LiveCmd::End { .. } => {
                 live.clients.clear();
@@ -1184,6 +1185,11 @@ impl EditorHost for SimpleHost {
             UiCommand::Git(cmd) => self.git_command(cmd),
             UiCommand::Agent(cmd) => self.agent_command(cmd),
             UiCommand::Live(cmd) => self.live_command(&cmd),
+            UiCommand::PauseOverrides => {
+                if let Some(live) = &mut self.live {
+                    live.paused = !live.paused;
+                }
+            }
             UiCommand::ToggleAgentMode => {
                 self.agent_studio = match self.agent_studio.take() {
                     Some(_) => None,

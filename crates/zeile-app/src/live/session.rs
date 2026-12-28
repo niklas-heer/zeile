@@ -36,6 +36,12 @@ pub(super) struct Session {
     pub(super) sheet: zeile_protocol::StyleSheet,
     /// Orders the overrides of several sessions.
     pub(super) styled: u64,
+    /// Keys it bound, as in `keybindings`.
+    pub(super) keys: BTreeMap<String, String>,
+    /// Orders the keys of several sessions.
+    pub(super) bound: u64,
+    /// What the person agreed to lose to its keys.
+    pub(super) allowed: Vec<zeile_core::Displaced>,
 }
 
 impl Session {
@@ -181,6 +187,7 @@ impl Sessions {
             s.is_connected()
                 || !s.style.is_empty()
                 || !s.sheet.is_empty()
+                || !s.keys.is_empty()
                 || owns(&s.id)
                 || links.iter().any(|l| Some(&l.thread) == s.thread.as_ref())
         });
@@ -542,6 +549,7 @@ impl Controller {
             self.live.changes.retain(|c| c.session != super::PERSON);
         }
         self.apply_live_style();
+        self.live_keys_ended();
         self.arrange_live_modules();
         self.live.changed();
     }

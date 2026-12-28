@@ -48,6 +48,7 @@ use zeile_ui_rune::{
 #[allow(dead_code, unused_imports)]
 #[path = "../src"]
 mod app {
+    pub(crate) mod advice;
     pub(crate) mod agents;
     pub(crate) mod appearance;
     pub(crate) mod authoring;
@@ -2350,14 +2351,8 @@ impl FrameEditor {
         for (group, count, uses, label) in FRAME_PLUGINS {
             for i in 0..*count {
                 let name = format!("{group}_{i}");
-                let path = root.join(format!("plugins/{name}.mr"));
-                fs::write(&path, frame_plugin(&name, uses, label)).expect("write bench plugin");
-                c.plugins
-                    .load_from_file(&name, &path)
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
-                if !c.plugins.plugin(&name).is_some_and(|p| p.is_runnable()) {
-                    c.plugins.approve_plugin(&name).expect("approve plugin");
-                }
+                let source = frame_plugin(&name, uses, label);
+                Self::install(&mut c, &root, &name, &source);
                 plugins.push(name);
             }
         }
@@ -2377,6 +2372,23 @@ impl FrameEditor {
         editor.c.open_path(&first).expect("focus the first file");
         editor.settle();
         editor
+    }
+
+    fn install(c: &mut app::controller::Controller, root: &Path, name: &str, source: &str) {
+        let path = root.join(format!("plugins/{name}.mr"));
+        fs::write(&path, source).expect("write bench plugin");
+        c.plugins
+            .load_from_file(name, &path)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        if !c.plugins.plugin(name).is_some_and(|p| p.is_runnable()) {
+            c.plugins.approve_plugin(name).expect("approve plugin");
+        }
+    }
+
+    fn add_plugin(&mut self, name: &str, source: &str) {
+        let root = fs::canonicalize(self.dir.path()).expect("canonical bench root");
+        Self::install(&mut self.c, &root, name, source);
+        self.plugins.push(name.to_owned());
     }
 
     fn load_host_data(&mut self, root: &Path) {
@@ -2520,10 +2532,75 @@ fn frame_bench(
     )
 }
 
+/// Steps in for one key and leaves the other alone. It reads what a real one would, and runs
+/// the command.
+const ADVICE_PLUGIN: &str = r#"import editor
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(advice: [
+        editor.Advice(command: "move_down", kind: editor.AdviceKind::Instead, action: "down"),
+        editor.Advice(command: "move_up", kind: editor.AdviceKind::Instead, action: "up"),
+    ])
+}
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    if let editor.Event::Action(a) = ev {
+        let line = editor.line_text(editor.cursor_line()).unwrap_or("")
+        if line.trim() != "" || a.name != "" {
+            let _ = editor.call_original()
+        }
+    }
+    state
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
+"#;
+
+/// One key press each, without the frame that follows it.
+fn bench_keys(cli: &CliConfig, scale: ScaleConfig) -> Vec<BenchResult> {
+    let mut out = Vec::new();
+    let mut e = FrameEditor::new("keys");
+    e.add_plugin("advice_0", ADVICE_PLUGIN);
+    e.settle();
+    e.c.goto(100, 0);
+    let mut there = false;
+    let mut press = |e: &mut FrameEditor, keys: [char; 2]| {
+        there = !there;
+        let key = keys[usize::from(!there)];
+        assert!(e.c.handle_key(zeile_core::KeyInput::char(key)));
+    };
+    if matches_filter(cli, "key_unadvised") {
+        let before = e.runs("advice");
+        out.push(frame_bench(
+            scale,
+            &mut e,
+            "key_unadvised",
+            "Press a key whose command nobody advises",
+            "no plugin runs",
+            |e| press(e, ['l', 'h']),
+        ));
+        assert_eq!(e.runs("advice"), before, "a key ran advice it has not");
+    }
+    if matches_filter(cli, "key_advised") {
+        let before = e.runs("advice");
+        out.push(frame_bench(
+            scale,
+            &mut e,
+            "key_advised",
+            "Press a key whose command a plugin stands in for and then runs",
+            "the action runs once for every key",
+            |e| press(e, ['j', 'k']),
+        ));
+        assert!(e.runs("advice") >= before + FRAMES as u64, "advice ran");
+        assert!(e.c.plugins.advice_enabled("advice_0"), "it kept its limits");
+    }
+    out
+}
+
 const FRAME_BENCHMARKS: &[&str] = &[
     "frame_idle",
     "frame_idle_inspector",
     "frame_cursor_move",
+    "key_unadvised",
+    "key_advised",
     "frame_diagnostics_reply",
     "frame_diagnostics_burst",
     "frame_agent_delta",
@@ -2569,6 +2646,10 @@ fn bench_frame_suite(cli: &CliConfig, scale: ScaleConfig) -> Vec<BenchResult> {
                 assert!(e.label("ruler_0").starts_with(&format!("{line}/")));
             },
         ));
+    }
+    // On its own editor: a plugin with advice would count in the frames above and below.
+    if matches_filter(cli, "key_unadvised") || matches_filter(cli, "key_advised") {
+        out.extend(bench_keys(cli, scale));
     }
     if matches_filter(cli, "frame_diagnostics_reply") {
         let mut n = 0;
@@ -3653,6 +3734,8 @@ const ALL_BENCHMARKS: &[(&str, &str)] = &[
     ("frame_idle", "frame"),
     ("frame_idle_inspector", "frame"),
     ("frame_cursor_move", "frame"),
+    ("key_unadvised", "frame"),
+    ("key_advised", "frame"),
     ("frame_diagnostics_reply", "frame"),
     ("frame_diagnostics_burst", "frame"),
     ("frame_agent_delta", "frame"),

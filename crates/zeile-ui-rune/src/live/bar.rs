@@ -9,7 +9,9 @@ use rune::tok::TextStyle;
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
 
 use super::place::{Anchor, Place, floating};
-use super::{LiveChangeState, LiveChangeView, LiveCmd, LiveUi, grant, mark, plain, send};
+use super::{
+    LIVE_KEYS, LiveChangeState, LiveChangeView, LiveCmd, LiveUi, grant, mark, plain, send,
+};
 use crate::icons;
 use crate::motion;
 use crate::state::UiState;
@@ -198,9 +200,10 @@ fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> E
     }
     // With modules to keep, the look has its own button on its change.
     let modules = live.changes.iter().any(keepable);
+    let look = live.changes.iter().any(is_look);
     let now = Slots {
         undo: !live.changes.is_empty() && !live.paused,
-        keep: (modules || live.changes.iter().any(is_look)) && !live.paused,
+        keep: (modules || look || live.changes.iter().any(is_bound)) && !live.paused,
     };
     let held = s.live.still.hold(cx, width, now);
     let slots = held.map_or(now, |h| h.slots);
@@ -324,14 +327,20 @@ fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> E
             Button {
                 help: if modules {
                     "Install what was built, so it stays"
-                } else {
+                } else if look {
                     "Write the look to config.mr, so it stays"
+                } else {
+                    "Write the keys to config.mr, so they stay"
                 },
                 on: now.keep,
                 ..Button::new("keep", "check", "Keep")
             },
             move |s, _| {
-                let module = (!modules).then(String::new);
+                let module = match (modules, look) {
+                    (true, _) => None,
+                    (false, true) => Some(String::new()),
+                    (false, false) => Some(LIVE_KEYS.to_owned()),
+                };
                 send(s, LiveCmd::Keep { module });
             },
         ));
@@ -341,7 +350,12 @@ fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> E
 
 /// A module that could be installed.
 fn keepable(c: &LiveChangeView) -> bool {
-    !c.module.is_empty() && c.state == LiveChangeState::Applied
+    c.of_module().is_some() && c.state == LiveChangeState::Applied
+}
+
+/// A change of keys, which is kept in the config too.
+fn is_bound(c: &LiveChangeView) -> bool {
+    c.is_keys() && c.state == LiveChangeState::Applied
 }
 
 /// A change to the look, which is kept in the config.
@@ -601,10 +615,10 @@ fn title(c: &LiveChangeView) -> String {
     if !note.is_empty() {
         return note;
     }
-    if c.module.is_empty() {
-        "Style change".to_owned()
-    } else {
-        mark::module_name(&c.module)
+    match c.of_module() {
+        Some(module) => mark::module_name(module),
+        None if c.is_keys() => "Changed keys".to_owned(),
+        None => "Style change".to_owned(),
     }
 }
 
@@ -877,7 +891,7 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
             .wrap()
     };
     let mut meta = vec![module_label(c)];
-    if !c.module.is_empty() {
+    if c.of_module().is_some() {
         meta.push(format!("version {}", c.generation));
     }
     let by = if c.yours {
@@ -891,7 +905,12 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
     let state = match &c.state {
         LiveChangeState::Applied => None,
         LiveChangeState::Waiting => Some(quiet(
-            "Waits for your approval of what it may do.".to_owned(),
+            if c.is_keys() {
+                "Waits for you, because some of these keys do something already."
+            } else {
+                "Waits for your approval of what it may do."
+            }
+            .to_owned(),
             t.warning,
         )),
         LiveChangeState::RolledBack(why) => Some(quiet(
@@ -930,7 +949,7 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
         }
     };
     let mut actions = row().w_full().gap(6.0).pt(3.0).child(undo);
-    if !c.module.is_empty() && !matches!(c.state, LiveChangeState::RolledBack(_)) {
+    if c.of_module().is_some() && !matches!(c.state, LiveChangeState::RolledBack(_)) {
         let module = c.module.clone();
         actions = actions.child(small(
             t,
@@ -949,10 +968,12 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
             },
         ));
     }
-    if keepable(c) || is_look(c) {
+    if keepable(c) || is_look(c) || is_bound(c) {
         let module = c.module.clone();
         let (keep, what) = if is_look(c) {
             ("Keep the look", String::new())
+        } else if is_bound(c) {
+            ("Keep the keys", String::new())
         } else {
             ("Keep", format!(" {}", mark::module_name(&c.module)))
         };
@@ -991,10 +1012,10 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
 }
 
 fn module_label(c: &LiveChangeView) -> String {
-    if c.module.is_empty() {
-        "appearance".to_owned()
-    } else {
-        mark::module_name(&c.module)
+    match c.of_module() {
+        Some(module) => mark::module_name(module),
+        None if c.is_keys() => "keys".to_owned(),
+        None => "appearance".to_owned(),
     }
 }
 

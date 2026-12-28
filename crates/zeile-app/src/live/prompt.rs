@@ -177,8 +177,7 @@ impl Controller {
         }
         let session = &self.live.sessions.of_thread(&news.thread)?.id;
         let theirs = |r: &ApprovalRequest| {
-            let live = self.plugins.plugin(&r.name).and_then(|p| p.live());
-            live.is_some_and(|l| l.session == *session) && !self.head_is_yours(&r.name)
+            self.session_that_asks(&r.name) == Some(session) && !self.head_is_yours(&r.name)
         };
         let request = self.live_requests().find(theirs)?;
         let question = self.live_ask(&request)?.0.title;
@@ -208,6 +207,9 @@ impl Controller {
         &self,
         request: &ApprovalRequest,
     ) -> Option<(CapabilityAsk, Vec<String>)> {
+        if let Some(ask) = self.ask_about_keys(request) {
+            return Some(ask);
+        }
         let offered = self.plugins.has_offer(&request.name);
         // Replacing something means all of it, not only what is new.
         let mut lines = reaches(if offered {

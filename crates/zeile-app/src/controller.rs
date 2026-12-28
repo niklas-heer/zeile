@@ -16,9 +16,9 @@ use std::time::{Duration, Instant, SystemTime};
 use zeile_core::DiskState;
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, CommandOutcome, DocumentText, Edit,
-    HostRequest, ImePreedit, KeyInput, Keymap, KeymapPreset, LanguageId, LineIdx, LogicalKey, Mode,
-    PaneId, ProjectionKind, Revision, SelectionSet, Severity, TextDocument, Transaction, Utf16Pos,
-    Workspace,
+    HostRequest, ImePreedit, KeyInput, KeyStep, KeymapPreset, LanguageId, LineIdx, LogicalKey,
+    Mode, PaneId, ProjectionKind, Revision, SelectionSet, Severity, TextDocument, Transaction,
+    Utf16Pos, Workspace,
 };
 use zeile_display::{BufferDecorations, RulerMark, ThemeCatalog};
 use zeile_plugin_host::{
@@ -36,6 +36,7 @@ use zeile_ui_rune::{
     UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 
+use crate::advice::Original;
 use crate::agents::AgentStudio;
 use crate::convert;
 use crate::git_workbench::GitWorkbench;
@@ -294,6 +295,8 @@ pub struct Controller {
     pub(crate) waker: Arc<Mutex<Option<UiWaker>>>,
     pub(crate) plugins: PluginSupervisor,
     pub(crate) extensions: crate::extensions::ExtensionState,
+    /// Set while the person has everything off that plugins and live sessions change.
+    pub(crate) suspension: Option<crate::extensions::Suspension>,
     pub(crate) config: ConfigManager,
     /// The UI palette of [`Controller::theme_id`].
     pub(crate) theme: ThemePalette,
@@ -313,7 +316,7 @@ pub struct Controller {
     pub(crate) keymap_overrides: usize,
     /// The keybindings of the built-in default config; the keymap homes already carry
     /// their own equivalents, so only entries that differ are applied as overrides.
-    default_bindings: BTreeMap<String, String>,
+    pub(crate) default_bindings: BTreeMap<String, String>,
     pub(crate) decorations: HashMap<BufferId, BufferDecorations>,
     pub(crate) symbols: HashMap<BufferId, Vec<SymbolInfo>>,
     /// LSP diagnostics by absolute path.
@@ -512,6 +515,7 @@ impl Controller {
             waker,
             plugins,
             extensions: Default::default(),
+            suspension: None,
             theme: ThemePalette::dark(),
             themes: ThemeCatalog::new(),
             theme_id: FALLBACK_DARK.to_owned(),
@@ -874,66 +878,6 @@ impl Controller {
         self.bump();
     }
 
-    fn binding_target(value: &str) -> String {
-        value.strip_prefix("plugin.").map_or_else(
-            || value.to_owned(),
-            |name| format!("open_plugin_buffer:{name}"),
-        )
-    }
-
-    /// The config's keybindings as override entries: `plugin.NAME` becomes
-    /// `open_plugin_buffer:NAME`. A hand-written `config.mr` is honored entry by entry.
-    /// The embedded default config, and a `config.mr` Zeile rendered from it (the Config
-    /// Studio writes the default bindings out with every other field), leave entries equal
-    /// to the defaults to the keymap home, so Doom keeps `SPC f f` and Neovim keeps its
-    /// own leader tree after a setting is changed.
-    fn keybinding_overrides(&self) -> BTreeMap<String, String> {
-        let user = self.config.has_user_config() && !self.config_studio.generated;
-        self.config
-            .config()
-            .keybindings
-            .iter()
-            .filter(|(k, v)| user || self.default_bindings.get(*k) != Some(*v))
-            .map(|(k, v)| (k.clone(), Self::binding_target(v)))
-            .collect()
-    }
-
-    /// Switches to keymap home `preset` with the user's overrides on top.
-    pub(crate) fn set_keymap_preset(&mut self, preset: KeymapPreset) {
-        let mut km = Keymap::for_preset(preset);
-        // The plugin group lives in Morrow. Keep the rest of each home intact
-        // and apply user overrides last, including explicit no_op bindings.
-        if matches!(
-            preset,
-            KeymapPreset::Helix | KeymapPreset::Neovim | KeymapPreset::Doom
-        ) {
-            let group = self
-                .default_bindings
-                .iter()
-                .filter(|(k, _)| k.starts_with("space i "))
-                .map(|(k, v)| (k.clone(), Self::binding_target(v)))
-                .collect();
-            if let Err(errors) = km.apply_overrides(&group) {
-                self.ws.set_status(
-                    Severity::Error,
-                    format!("Invalid plugin shortcut: {errors:?}"),
-                );
-            }
-        }
-        match km.apply_overrides(&self.keybinding_overrides()) {
-            Ok(n) => self.keymap_overrides = n,
-            Err(errors) => {
-                let first = errors.first().map(|e| format!("{e:?}")).unwrap_or_default();
-                self.ws.set_status(
-                    Severity::Warning,
-                    format!("config: {} keybinding error(s): {first}", errors.len()),
-                );
-            }
-        }
-        self.ws.set_keymap(km);
-        self.bump();
-    }
-
     /// Re-reads `config.mr` and re-applies it.
     pub fn reload_config(&mut self) {
         // An explicit reload makes `config.mr` the source of truth again.
@@ -1105,7 +1049,8 @@ impl Controller {
         if self.prompt.is_some() {
             return;
         }
-        let mut waiting = self.plugins.pending_approvals().into_iter();
+        let keys = self.key_requests();
+        let mut waiting = self.plugins.pending_approvals().into_iter().chain(keys);
         if let Some(request) = waiting.find(|r| self.may_prompt_for(r)) {
             self.open_prompt(request, false);
         }
@@ -1150,6 +1095,11 @@ impl Controller {
             return;
         }
         let req = state.request.clone();
+        if req.name.starts_with(zeile_ui_rune::LIVE_KEYS) {
+            self.decide_live_keys(&req, approve);
+            self.next_prompt();
+            return;
+        }
         let answered = self.answer_words(&req, approve);
         if approve {
             self.prompt = None;
@@ -2466,9 +2416,8 @@ impl Controller {
         self.bump();
     }
 
-    /// Commands typed on the `:` line that only the app understands. Returns true when
-    /// `line` was one of them.
-    pub(crate) fn app_command(&mut self, line: &str) -> bool {
+    /// Runs a `:` line for [`Self::app_command`].
+    pub(crate) fn run_app_line(&mut self, line: &str) -> bool {
         let line = line.trim();
         let (name, arg) = line
             .split_once(' ')
@@ -3252,6 +3201,154 @@ impl Controller {
         self.app_command(&input)
     }
 
+    /// A paste command waits for the UI to read the system clipboard.
+    pub(crate) const fn waits_for_paste(&self) -> bool {
+        self.paste_request.is_some()
+    }
+
+    /// Does what a control of the window asks for, see [`Self::perform_ui`].
+    pub(crate) fn ui_command(&mut self, command: UiCommand) {
+        match command {
+            UiCommand::FocusPane(p) => {
+                self.focus_pane_by_hand(p);
+            }
+            UiCommand::Click { pane, offset } => self.click(pane, offset),
+            UiCommand::ActivateLine { pane, line } => {
+                self.ws.focus_pane(pane);
+                self.goto(line, 0);
+                if let Some(BufferKind::Generated(g)) = self.ws.active_buffer() {
+                    let plugin = g.plugin_id().to_owned();
+                    self.plugin_key(&plugin, "Enter", line);
+                }
+            }
+            UiCommand::SetProjection { pane, projection } => self.set_projection(pane, projection),
+            UiCommand::ToggleProjection => self.toggle_projection(),
+            UiCommand::ToggleFold { pane, start_line } => {
+                if let Some(p) = self.ws.pane_mut(pane) {
+                    p.folds
+                        .retain(|&(s, _)| s + 1 != start_line && s != start_line);
+                }
+            }
+            UiCommand::ClosePanel(name) => self.close_panel(&name),
+            UiCommand::OpenPanel(name) => self.open_panel(&name),
+            UiCommand::OpenPluginBuffer(name) => self.toggle_plugin_buffer(&plugin_name(&name)),
+            UiCommand::OpenFilePicker => self.open_file_picker(),
+            UiCommand::OpenFolder => self.open_dialog = Some(OpenDialog::Folder),
+            UiCommand::OpenGlobalSearch => self.open_global_search(),
+            UiCommand::OpenCommandPalette => self.open_command_palette(),
+            UiCommand::OpenBufferPicker => self.open_buffer_picker(),
+            UiCommand::OpenThemePicker => self.open_theme_picker(),
+            UiCommand::OpenKeymapPicker => self.open_keymap_picker(),
+            UiCommand::BrowseEnvironments => self.browse_gallery(),
+            UiCommand::OpenEnvironments => self.open_environments(),
+            UiCommand::EnvironmentSelect(i) => self.select_environment(i),
+            UiCommand::EnvironmentLaunch(i) => self.choose_environment_button(Some(i), None),
+            UiCommand::InstallGalleryProfile(name) => {
+                self.choose_environment_button(None, Some(&name))
+            }
+            UiCommand::EnvironmentImportLaunch => self.environment_import_confirm(true),
+            UiCommand::EnvironmentImportSave => self.environment_import_confirm(false),
+            UiCommand::EnvironmentImportOpenRaw => self.environment_import_open_raw(),
+            UiCommand::OpenInspector => self.toggle_inspector(),
+            UiCommand::OpenVaultGraph => self.toggle_vault_graph(),
+            UiCommand::OpenOrgAgenda => self.open_org_agenda(),
+            UiCommand::ToggleZen => self.toggle_zen(),
+            UiCommand::ToggleMinimal => self.toggle_minimal(),
+            UiCommand::ToggleCompactChrome => self.toggle_compact(),
+            UiCommand::ReloadPlugins => self.reload_plugins(),
+            UiCommand::ReloadConfig => self.reload_config(),
+            UiCommand::InspectPlugin { plugin, node } => {
+                self.inspect_element(&format!("plugin:{plugin}"), &node)
+            }
+            UiCommand::PluginAction { plugin, action } => self.plugin_action(&plugin, action),
+            UiCommand::OverlayPick(i) => self.overlay_pick(i),
+            UiCommand::FilterThemes(f) => self.filter_themes(f),
+            UiCommand::OverlayClose => self.close_overlay(),
+            UiCommand::CapabilityDecision { plugin, approve } => {
+                self.decide_capabilities(&plugin, approve);
+            }
+            UiCommand::ConflictDecision { reload_from_disk } => {
+                self.decide_conflict(reload_from_disk);
+            }
+            UiCommand::QuitDecision { discard } => self.decide_quit(discard),
+            cmd @ (UiCommand::ToggleTerminal
+            | UiCommand::FocusTerminal
+            | UiCommand::BlurTerminal
+            | UiCommand::TerminalEdit(_)
+            | UiCommand::TerminalInput(_)
+            | UiCommand::TerminalInterrupt
+            | UiCommand::TerminalClear
+            | UiCommand::TerminalKill
+            | UiCommand::OpenTerminalError { .. }) => self.terminal_command(cmd),
+            UiCommand::ToggleAgentFollow => self.toggle_agent_follow(),
+            UiCommand::ToggleAgentMode => self.toggle_agent_studio(),
+            UiCommand::OpenProjects => self.toggle_sidebar_plugin("projects"),
+            UiCommand::OpenWrapped => self.toggle_wrapped(),
+            UiCommand::OpenPluginManager => self.toggle_sidebar_plugin("plugin_manager"),
+            #[cfg(target_os = "macos")]
+            UiCommand::CheckUpdates => {
+                if self.opts.system {
+                    zeile_app::check_mac_updates();
+                }
+            }
+            UiCommand::RunCommand(cmd) => self.run_command(cmd),
+            UiCommand::DoubleClickCell { pane, offset } => {
+                self.pointer_select(pane, offset, PointerSelect::Word);
+            }
+            UiCommand::TripleClickLine { pane, offset } => {
+                self.pointer_select(pane, offset, PointerSelect::Line);
+            }
+            UiCommand::SelectRange { pane, range } if range.is_empty() => {
+                self.click(pane, range.head);
+            }
+            UiCommand::SelectRange { pane, range } => {
+                self.ws.focus_pane(pane);
+                self.ws.select_range(range);
+                self.note_focus();
+            }
+            UiCommand::ReplaceRange { pane, range, text } => {
+                self.ws.focus_pane(pane);
+                let out = self.ws.replace_range(range, &text);
+                self.handle_outcome(out);
+                self.note_focus();
+            }
+            UiCommand::DragSelectCell { pane, offset } => {
+                self.pointer_select(pane, offset, PointerSelect::Extend);
+            }
+            UiCommand::ResizeSplit { pane, axis, delta } => {
+                if delta.is_finite() {
+                    self.ws.layout_mut().resize(pane, axis, delta);
+                }
+            }
+            UiCommand::SwitchBuffer { pane, buffer } => self.switch_buffer(pane, buffer),
+            UiCommand::CloseBuffer(buffer) => self.close_buffer(buffer),
+            UiCommand::DropFiles(paths) => self.drop_files(&paths),
+            UiCommand::RulerJump { pane, line } => {
+                self.ws.focus_pane(pane);
+                self.goto(line, 0);
+            }
+            UiCommand::DismissToast(index) => self.dismiss_toast(index),
+            UiCommand::ToastAction(cmd) => self.toast_action(&cmd),
+            UiCommand::SelectKeymap(name) => self.select_keymap(&name),
+            UiCommand::SelectTheme(name) => self.select_theme(&name),
+            UiCommand::OpenRecentProject(path) => self.open_recent_project(&path),
+            UiCommand::NewNote => self.new_note(),
+            UiCommand::OpenCodeEmbed { pane, line } => self.open_embed(pane, line),
+            UiCommand::StartTour => self.start_tour(),
+            UiCommand::MakeZeileYours => self.start_workshop(),
+            UiCommand::InspectElement { target, node } => self.inspect_element(&target, &node),
+            UiCommand::CloseStartPage => self.close_start_page(),
+            UiCommand::PreviewStartAction(name) => {
+                self.status(Severity::Info, format!("Sandbox · {name} would open here"));
+            }
+            UiCommand::Git(cmd) => self.git_command(cmd),
+            UiCommand::Settings(cmd) => self.settings_command(cmd),
+            UiCommand::Agent(cmd) => self.agent_command(cmd),
+            UiCommand::Live(cmd) => self.live_command(cmd),
+            UiCommand::PauseOverrides => self.toggle_suspension(),
+        }
+    }
+
     fn quit_hook(&mut self) {
         if self.ws.quit_requested() {
             self.save_session();
@@ -3546,10 +3643,16 @@ impl EditorHost for Controller {
             let item = zeile_app::poll_mac_menu(self.dirty_buffers() != 0);
             if self.prompt.is_none() && self.quit_confirm.is_none() {
                 match item {
-                    1 => self.open_settings(None),
+                    1 => {
+                        let open = Original::Menu(|c| c.open_settings(None));
+                        self.perform(&CommandId::OpenSettings, open);
+                    }
                     2 => self.shortcuts_requested = true,
                     3 => self.open_command_palette(),
-                    4 => self.open_agent_studio(),
+                    4 => {
+                        let open = Original::Menu(Self::open_agent_studio);
+                        self.perform(&CommandId::ToggleAgentMode, open);
+                    }
                     _ => {}
                 }
             }
@@ -3568,6 +3671,7 @@ impl EditorHost for Controller {
         self.sync();
         self.poll_studio(now_secs);
         self.poll_live();
+        self.settle_layers();
         self.refresh_styles();
         self.poll_extensions();
         self.poll_popups();
@@ -3618,6 +3722,7 @@ impl EditorHost for Controller {
     fn handle_key(&mut self, key: KeyInput) -> bool {
         self.note_input();
         self.dismiss_uninvited();
+        self.settle_layers();
         let used = if self.prompt.is_some() {
             self.prompt_key(key)
         } else if let Some(used) = self.quit_confirm_key(key) {
@@ -3637,8 +3742,13 @@ impl EditorHost for Controller {
         {
             true
         } else {
-            let out = self.filtered_key(key);
-            self.handle_outcome(out)
+            match self.filtered_key(key) {
+                KeyStep::Run(run) => {
+                    let command = run.command().clone();
+                    self.perform(&command, Original::Key(run))
+                }
+                KeyStep::Done(out) => self.handle_outcome(out),
+            }
         };
         // A composition belongs to Insert mode in the buffer; leaving it (or opening an
         // overlay) drops whatever the input method still showed.
@@ -3676,6 +3786,7 @@ impl EditorHost for Controller {
             None => self.ws.paste_clipboard_at_caret(text),
         };
         self.handle_outcome(out);
+        self.finish_advised_paste();
         self.note_focus();
         self.sync();
         self.refresh_inspector();
@@ -3768,144 +3879,8 @@ impl EditorHost for Controller {
             self.agent_command(cmd);
             return;
         }
-        match command {
-            UiCommand::FocusPane(p) => {
-                self.focus_pane_by_hand(p);
-            }
-            UiCommand::Click { pane, offset } => self.click(pane, offset),
-            UiCommand::ActivateLine { pane, line } => {
-                self.ws.focus_pane(pane);
-                self.goto(line, 0);
-                if let Some(BufferKind::Generated(g)) = self.ws.active_buffer() {
-                    let plugin = g.plugin_id().to_owned();
-                    self.plugin_key(&plugin, "Enter", line);
-                }
-            }
-            UiCommand::SetProjection { pane, projection } => self.set_projection(pane, projection),
-            UiCommand::ToggleProjection => self.toggle_projection(),
-            UiCommand::ToggleFold { pane, start_line } => {
-                if let Some(p) = self.ws.pane_mut(pane) {
-                    p.folds
-                        .retain(|&(s, _)| s + 1 != start_line && s != start_line);
-                }
-            }
-            UiCommand::ClosePanel(name) => self.close_panel(&name),
-            UiCommand::OpenPanel(name) => self.open_panel(&name),
-            UiCommand::OpenPluginBuffer(name) => self.toggle_plugin_buffer(&plugin_name(&name)),
-            UiCommand::OpenFilePicker => self.open_file_picker(),
-            UiCommand::OpenFolder => self.open_dialog = Some(OpenDialog::Folder),
-            UiCommand::OpenGlobalSearch => self.open_global_search(),
-            UiCommand::OpenCommandPalette => self.open_command_palette(),
-            UiCommand::OpenBufferPicker => self.open_buffer_picker(),
-            UiCommand::OpenThemePicker => self.open_theme_picker(),
-            UiCommand::OpenKeymapPicker => self.open_keymap_picker(),
-            UiCommand::BrowseEnvironments => self.browse_gallery(),
-            UiCommand::OpenEnvironments => self.open_environments(),
-            UiCommand::EnvironmentSelect(i) => self.select_environment(i),
-            UiCommand::EnvironmentLaunch(i) => self.choose_environment_button(Some(i), None),
-            UiCommand::InstallGalleryProfile(name) => {
-                self.choose_environment_button(None, Some(&name))
-            }
-            UiCommand::EnvironmentImportLaunch => self.environment_import_confirm(true),
-            UiCommand::EnvironmentImportSave => self.environment_import_confirm(false),
-            UiCommand::EnvironmentImportOpenRaw => self.environment_import_open_raw(),
-            UiCommand::OpenInspector => self.toggle_inspector(),
-            UiCommand::OpenVaultGraph => self.toggle_vault_graph(),
-            UiCommand::OpenOrgAgenda => self.open_org_agenda(),
-            UiCommand::ToggleZen => self.toggle_zen(),
-            UiCommand::ToggleMinimal => self.toggle_minimal(),
-            UiCommand::ToggleCompactChrome => self.toggle_compact(),
-            UiCommand::ReloadPlugins => self.reload_plugins(),
-            UiCommand::ReloadConfig => self.reload_config(),
-            UiCommand::InspectPlugin { plugin, node } => {
-                self.inspect_element(&format!("plugin:{plugin}"), &node)
-            }
-            UiCommand::PluginAction { plugin, action } => self.plugin_action(&plugin, action),
-            UiCommand::OverlayPick(i) => self.overlay_pick(i),
-            UiCommand::FilterThemes(f) => self.filter_themes(f),
-            UiCommand::OverlayClose => self.close_overlay(),
-            UiCommand::CapabilityDecision { plugin, approve } => {
-                self.decide_capabilities(&plugin, approve);
-            }
-            UiCommand::ConflictDecision { reload_from_disk } => {
-                self.decide_conflict(reload_from_disk);
-            }
-            UiCommand::QuitDecision { discard } => self.decide_quit(discard),
-            cmd @ (UiCommand::ToggleTerminal
-            | UiCommand::FocusTerminal
-            | UiCommand::BlurTerminal
-            | UiCommand::TerminalEdit(_)
-            | UiCommand::TerminalInput(_)
-            | UiCommand::TerminalInterrupt
-            | UiCommand::TerminalClear
-            | UiCommand::TerminalKill
-            | UiCommand::OpenTerminalError { .. }) => self.terminal_command(cmd),
-            UiCommand::ToggleAgentFollow => self.toggle_agent_follow(),
-            UiCommand::ToggleAgentMode => self.toggle_agent_studio(),
-            UiCommand::OpenProjects => self.toggle_sidebar_plugin("projects"),
-            UiCommand::OpenWrapped => self.toggle_wrapped(),
-            UiCommand::OpenPluginManager => self.toggle_sidebar_plugin("plugin_manager"),
-            #[cfg(target_os = "macos")]
-            UiCommand::CheckUpdates => {
-                if self.opts.system {
-                    zeile_app::check_mac_updates();
-                }
-            }
-            UiCommand::RunCommand(cmd) => self.run_command(cmd),
-            UiCommand::DoubleClickCell { pane, offset } => {
-                self.pointer_select(pane, offset, PointerSelect::Word);
-            }
-            UiCommand::TripleClickLine { pane, offset } => {
-                self.pointer_select(pane, offset, PointerSelect::Line);
-            }
-            UiCommand::SelectRange { pane, range } if range.is_empty() => {
-                self.click(pane, range.head);
-            }
-            UiCommand::SelectRange { pane, range } => {
-                self.ws.focus_pane(pane);
-                self.ws.select_range(range);
-                self.note_focus();
-            }
-            UiCommand::ReplaceRange { pane, range, text } => {
-                self.ws.focus_pane(pane);
-                let out = self.ws.replace_range(range, &text);
-                self.handle_outcome(out);
-                self.note_focus();
-            }
-            UiCommand::DragSelectCell { pane, offset } => {
-                self.pointer_select(pane, offset, PointerSelect::Extend);
-            }
-            UiCommand::ResizeSplit { pane, axis, delta } => {
-                if delta.is_finite() {
-                    self.ws.layout_mut().resize(pane, axis, delta);
-                }
-            }
-            UiCommand::SwitchBuffer { pane, buffer } => self.switch_buffer(pane, buffer),
-            UiCommand::CloseBuffer(buffer) => self.close_buffer(buffer),
-            UiCommand::DropFiles(paths) => self.drop_files(&paths),
-            UiCommand::RulerJump { pane, line } => {
-                self.ws.focus_pane(pane);
-                self.goto(line, 0);
-            }
-            UiCommand::DismissToast(index) => self.dismiss_toast(index),
-            UiCommand::ToastAction(cmd) => self.toast_action(&cmd),
-            UiCommand::SelectKeymap(name) => self.select_keymap(&name),
-            UiCommand::SelectTheme(name) => self.select_theme(&name),
-            UiCommand::OpenRecentProject(path) => self.open_recent_project(&path),
-            UiCommand::NewNote => self.new_note(),
-            UiCommand::OpenCodeEmbed { pane, line } => self.open_embed(pane, line),
-            UiCommand::StartTour => self.start_tour(),
-            UiCommand::MakeZeileYours => self.start_workshop(),
-            UiCommand::InspectElement { target, node } => self.inspect_element(&target, &node),
-            UiCommand::CloseStartPage => self.close_start_page(),
-            UiCommand::PreviewStartAction(name) => {
-                self.status(Severity::Info, format!("Sandbox · {name} would open here"));
-            }
-            UiCommand::Git(cmd) => self.git_command(cmd),
-            UiCommand::Settings(cmd) => self.settings_command(cmd),
-            UiCommand::Agent(cmd) => self.agent_command(cmd),
-            UiCommand::Live(cmd) => self.live_command(cmd),
-        }
+        self.settle_layers();
+        self.perform_ui(command);
         self.note_focus();
         self.sync();
         self.refresh_inspector();

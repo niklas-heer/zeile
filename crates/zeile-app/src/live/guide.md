@@ -197,3 +197,5 @@ test "a press inserts at the caret" {
 ## What you cannot do
 
 You cannot approve permissions, save files, run editor commands or touch modules of someone else. A module that reaches for more than your scope waits until the person agrees. One you took over may know what its last agent was allowed to read and you are not. You can then read only its source, and the answer names the permission. Put a version that uses it to ask the person, or make a new module. If they undo or pause your work, accept it and ask what they want.
+
+`zeile_bind` gives keys another meaning, as in `{"insert:C-j": "move_down"}`. `zeile_api` with `bind` lists the commands. Escape, plain letters while typing, and the keys that save, undo or quit stay as they are. A key that does something already waits until the person agrees.

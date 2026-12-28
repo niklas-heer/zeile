@@ -13,8 +13,8 @@ pub(crate) const GUIDE: &str = include_str!("guide.md");
 pub(crate) const INSTRUCTIONS: &str = "\
 These tools change the Zeile text editor in front of the person while they keep using it. \
 Use them when asked to add, change or restyle something in Zeile: a panel, a status item, \
-a timer, marks in the text, the theme, a colour, the caret. For looks alone zeile_style is \
-enough, without a module.
+a timer, marks in the text, the theme, a colour, the caret, a key. For looks alone \
+zeile_style is enough, without a module.
 
 You send modules written in Morrow, a small typed language you probably do not know. Before \
 your first module call zeile_api without a query: it returns a short guide with complete \
@@ -193,6 +193,9 @@ pub(crate) fn api(query: &str) -> String {
     if words.is_empty() {
         return GUIDE.to_owned();
     }
+    if let ["bind", rest @ ..] = &words[..] {
+        return commands(rest);
+    }
     if let Some(("style" | "styles", part)) = query
         .split_once(char::is_whitespace)
         .or((words.len() == 1).then_some((words[0], "")))
@@ -242,6 +245,22 @@ fn style_api(asked: &str) -> String {
             parts.join(", ")
         )
     })
+}
+
+/// The commands a key can run that fit all of `words`.
+fn commands(words: &[&str]) -> String {
+    let fits = |line: &String| {
+        let line = line.to_lowercase();
+        words.iter().all(|word| line.contains(word))
+    };
+    let lines: Vec<String> = zeile_core::CommandId::all()
+        .map(|command| format!("{}: {}", command.name(), command.description()))
+        .filter(fits)
+        .collect();
+    if lines.is_empty() {
+        return "No command fits. `bind` alone lists all of them.".into();
+    }
+    format!("Commands a key can run:\n{}", lines.join("\n"))
 }
 
 /// The items that fit `words`, best first.

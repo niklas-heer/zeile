@@ -291,6 +291,12 @@ pub struct LiveStatus {
     /// Plugins the person kept from a live session. A session may change them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<LiveKept>,
+    /// Keys this session bound.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, String>,
+    /// Keys that would take something away, and wait for the person's permission.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys_waiting: BTreeMap<String, String>,
 }
 
 /// A plugin the person kept. Putting a change under its name, with `generation` as the

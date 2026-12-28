@@ -132,8 +132,11 @@ impl Controller {
     /// configured one. Nobody does while a question of the editor is up, so that nothing can
     /// pose as part of it.
     fn popup_plugin(&self, surface: &str) -> Option<&LoadedPlugin> {
-        // The emergency key that suspends plugin changes belongs in this condition.
-        if self.prompt.is_some() || self.quit_confirm.is_some() || self.asks_to_connect() {
+        if self.suspended()
+            || self.prompt.is_some()
+            || self.quit_confirm.is_some()
+            || self.asks_to_connect()
+        {
             return None;
         }
         if !POPUP_SURFACES.contains(&surface) {
