@@ -1688,24 +1688,10 @@ impl PluginSupervisor {
             Err(msg) => {
                 loaded.failed_runs += 1;
                 replay.mark_failed(id, &msg);
-                loaded.last_error = Some(msg.clone());
-                let mut toasts = Vec::new();
-                if loaded.record_advice_fault(Instant::now()) {
-                    toasts.push(UiToast {
-                        severity: "warning".to_owned(),
-                        title: format!("Switched off advice for {plugin}"),
-                        detail: format!(
-                            "Command advice from `{plugin}` failed {ADVICE_FAULT_LIMIT} times in \
-                             {} seconds. Built-in commands run normally until the plugin changes.",
-                            ADVICE_FAULT_WINDOW.as_secs()
-                        ),
-                        action_cmd: String::new(),
-                    });
-                }
                 AdviceRun {
                     result: DispatchResult {
                         writes: Vec::new(),
-                        toasts,
+                        toasts: self.advice_failed(plugin, &msg),
                         rejected: out.rejected,
                         view_dirty: false,
                         telemetry: Some(out.telemetry),
@@ -1716,6 +1702,29 @@ impl PluginSupervisor {
                 }
             }
         }
+    }
+
+    /// Count a failed advice run of `plugin`: one of [`Self::dispatch_advice`], or one whose
+    /// writes the app cannot apply. The third within [`ADVICE_FAULT_WINDOW`] switches advice
+    /// off and answers with the notice about it.
+    pub fn advice_failed(&mut self, plugin: &str, why: &str) -> Vec<UiToast> {
+        let Some(loaded) = self.plugins.get_mut(plugin) else {
+            return Vec::new();
+        };
+        loaded.last_error = Some(why.to_owned());
+        if !loaded.record_advice_fault(Instant::now()) {
+            return Vec::new();
+        }
+        vec![UiToast {
+            severity: "warning".to_owned(),
+            title: format!("Switched off advice for {plugin}"),
+            detail: format!(
+                "Command advice from `{plugin}` failed {ADVICE_FAULT_LIMIT} times in \
+                 {} seconds. Built-in commands run normally until the plugin changes.",
+                ADVICE_FAULT_WINDOW.as_secs()
+            ),
+            action_cmd: String::new(),
+        }]
     }
 
     /// Run `update(state, event)`. On success the new state is kept and the run's writes

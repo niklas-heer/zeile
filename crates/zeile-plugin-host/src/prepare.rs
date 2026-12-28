@@ -18,7 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zeile_protocol::live::{
     LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule, LivePlace, LiveRule,
@@ -270,6 +270,21 @@ impl Prepared {
         if let JobKind::Live(target) = &mut self.job.kind {
             target.scope = scope;
         }
+        self
+    }
+
+    /// The keys the change binds, as its declaration writes them.
+    pub fn bound_keys(&self) -> &BTreeMap<String, String> {
+        static NONE: BTreeMap<String, String> = BTreeMap::new();
+        self.ready
+            .as_ref()
+            .map_or(&NONE, |ready| &ready.compiled.module.extensions.keys)
+    }
+
+    /// As [`PrepareJob::with_free_keys`], once it is known which keys the change binds.
+    #[must_use]
+    pub fn with_free_keys(mut self, free_keys: BTreeSet<String>) -> Self {
+        self.job = self.job.with_free_keys(free_keys);
         self
     }
 
