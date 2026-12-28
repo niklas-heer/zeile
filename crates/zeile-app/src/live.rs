@@ -52,6 +52,7 @@ use zeile_ui_rune::{
 };
 
 use self::style::Before;
+pub(crate) use self::style::check_look_setting;
 pub(crate) use self::work::bare;
 use self::work::{Put, Task};
 use crate::controller::{Controller, PROMPT_GUARD};

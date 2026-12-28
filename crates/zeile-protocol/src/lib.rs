@@ -112,7 +112,8 @@ pub use sources::{
 };
 pub use style::{
     Part, PartState, PartStyle, Prop, Rgba, Shape, StyleError, StyleRule, StyleSheet, StyleSource,
-    StyleTable, THEME_BASE_TOKENS, THEME_TOKENS, TokenTable, style_reference,
+    StyleTable, THEME_BASE_TOKENS, THEME_TOKENS, TokenTable, closest_names, no_such_part,
+    style_reference,
 };
 pub use syntax_query::{
     CheckedSyntaxQuery, DEFAULT_SYNTAX_QUERY_NODES, MAX_SYNTAX_KIND_BYTES,

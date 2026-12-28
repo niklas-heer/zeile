@@ -408,4 +408,6 @@ fn what_cannot_be_taken_back_is_refused() {
         assert!(e.message.contains(hint), "{}", e.message);
     }
     assert!(w.layers().is_empty());
+    let e = w.style(&mut agent, json!({"font_sise": 20})).unwrap_err();
+    assert!(e.message.contains("`font_size`"), "{}", e.message);
 }

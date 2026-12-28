@@ -11,7 +11,7 @@ use zeile_core::Severity;
 use zeile_protocol::live::{LiveError, LiveErrorCode};
 use zeile_protocol::{
     BarPosition, EditorConfig, EditorLayout, SETTINGS_CATALOG, SettingControl, SettingValue,
-    SidebarSide, StyleSheet, setting_descriptor,
+    SidebarSide, StyleSheet, closest_names, setting_descriptor,
 };
 use zeile_ui_rune::{LiveChangeState, LivePulseTarget};
 
@@ -107,6 +107,27 @@ const SIDES: [(&str, SidebarSide); 5] = [
 fn names<T>(values: &[(&str, T)]) -> String {
     let names: Vec<&str> = values.iter().map(|(name, _)| *name).collect();
     names.join(", ")
+}
+
+/// Refuses a setting that is not only about looks, and says which ones are. The clients ask
+/// this before they connect.
+pub(crate) fn check_look_setting(id: &str) -> Result<(), String> {
+    if SETTINGS.contains(&id) || LAYOUT.iter().any(|(name, _, _)| *name == id) {
+        return Ok(());
+    }
+    let known: Vec<&str> = catalog().map(|(id, _, _)| id).collect();
+    let close = closest_names(id, known.iter().copied());
+    let hint = match setting_descriptor(id).is_some() || close.is_empty() {
+        true => String::new(),
+        false => format!(
+            "There is no setting `{id}`; close names are `{}`. ",
+            close.join("`, `")
+        ),
+    };
+    Err(format!(
+        "{hint}A session can only change how the window looks: {}",
+        known.join(", ")
+    ))
 }
 
 /// Every setting a session may change: id, what it does, and what it accepts.
@@ -331,16 +352,7 @@ impl Controller {
         let invalid = |message: String| LiveError::new(LiveErrorCode::Invalid, message);
         let mut trial = EditorConfig::default();
         for (id, value) in &settings {
-            if !SETTINGS.contains(&id.as_str()) && !LAYOUT.iter().any(|(name, _, _)| name == id) {
-                let known: Vec<&str> = catalog().map(|(id, _, _)| id).collect();
-                return Err(LiveError::new(
-                    LiveErrorCode::NotFound,
-                    format!(
-                        "A session can only change how the window looks: {}",
-                        known.join(", ")
-                    ),
-                ));
-            }
+            check_look_setting(id).map_err(|why| LiveError::new(LiveErrorCode::NotFound, why))?;
             if value.is_null() {
                 continue;
             }

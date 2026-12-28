@@ -55,7 +55,7 @@ A rule names a part and only what changes. Everything else stays as it is.
 
 `inactive` means that another window in the split has the keyboard.
 
-If you name a part, a state or a property that does not exist, Zeile refuses the change and says which names fit.
+If you name a part, a state or a property that does not exist, Zeile refuses the change and says which names fit. For a part it names the closest ones.
 
 ## Colours
 

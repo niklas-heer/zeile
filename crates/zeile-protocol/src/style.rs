@@ -836,6 +836,54 @@ fn color_ref(text: &str) -> Option<ColorRef<'_>> {
     token_name(name).then_some(ColorRef::Token { name, percent })
 }
 
+/// Up to three of `names` that `asked` may have meant, the closest first.
+pub fn closest_names<'a>(asked: &str, names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let asked = asked.to_lowercase();
+    let count = asked.chars().count();
+    // Shorter ones are in too many names, and a long one is no typing mistake.
+    if !(3..=64).contains(&count) {
+        return Vec::new();
+    }
+    let mut near: Vec<(usize, &str)> = names
+        .into_iter()
+        .map(|name| (distance(&asked, name), name))
+        .filter(|(far, name)| {
+            name.contains(&asked) || asked.contains(name) || *far <= (count / 3).min(4)
+        })
+        .collect();
+    near.sort_by_key(|(far, _)| *far);
+    near.into_iter().take(3).map(|(_, name)| name).collect()
+}
+
+/// How many letters to add, drop or replace to turn `a` into `b`.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut before = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let replaced = before + usize::from(x != *y);
+            before = row[j + 1];
+            row[j + 1] = replaced.min(before + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// That no part is called `asked`, with the names that come closest.
+#[must_use]
+pub fn no_such_part(asked: &str) -> String {
+    let close = closest_names(asked, Part::ALL.iter().map(|part| part.id()));
+    if close.is_empty() {
+        return format!("there is no part `{asked}`; `zeile live api style` lists all of them");
+    }
+    format!(
+        "there is no part `{asked}`; close names are `{}` (`zeile live api style` lists all)",
+        close.join("`, `")
+    )
+}
+
 fn list<T: Copy>(items: &[T], id: impl Fn(T) -> &'static str) -> String {
     items.iter().map(|i| id(*i)).collect::<Vec<_>>().join(", ")
 }
@@ -936,8 +984,7 @@ impl StyleRule {
     }
 
     fn target(&self) -> Result<(Part, Option<PartState>), StyleError> {
-        let part = Part::from_id(&self.part)
-            .ok_or_else(|| StyleError(format!("there is no part `{}`", self.part)))?;
+        let part = Part::from_id(&self.part).ok_or_else(|| StyleError(no_such_part(&self.part)))?;
         if self.state.is_empty() {
             return Ok((part, None));
         }
@@ -1649,6 +1696,25 @@ mod tests {
             };
             let error = patch.validate_patch().unwrap_err().to_string();
             assert!(error.contains("`bad-name` is no token name"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_part_names_the_closest() {
+        for (asked, closest) in [
+            ("statusbar", "status"),
+            ("caret", "editor.caret"),
+            ("editor.carret", "editor.caret"),
+            ("completion.item", "completion"),
+            ("Tooolbar", "toolbar"),
+        ] {
+            let error = rule(asked, "").validate().unwrap_err().to_string();
+            assert!(error.contains(&format!("`{closest}`")), "{error}");
+        }
+        for asked in ["", "x", "nonexistent"] {
+            let error = rule(asked, "").validate().unwrap_err().to_string();
+            assert!(error.contains("`zeile live api style` lists all of them"));
+            assert!(!error.contains("close names"), "{error}");
         }
     }
 

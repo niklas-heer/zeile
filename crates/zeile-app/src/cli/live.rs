@@ -18,13 +18,13 @@ use zeile_protocol::live::{
     LiveOutcome, LivePlace, LiveRequest, LiveScope, LiveStatus, MAX_LIVE_SOURCE_BYTES,
     live_plugin_name,
 };
-use zeile_protocol::{Action, Part, StyleSheet, setting_descriptor};
+use zeile_protocol::{Action, Part, StyleSheet, no_such_part, setting_descriptor};
 use zeile_services::live::{
     LIVE_KEY_ENV, LIVE_SOCKET_ENV, LiveClient, LiveClientError, LiveInstance, live_instances,
     live_key, live_runtime_dir, live_secret,
 };
 
-use crate::live::guide;
+use crate::live::{check_look_setting, guide};
 use crate::styles::{rule_from, sheet_words};
 
 mod mcp;
@@ -373,7 +373,8 @@ impl PutFile {
 }
 
 /// `style` with what follows it: `editor.caret:insert shape=bar`, `$accent #ff8800` or a
-/// setting and its value. `null` takes any of them back.
+/// setting and its value. `null` takes any of them back, and one property as in `radius=null`.
+/// Names are checked here, so that nobody is asked about a typing mistake.
 fn style_request(target: &str, rest: &[&str]) -> Result<LiveRequest, String> {
     let mut sheet = StyleSheet::default();
     let mut settings = BTreeMap::new();
@@ -396,11 +397,17 @@ fn style_request(target: &str, rest: &[&str]) -> Result<LiveRequest, String> {
             props.push((name, value.to_owned()));
         }
         sheet.rules.push(rule_from(part, state, props)?);
+    } else if let Err(why) = check_look_setting(target) {
+        return Err(match setting_descriptor(target) {
+            Some(_) => why,
+            None => format!("{}. {why}", no_such_part(target)),
+        });
     } else {
         let text = rest.join(" ");
         let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
         settings.insert(target.to_owned(), value);
     }
+    sheet.validate_patch().map_err(|e| e.to_string())?;
     Ok(LiveRequest::Style { settings, sheet })
 }
 

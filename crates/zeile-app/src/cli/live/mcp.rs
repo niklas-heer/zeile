@@ -24,6 +24,7 @@ use zeile_protocol::live::{
 use zeile_protocol::{Action, StyleSheet};
 use zeile_services::live::{Line, LineReader, LiveClientError, MAX_LIVE_CLIENT_NAME};
 
+use crate::live::check_look_setting;
 use crate::styles::{TAKE_BACK, rule_from};
 
 use super::picture::{self, Studio};
@@ -494,10 +495,12 @@ impl StyleArguments {
                 .map(|(name, value)| (name.as_str(), word(value)));
             rule_from(&text("part"), &text("state"), props)
         });
-        Ok(StyleSheet {
+        let sheet = StyleSheet {
             tokens: tokens.collect(),
             rules: rules.collect::<Result<_, _>>()?,
-        })
+        };
+        sheet.validate_patch().map_err(|e| e.to_string())?;
+        Ok(sheet)
     }
 }
 
@@ -576,6 +579,9 @@ fn request(tool: &str, arguments: Value) -> Result<LiveRequest, String> {
         "zeile_style" => {
             let style: StyleArguments = read(arguments)?;
             let sheet = style.sheet()?;
+            for id in style.settings.keys() {
+                check_look_setting(id)?;
+            }
             if style.settings.is_empty() && sheet.is_empty() {
                 return Err("wrong arguments: give settings, tokens or rules".into());
             }
@@ -928,6 +934,8 @@ mod tests {
                 json!({"rules": [{"part": "status", "colour": null}]}),
                 "has: fg, bg",
             ),
+            (json!({"tokens": {"bad-name": null}}), "no token name"),
+            (json!({"settings": {"font_sise": 16}}), "`font_size`"),
             (json!({"sheet": {}}), "unknown field"),
         ] {
             let e = style(arguments).unwrap_err();
