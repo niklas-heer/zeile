@@ -1,6 +1,6 @@
 # Calm Popups
 
-A [Zeile](https://zeile.nheer.com/) plugin that draws two popups its own way. It is written in Morrow, Zeile's plugin language, and is a small starting point for popups of your own.
+A [Zeile](https://zeile.nheer.io/) plugin that draws two popups its own way. It is written in Morrow, Zeile's plugin language, and is a small starting point for popups of your own.
 
 - **The completion list** shows the detail of the chosen suggestion only, and says where you are, such as `16 of 40`.
 - **The key hints** put the keys that open more keys first, in three columns.

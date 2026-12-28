@@ -172,15 +172,16 @@ impl Theme {
                 &mut t.type_,
                 &mut t.keyword,
             ] {
-                *tone = legible(*tone, bg);
+                *tone = legible(*tone, bg, ink);
             }
         }
         Cow::Owned(t)
     }
 }
 
-/// `tone`, moved toward white or black until a sign in it can be told from `bg`.
-fn legible(tone: Color, bg: Color) -> Color {
+/// `tone`, moved toward the text colour `ink` until a sign in it can be told from `bg`, or
+/// toward white or black when the text itself is hard to read there.
+fn legible(tone: Color, bg: Color, ink: Color) -> Color {
     const ENOUGH: f32 = 3.0;
     let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
     let apart = |c: Color| {
@@ -190,12 +191,17 @@ fn legible(tone: Color, bg: Color) -> Color {
     if apart(tone) >= ENOUGH {
         return tone;
     }
-    // The end that is further away always gets there.
-    let end = if light(bg) < 0.18 { 1.0 } else { 0.0 };
+    let end = if apart(ink) >= ENOUGH {
+        [ink.r, ink.g, ink.b]
+    } else if light(bg) < 0.18 {
+        [1.0; 3]
+    } else {
+        [0.0; 3]
+    };
     let toward = |by: f32| Color {
-        r: tone.r + (end - tone.r) * by,
-        g: tone.g + (end - tone.g) * by,
-        b: tone.b + (end - tone.b) * by,
+        r: tone.r + (end[0] - tone.r) * by,
+        g: tone.g + (end[1] - tone.g) * by,
+        b: tone.b + (end[2] - tone.b) * by,
         a: tone.a,
     };
     (1..=10)
