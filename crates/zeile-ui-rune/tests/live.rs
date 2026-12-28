@@ -678,6 +678,7 @@ fn a_permission_for_a_live_module_shows_its_question_and_no_letters() {
         let last = words.filter(|e| e.text.as_deref() == Some("to answer."));
         let right = last.map(|e| e.rect[0] + e.rect[2]).next().unwrap();
         assert!(right <= hint[0] + hint[2] + 0.5, "the hint is whole");
+        std::thread::sleep(std::time::Duration::from_millis(400));
         click(&mut rt, "capability-approve");
         wait(&mut rt, 0.1);
         assert!(host(&rt).commands().iter().any(|c| matches!(

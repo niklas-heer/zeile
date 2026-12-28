@@ -702,11 +702,11 @@ fn conflict_banner(s: &UiState, c: &ConflictBanner, win_w: f32) -> El {
     let banner = if narrow {
         let choices = row().w_full().gap(10.0).flex_wrap();
         banner
-            .child(words.w_full().wrap())
+            .child(words.w_full().wrap_anywhere())
             .child(choices.child(theirs).child(mine))
     } else {
         banner
-            .child(words.grow(1.0).truncate())
+            .child(words.w(0.0).grow(1.0).wrap_anywhere())
             .child(theirs)
             .child(mine)
     };

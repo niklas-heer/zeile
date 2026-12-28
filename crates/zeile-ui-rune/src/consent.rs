@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use rune::{Tx, WakeKey};
 use zeile_core::{KeyInput, LogicalKey};
 
+use crate::git_workbench::{DISCARD_LINES, DISCARD_TEXT};
 use crate::host::{
     CapabilityPrompt, ConflictBanner, EditorHost, GitPromptKind, GitPromptState, QuitConfirm,
 };
@@ -19,9 +20,11 @@ use crate::overlay::{PROMPT_LINES, PROMPT_TEXT, QUIT_LINES, QUIT_TEXT};
 use crate::sight::{self, Seen, Spot};
 use crate::state::UiState;
 
-/// How long a question is in sight before a click on its yes counts, and how long a page of it
-/// stays before the next yes.
+/// How long a question is in sight before a click on its yes counts, and how long more of its
+/// text is in sight before any yes counts again.
 const REST: Duration = Duration::from_millis(500);
+/// A permission says itself when it takes an answer, a little later than this.
+const PERMISSION_REST: Duration = Duration::from_millis(350);
 /// How long after a frame a window at rest looks at a question again.
 const LOOK: Duration = Duration::from_millis(100);
 const LOOK_KEY: WakeKey = WakeKey::new(5);
@@ -57,7 +60,8 @@ impl Kind {
         match self {
             Self::Permission => Some((PROMPT_LINES, PROMPT_TEXT)),
             Self::Quit => Some((QUIT_LINES, QUIT_TEXT)),
-            Self::Discard | Self::Conflict => None,
+            Self::Discard => Some((DISCARD_LINES, DISCARD_TEXT)),
+            Self::Conflict => None,
         }
     }
 }
@@ -124,8 +128,8 @@ pub(crate) struct Asked {
     /// The size of a text that scrolls, and how much of it was in sight, from its start.
     text: Option<(f32, f32)>,
     read: f32,
-    /// When a yes last went on to the next page.
-    turned: Option<Instant>,
+    /// When more of it came into sight than the first look showed.
+    more: Option<Instant>,
     /// When the window was drawn, and whether [`poll`] has to look since then.
     drawn: Instant,
     look: bool,
@@ -140,10 +144,19 @@ impl Asked {
             since: None,
             text: None,
             read: 0.0,
-            turned: None,
+            more: None,
             drawn: Instant::now(),
             look: true,
         }
+    }
+
+    /// Whether all of it is at its place for long enough that a click is meant for it.
+    fn rested(&self) -> bool {
+        let rest = match self.kind {
+            Kind::Permission => PERMISSION_REST,
+            _ => REST,
+        };
+        self.since.is_some_and(|at| at.elapsed() >= rest)
     }
 
     fn is_read(&self) -> bool {
@@ -163,14 +176,19 @@ impl Asked {
         self.since.get_or_insert_with(Instant::now);
         // In a place of another width the lines are others.
         let size = found.text.map(|[.., w, h]| (w, h));
+        let first = self.text.is_none();
         if size != self.text {
             self.text = size;
             self.read = 0.0;
         }
         if let Some((from, to)) = found.part
             && from <= self.read + 1.0
+            && to > self.read
         {
-            self.read = self.read.max(to);
+            self.read = to;
+            if !first {
+                self.more = Some(Instant::now());
+            }
         }
     }
 }
@@ -317,14 +335,40 @@ pub(crate) fn is_yes(s: &UiState, key: KeyInput) -> Option<Kind> {
     }
 }
 
-/// Does `act` if the person sees the question it answers. If only a part of its text was in
-/// sight, the yes goes on to the next part.
+/// Does `act` if the person sees the question it answers, and saw it before the key. If only a
+/// part of its text was in sight, the yes goes on to the next part.
 pub(crate) fn yes(
     s: &UiState,
     tx: &mut Tx,
     kind: Kind,
     act: impl FnOnce(&mut UiState, &mut Tx) + 'static,
 ) {
+    answer(s, tx, kind, |asked| asked.since.is_some(), act);
+}
+
+/// The same for a click on the yes.
+pub(crate) fn click(
+    s: &UiState,
+    tx: &mut Tx,
+    kind: Kind,
+    act: impl FnOnce(&mut UiState, &mut Tx) + 'static,
+) {
+    answer(s, tx, kind, Asked::rested, act);
+}
+
+/// Does `act` if the question is `ready`, both by what was known of it and in the last frame.
+fn answer(
+    s: &UiState,
+    tx: &mut Tx,
+    kind: Kind,
+    ready: fn(&Asked) -> bool,
+    act: impl FnOnce(&mut UiState, &mut Tx) + 'static,
+) {
+    let open = s.questions.borrow();
+    if !open.iter().any(|q| q.kind == kind && ready(q)) {
+        return;
+    }
+    drop(open);
     let Some(question) = Question::open(&*s.host, kind) else {
         return;
     };
@@ -337,35 +381,15 @@ pub(crate) fn yes(
             return;
         };
         asked.saw(found.as_ref());
-        if found.is_none_or(|f| f.seen != Seen::Clear)
-            || asked.turned.is_some_and(|at| at.elapsed() < REST)
-        {
+        if !ready(asked) || asked.more.is_some_and(|at| at.elapsed() < REST) {
             return;
         }
         if asked.is_read() {
             drop(open);
             act(s, tx);
         } else if let Some((place, _)) = kind.text() {
-            asked.turned = Some(Instant::now());
+            asked.more = Some(Instant::now());
             tx.scroll_to_instant(place, 0.0, (asked.read - OVERLAP).max(0.0));
         }
     });
-}
-
-/// The same for a click on the yes.
-pub(crate) fn click(
-    s: &UiState,
-    tx: &mut Tx,
-    kind: Kind,
-    act: impl FnOnce(&mut UiState, &mut Tx) + 'static,
-) {
-    let open = s.questions.borrow();
-    let asked = open.iter().find(|q| q.kind == kind);
-    // A permission has a time of its own, which typing starts again.
-    let rested = kind == Kind::Permission
-        || asked.is_some_and(|q| q.since.is_some_and(|at| at.elapsed() >= REST));
-    drop(open);
-    if rested {
-        yes(s, tx, kind, act);
-    }
 }

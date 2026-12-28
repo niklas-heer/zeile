@@ -9,10 +9,10 @@ use zeile_core::Workspace;
 use zeile_protocol::{StyleRule, StyleSheet, UiToast};
 use zeile_ui_rune::{
     AgentApprovalView, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadState,
-    CapabilityPrompt, ConflictBanner, EditorHost, GitPromptKind, GitPromptState, GitWorkbenchCmd,
-    GitWorkbenchView, LaunchSpec, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveUi,
-    PickerKind, PickerOverlay, PickerRow, QuitConfirm, SimpleHost, StyleLayer, StyleOwner,
-    UiCommand, UiOverlay, UiState,
+    CapabilityAsk, CapabilityPrompt, ConflictBanner, EditorHost, GitPromptKind, GitPromptState,
+    GitWorkbenchCmd, GitWorkbenchView, LaunchSpec, LiveChangeState, LiveChangeView, LiveClientView,
+    LiveCmd, LiveUi, PickerKind, PickerOverlay, PickerRow, QuitConfirm, SimpleHost, StyleLayer,
+    StyleOwner, UiCommand, UiOverlay, UiState,
 };
 
 const WINDOW: (f32, f32) = (1280.0, 800.0);
@@ -478,10 +478,155 @@ fn a_permission_out_of_sight_is_not_given() {
         }
         settle(&mut rt);
         yes(&mut rt);
+        assert!(!answered(&rt, &give), "{size:?}: the end only just came");
+        long_enough();
+        yes(&mut rt);
         assert!(answered(&rt, &give), "{size:?}: scrolled");
         let mut rt = ask(2, size);
+        long_enough();
         yes(&mut rt);
         assert!(answered(&rt, &give), "{size:?}: all of it is in sight");
+    }
+}
+
+/// Every word of a question is inside its card, however long the names in it are.
+#[test]
+fn a_long_name_stays_inside_its_question() {
+    let word = "a_long_name_".repeat(12);
+    let path = format!("crates/{word}/src/{word}.txt");
+    let plugin = |ask: Option<CapabilityAsk>| {
+        let mut host = SimpleHost::new(Workspace::with_text("text\n"));
+        host.set_capability_prompt(Some(CapabilityPrompt {
+            plugin: word.clone(),
+            lines: vec![word.clone(), "last".into()],
+            expanded: true,
+            ask,
+        }));
+        host
+    };
+    let file = || {
+        let mut host = discard();
+        let mut view = host.git_workbench().unwrap().clone();
+        view.prompt.as_mut().unwrap().kind = GitPromptKind::ConfirmDiscard {
+            label: path.clone(),
+            is_hunk: false,
+        };
+        host.set_git_workbench(Some(view));
+        host
+    };
+    let quit = || {
+        let mut host = SimpleHost::new(Workspace::with_text("text\n"));
+        host.set_quit_confirm(Some(QuitConfirm {
+            dirty: 1,
+            live: vec![word.clone()],
+        }));
+        host
+    };
+    let banner = || {
+        let mut host = SimpleHost::new(Workspace::with_text("text\n"));
+        host.set_conflict(Some(ConflictBanner {
+            path: path[..150].into(),
+            live: None,
+        }));
+        host
+    };
+    let ask = CapabilityAsk {
+        title: format!("{word} wants a key"),
+        detail: word.clone(),
+        yes: "Allow".into(),
+        ..CapabilityAsk::default()
+    };
+    for size in [(420.0, 400.0), (600.0, 500.0), WINDOW] {
+        for (card, host) in [
+            ("capability-card", plugin(None)),
+            ("capability-card", plugin(Some(ask.clone()))),
+            ("git-prompt", file()),
+            ("quit-card", quit()),
+            ("conflict-banner", banner()),
+        ] {
+            let rt = open(host, vec![], size);
+            let [x, _, w, _] = el(&rt, card).rect;
+            let all = rt.elements();
+            let part = |e: &&ElementInfo| e.path.split('/').any(|part| part == card);
+            let inside: Vec<_> = all.iter().filter(|e| part(e)).collect();
+            assert!(inside.len() > 3, "{card}");
+            for e in inside {
+                let [ex, _, ew, _] = e.rect;
+                let at = (e.key.as_deref(), e.text.as_deref(), e.rect);
+                assert!(ex >= x - 0.5 && ex + ew <= x + w + 0.5, "{card}: {at:?}");
+            }
+        }
+    }
+    // In a low window it scrolls, and has to be read.
+    let mut rt = open(file(), vec![], (420.0, 230.0));
+    enter(&mut rt);
+    assert!(!thrown_away(&rt), "the end was not in sight");
+    for _ in 0..5 {
+        long_enough();
+        enter(&mut rt);
+    }
+    assert!(thrown_away(&rt));
+}
+
+/// What a resize moves under the pointer, or brings into sight, is read before a yes counts.
+#[test]
+fn a_resize_starts_the_time_of_a_question_again() {
+    let reload = UiCommand::ConflictDecision {
+        reload_from_disk: true,
+    };
+    let give = UiCommand::CapabilityDecision {
+        plugin: "notes".into(),
+        approve: true,
+    };
+    let long = || {
+        let mut host = SimpleHost::new(Workspace::with_text("text\n"));
+        host.set_capability_prompt(Some(CapabilityPrompt {
+            plugin: "notes".into(),
+            lines: (0..12).map(|i| format!("editor.call_{i}")).collect(),
+            ..CapabilityPrompt::default()
+        }));
+        host
+    };
+    let banner = || conflict(None);
+    type Resize = (
+        fn() -> SimpleHost,
+        (f32, f32),
+        (f32, f32),
+        &'static str,
+        UiCommand,
+    );
+    let cases: [Resize; 2] = [
+        (
+            banner,
+            (920.0, 500.0),
+            (520.0, 500.0),
+            "conflict-reload",
+            reload,
+        ),
+        (
+            long,
+            (420.0, 230.0),
+            (1000.0, 700.0),
+            "capability-approve",
+            give,
+        ),
+    ];
+    for (host, from, to, button, yes) in cases {
+        for frames in 1..4 {
+            let mut rt = open(host(), vec![], from);
+            long_enough();
+            rt.set_viewport(to, 2.0);
+            for _ in 0..frames {
+                rt.frame(1.0 / 60.0);
+            }
+            press(&mut rt, button);
+            settle(&mut rt);
+            assert!(!answered(&rt, &yes), "{button} after {frames} frames");
+            long_enough();
+            press(&mut rt, button);
+            settle(&mut rt);
+            assert!(answered(&rt, &yes), "{button}");
+        }
     }
 }
 

@@ -637,9 +637,24 @@ fn the_quit_question_takes_no_text_and_no_held_key() {
         c.studio.drawer.visible = true;
         c.studio.drawer.focused = true;
         assert!(!c.on_close_request());
-        let mut rt = zeile_ui_rune::build_app(Box::new(c), Default::default())
-            .headless_runtime((900.0, 600.0), rune::Env::new(true, 1.0));
-        rt.frame(0.0);
+        zeile_ui_rune::build_app(Box::new(c), Default::default())
+            .headless_runtime((900.0, 600.0), rune::Env::new(true, 1.0))
+    };
+    // The key was on its way when the question came up.
+    let mut rt = ask();
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("q".into()),
+        mods: rune::Mods::default(),
+    });
+    for _ in 0..40 {
+        rt.frame(0.02);
+    }
+    assert!(!rt.state.host_as::<Controller>().unwrap().quit_requested());
+    let ask = || {
+        let mut rt = ask();
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
         rt
     };
     let press = |rt: &mut rune::Runtime<zeile_ui_rune::UiState>, text: &str| {

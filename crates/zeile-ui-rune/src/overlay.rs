@@ -1941,7 +1941,7 @@ pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm, window: (f32, f32), more: b
                     .key(QUIT_TEXT)
                     .font(TextStyle::new(12.5, 400.0))
                     .color(t.muted)
-                    .wrap(),
+                    .wrap_anywhere(),
             ),
         )
         .children(read_on(t, more, "quit"))
@@ -2160,7 +2160,7 @@ pub(crate) const QUIT_LINES: &str = "quit-lines";
 pub(crate) const QUIT_TEXT: &str = "quit-message";
 
 /// Text of a question that scrolls when its card is full, so the answers stay in view.
-fn reading(gap: f32) -> El {
+pub(crate) fn reading(gap: f32) -> El {
     col()
         .key(PROMPT_LINES)
         .w_full()
@@ -2175,7 +2175,7 @@ fn reading(gap: f32) -> El {
 }
 
 /// Under a question whose text was not in sight up to its end.
-fn read_on(t: &Theme, more: bool, to: &str) -> Option<El> {
+pub(crate) fn read_on(t: &Theme, more: bool, to: &str) -> Option<El> {
     more.then(|| {
         text(format!("Scroll through all of it to {to}."))
             .key("prompt-more")
@@ -2229,7 +2229,7 @@ fn ask_modal(
             .font(TextStyle::new(12.5, 400.0))
             .color(t.muted)
             .min_w(0.0)
-            .wrap()
+            .wrap_anywhere()
     };
     let head = row()
         .w_full()
@@ -2255,7 +2255,7 @@ fn ask_modal(
                         .color(t.text)
                         .live_region(rune::LiveRegion::Polite)
                         .min_w(0.0)
-                        .wrap(),
+                        .wrap_anywhere(),
                 )
                 .child(quiet(&ask.detail)),
         );
@@ -2264,7 +2264,7 @@ fn ask_modal(
             .font(TextStyle::new(12.5, 450.0))
             .color(t.text)
             .min_w(0.0)
-            .wrap()
+            .wrap_anywhere()
     };
     let list = p.lines.iter().map(line).collect();
     let button = |key: &'static str, label: &str, approve: bool| {
@@ -2376,17 +2376,19 @@ pub(crate) fn capability_modal(
             format!("Allow plugin “{}”?", p.plugin)
         })
         .font(TextStyle::new(16.0, 700.0))
-        .color(t.text),
+        .color(t.text)
+        .min_w(0.0)
+        .wrap_anywhere(),
         text("Morrow proves statically which editor functions this plugin can reach:")
             .font(TextStyle::new(12.5, 400.0))
             .color(t.muted)
-            .wrap(),
+            .wrap_anywhere(),
     ];
     let line = |line: &str, color| {
         text(format!("• {line}"))
             .font(TextStyle::new(12.5, 400.0))
             .color(color)
-            .wrap()
+            .wrap_anywhere()
     };
     let list = if p.lines.is_empty() {
         vec![line("nothing: the plugin is pure", t.success)]

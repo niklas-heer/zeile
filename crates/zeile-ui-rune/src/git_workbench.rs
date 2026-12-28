@@ -4460,6 +4460,11 @@ pub(crate) fn toggle_switch(t: &Theme, on: bool) -> El {
 /// The least room the question before a discard takes.
 const DISCARD_ROOM: (f32, f32) = (524.0, 380.0);
 const DISCARD_W: f32 = 500.0;
+/// How far below the top of the workbench it hangs.
+const DISCARD_TOP: f32 = 120.0;
+/// Where its text scrolls when it is long, and all of that text.
+pub(crate) const DISCARD_LINES: &str = "git-prompt-lines";
+pub(crate) const DISCARD_TEXT: &str = "git-prompt-text";
 
 /// The question before a discard. It lies over the window and its notices, because Enter says
 /// yes to it. It hangs in the workbench, `room`, where that is large enough.
@@ -4471,17 +4476,18 @@ pub(crate) fn discard_question(
     let prompt = s.host.git_workbench()?.prompt.as_ref();
     let p = prompt.filter(|p| is_discard(p))?;
     let t = &s.plain_theme();
+    let more = consent::has_more(s, consent::Kind::Discard);
     let roomy = room.filter(|[_, y, w, h]| {
         *w >= DISCARD_ROOM.0 && *h >= DISCARD_ROOM.1 && y + h <= window.1 + 0.5
     });
     if let Some([x, y, w, h]) = roomy {
-        let card = discard_card(t, p, DISCARD_W);
+        let size = (DISCARD_W, h - DISCARD_TOP - 12.0);
+        let card = discard_card(t, p, size, more);
         let scrim = discard_scrim(t).absolute(x, y).w(w).h(h);
-        return Some(scrim.pt(120.0).child(card));
+        return Some(scrim.pt(DISCARD_TOP).child(card));
     }
-    let card = discard_card(t, p, (window.0 - 24.0).min(DISCARD_W))
-        .max_h((window.1 - 24.0).max(0.0))
-        .mt(12.0);
+    let size = ((window.0 - 24.0).min(DISCARD_W), window.1 - 24.0);
+    let card = discard_card(t, p, size, more).mt(12.0);
     Some(discard_scrim(t).child(card))
 }
 
@@ -4495,7 +4501,7 @@ fn discard_scrim(t: &Theme) -> El {
 }
 
 /// Asks before changes are lost. `t` is the plain theme, so no style hides the choices.
-fn discard_card(t: &Theme, p: &GitPromptState, width: f32) -> El {
+fn discard_card(t: &Theme, p: &GitPromptState, (width, height): (f32, f32), more: bool) -> El {
     let what = match &p.kind {
         GitPromptKind::ConfirmDiscard {
             label,
@@ -4506,19 +4512,17 @@ fn discard_card(t: &Theme, p: &GitPromptState, width: f32) -> El {
         }
         _ => String::new(),
     };
-    let narrow = width < DISCARD_W;
     let title = text(what)
         .key("git-prompt-title")
         .font(TextStyle::new(14.5, 700.0))
         .color(t.text)
+        .w(0.0)
+        .grow(1.0)
         .min_w(0.0)
-        .wrap();
-    let title = if narrow {
-        title.w(0.0).grow(1.0)
-    } else {
-        title
-    };
+        .wrap_anywhere();
     let title = row()
+        .w_full()
+        .min_w(0.0)
         .gap(9.0)
         .center_y()
         .child(icons::glyph("undo", 16.0, t.error))
@@ -4527,17 +4531,21 @@ fn discard_card(t: &Theme, p: &GitPromptState, width: f32) -> El {
         .font(TextStyle::new(12.0, 400.0))
         .color(t.muted)
         .wrap();
+    let says = col()
+        .key(DISCARD_TEXT)
+        .w_full()
+        .min_w(0.0)
+        .shrink_by(0.0)
+        .gap(10.0)
+        .child(title)
+        .child(words);
     let card = frosted_card(t, "git-prompt", width)
+        .max_h(height.max(0.0))
         .padding(18.0)
         .gap(10.0)
-        .border(1.0, t.error.alpha(0.55));
-    let card = if narrow {
-        let body = col().w_full().min_w(0.0).min_h(0.0).shrink_by(1.0);
-        let body = body.gap(10.0).scroll(ScrollSpec::default());
-        card.child(body.child(title.w_full().min_w(0.0)).child(words))
-    } else {
-        card.child(title).child(words)
-    };
+        .border(1.0, t.error.alpha(0.55))
+        .child(crate::overlay::reading(0.0).key(DISCARD_LINES).child(says))
+        .children(crate::overlay::read_on(t, more, "discard"));
     card.child(
         row()
             .w_full()
