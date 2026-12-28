@@ -71,6 +71,7 @@ Commands:
                                      bind insert:C-j move_down; `null` gives it back
   api [WORDS]                        search the plugin interface; without words, the guide
   api style [WORD]                   parts, states and properties that `style` knows
+  api bind [WORD]                    commands that a key can run and a plugin can change
   source NAME                        source of a live module or a built-in tool
   status                             modules, scope and overrides
   list                               running editors

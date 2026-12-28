@@ -603,6 +603,10 @@ fn parts_and_colours_are_restyled_and_taken_back() {
     );
     let (_, out, _) = cli(&env, &["api", "style", "editor.caret:insert"]);
     assert!(out.starts_with("editor.caret"), "{out}");
+    let (_, help, _) = cli(&env, &["help"]);
+    assert!(help.contains("api bind [WORD]"), "{help}");
+    let (_, out, _) = cli(&env, &["api", "bind", "save"]);
+    assert!(out.contains("(sealed)"), "{out}");
     let (_, out, _) = cli(&env, &["api", "style", "zzz"]);
     assert!(out.contains("These exist: "), "{out}");
 }

@@ -215,7 +215,7 @@ zeile> :bind insert:C-j move_down
 zeile> :bind C-y null
 ```
 
-A key counts in normal mode unless you put `insert:` or `select:` in front. The command is one you could write in `keybindings`, or `MODULE:COMMAND` for a command of a live module. `null` gives the key back. `:api bind` followed by a word searches the commands.
+A key counts in normal mode unless you put `insert:` or `select:` in front. The command is one you could write in `keybindings`, or `MODULE:COMMAND` for a command of a live module. `null` gives the key back. `:api bind` followed by a word searches the commands and says which ones are sealed.
 
 A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. The shortcuts for copy, cut and paste count too. Your yes holds until you undo the change or end the session. If you hand the work to another agent, the keys go.
 

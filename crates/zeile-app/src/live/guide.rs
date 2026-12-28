@@ -247,6 +247,9 @@ fn style_api(asked: &str) -> String {
     })
 }
 
+/// What the list says about a sealed command.
+const SEALED: &str = " (sealed)";
+
 /// The commands a key can run that fit all of `words`.
 fn commands(words: &[&str]) -> String {
     let fits = |line: &String| {
@@ -254,13 +257,23 @@ fn commands(words: &[&str]) -> String {
         words.iter().all(|word| line.contains(word))
     };
     let lines: Vec<String> = zeile_core::CommandId::all()
-        .map(|command| format!("{}: {}", command.name(), command.description()))
+        .map(|command| {
+            let sealed = if command.is_sealed() { SEALED } else { "" };
+            format!("{}: {}{sealed}", command.name(), command.description())
+        })
         .filter(fits)
         .collect();
     if lines.is_empty() {
         return "No command fits. `bind` alone lists all of them.".into();
     }
-    format!("Commands a key can run:\n{}", lines.join("\n"))
+    let mut text = format!("Commands a key can run:\n{}", lines.join("\n"));
+    if lines.iter().any(|line| line.ends_with(SEALED)) {
+        text.push_str(
+            "\n\nA sealed command always works as it is. Another free key may run it, but no \
+             plugin and no client can put `advice` around it or take the keys it has.",
+        );
+    }
+    text
 }
 
 /// The items that fit `words`, best first.
@@ -444,6 +457,20 @@ test "syntax" {
         assert!(!api("agent command setting").contains("Setting `agent_command`"));
         for query in ["a", "e", "node", "editor list string"] {
             assert!(api(query).len() < MAX_ANSWER + 4096, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_search_for_commands_says_which_are_sealed() {
+        let save = api("bind save");
+        assert!(save.contains("\nsave: ") && save.contains(SEALED), "{save}");
+        assert!(save.contains("no plugin and no client"), "{save}");
+        let down = api("bind move_down");
+        assert!(down.contains("\nmove_down: ") && !down.contains("sealed"));
+        for line in api("bind").lines().skip(1).filter(|l| l.contains(": ")) {
+            let name = line.split(": ").next().unwrap();
+            let command = zeile_core::CommandId::from_name(name).unwrap();
+            assert_eq!(command.is_sealed(), line.ends_with(SEALED), "{line}");
         }
     }
 
