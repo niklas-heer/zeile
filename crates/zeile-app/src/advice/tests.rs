@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use zeile_core::{CommandId, KeyInput, LanguageId, LogicalKey};
+use zeile_core::{CommandId, KeyAction, KeyInput, KeymapPreset, LanguageId, LogicalKey, Mode};
 use zeile_ui_rune::{EditorHost as _, UiCommand};
 
 use crate::controller::{Controller, ControllerOptions};
@@ -334,6 +334,53 @@ fn a_plugin_that_goes_takes_its_advice_along() {
     e.plugin("gone", "");
     e.keys("d");
     assert_eq!(e.text(), "bc");
+}
+
+#[test]
+fn nobody_steps_in_when_someone_presses_escape() {
+    let esc = KeyInput::new(LogicalKey::Escape);
+    for preset in KeymapPreset::all() {
+        let mut e = Editor::open("advice-escape", "abc");
+        e.c.set_keymap_preset(*preset);
+        let modes = [Mode::Normal, Mode::Insert, Mode::Select];
+        let mut runs: Vec<CommandId> = modes
+            .iter()
+            .flat_map(|mode| e.c.ws.keymap().bindings(*mode))
+            .filter(|(keys, _)| keys.contains(&esc))
+            .filter_map(|(_, action)| match action {
+                KeyAction::Command(command) => Some(command),
+                KeyAction::AwaitChar { .. } => None,
+            })
+            .collect();
+        assert!(!runs.is_empty(), "{preset}");
+        // `config.mr` may give the key any command.
+        runs.push(CommandId::MoveRight);
+        let caught: Vec<_> = runs
+            .iter()
+            .filter(|command| !command.is_sealed())
+            .map(|command| advice(&command.name(), "Instead", "caught"))
+            .collect();
+        e.advise("catch", &caught);
+        for mode in modes {
+            let command = match mode {
+                Mode::Insert => CommandId::InsertBefore,
+                Mode::Select => CommandId::SelectMode,
+                _ => CommandId::NormalMode,
+            };
+            e.c.run_command(command);
+            e.c.handle_key(esc);
+            assert_eq!(e.text(), "abc", "{preset} {mode:?}");
+        }
+        for mode in modes {
+            let km = e.c.ws.keymap_mut();
+            km.bind(mode, &[esc], CommandId::MoveRight);
+        }
+        e.c.handle_key(esc);
+        assert_eq!(e.text(), "abc", "{preset}: a key of config.mr");
+        // The same command from elsewhere is as open to plugins as any other.
+        e.c.run_command(CommandId::MoveRight);
+        assert_eq!(e.text(), "caught abc", "{preset}");
+    }
 }
 
 #[test]

@@ -196,7 +196,7 @@ Call `editor.call_original()` in an `Instead` action to run the built-in command
 
 The action runs while the user waits for the key press, so it gets 50,000 units of fuel and 2 milliseconds. If it fails or takes longer, Zeile drops its edits and the built-in command runs as usual. Zeile also checks all writes of the action before it makes the first one. If one is not possible, it makes none of them and runs the built-in command. Zeile switches the advice of a plugin off after three failures within five seconds. In such an action you can request a timer or `zeile.compute`, but no other work.
 
-The user approves the keys and commands when they approve the plugin. No plugin can take `Escape`, or change commands that save, undo, quit, type text or open the command palette. `Ctrl+Alt+Escape` switches everything here off, and on again.
+The user approves the keys and commands when they approve the plugin. No plugin can take `Escape`, or change commands that save, undo, quit, type text or open the command palette. When the user presses `Escape`, its command runs without advice. `Ctrl+Alt+Escape` switches everything here off, and on again.
 
 ## Ask for text from a command
 

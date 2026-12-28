@@ -3738,6 +3738,9 @@ impl EditorHost for Controller {
         self.note_input();
         self.dismiss_uninvited();
         self.settle_layers();
+        // Whatever Escape is bound to, it is a way out and nobody steps in.
+        let escape = key.key == LogicalKey::Escape;
+        let quiet = escape && self.extensions.advice.quiet(true);
         let used = if self.prompt.is_some() {
             self.prompt_key(key)
         } else if let Some(used) = self.quit_confirm_key(key) {
@@ -3765,6 +3768,9 @@ impl EditorHost for Controller {
                 KeyStep::Done(out) => self.handle_outcome(out),
             }
         };
+        if escape {
+            self.extensions.advice.quiet(quiet);
+        }
         // A composition belongs to Insert mode in the buffer; leaving it (or opening an
         // overlay) drops whatever the input method still showed.
         if self.ws.ime_preedit().is_some()

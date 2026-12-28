@@ -79,6 +79,11 @@ impl Advice {
         self.table = table;
     }
 
+    /// Whether commands run without advice from now on. Returns what it was.
+    pub(crate) const fn quiet(&mut self, quiet: bool) -> bool {
+        std::mem::replace(&mut self.running, quiet)
+    }
+
     fn of(&self, command: &CommandId) -> Option<Rc<[Entry]>> {
         if self.table.0.is_empty() || self.running {
             return None;

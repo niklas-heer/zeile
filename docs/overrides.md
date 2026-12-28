@@ -83,6 +83,8 @@ If you only want other colours or sizes, a [style](styling.md) is enough.
 
 ## What cannot be taken
 
-These commands, and the keys that run them, always do what Zeile says: save, undo, redo, quit, close without saving, Escape, plain typing, Backspace and Delete, the command palette, reloading the config and plugins, the plugin manager and the Ask field. Only `config.mr` can bind those keys to something else.
+These commands, and the keys that run them, always do what Zeile says: save, undo, redo, quit, close without saving, going back to Normal mode, plain typing, Backspace and Delete, the command palette, reloading the config and plugins, the plugin manager and the Ask field. Only `config.mr` can bind those keys to something else.
+
+Nothing can step in when you press `Escape`. No plugin or live session can bind this key. If `Escape` runs a command that a plugin changed, you get the built-in command.
 
 `Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) suspends the keys, overrides, popups and styles of all plugins and live sessions. It works in every window and at any time. Press it again to bring them back.
