@@ -19,6 +19,8 @@ use crate::controller::Controller;
 pub(crate) struct Styles {
     rev: u64,
     layers: Vec<StyleLayer>,
+    /// The version of each layer's sheet, in the same order.
+    versions: Vec<Option<(u64, u64)>>,
     /// Mistakes the person has read about and that are still there.
     told: Vec<(StyleOwner, String)>,
 }
@@ -30,6 +32,15 @@ impl Styles {
             layers: &self.layers,
         }
     }
+}
+
+/// One sheet that counts now.
+struct Source<'a> {
+    owner: StyleOwner,
+    sheet: &'a StyleSheet,
+    /// Changes with the sheet, so that an equal one needs no look at its rules. That look
+    /// takes longer than a frame may, for a large sheet. Live sheets are small and have none.
+    version: Option<(u64, u64)>,
 }
 
 /// Colours that a sheet names and nothing defines, with the index of the sheet.
@@ -119,12 +130,20 @@ pub(crate) fn rule_from<'a>(
 
 impl Controller {
     /// Every sheet that counts now, weakest first.
-    fn style_sources(&self) -> Vec<(StyleOwner, &StyleSheet)> {
+    fn style_sources(&self) -> Vec<Source<'_>> {
         let mut found = Vec::new();
-        if let Some(sheet) = self.custom_themes.style(&self.theme_id) {
-            found.push((StyleOwner::Theme(self.theme_id.clone()), sheet));
+        if let Some((made, sheet)) = self.custom_themes.style(&self.theme_id) {
+            found.push(Source {
+                owner: StyleOwner::Theme(self.theme_id.clone()),
+                sheet,
+                version: Some((made, 0)),
+            });
         }
-        found.push((StyleOwner::Config, &self.config.config().style));
+        found.push(Source {
+            owner: StyleOwner::Config,
+            sheet: &self.config.config().style,
+            version: Some((self.config.generation(), 0)),
+        });
         // The way out takes back everything but the person's own files.
         if !self.live_paused() {
             let mut running: Vec<_> = self
@@ -134,38 +153,50 @@ impl Controller {
                 .filter(|(_, sheet)| !sheet.is_empty())
                 .collect();
             running.sort_by_key(|(p, _)| (p.live().is_some(), p.version().loaded()));
-            found.extend(
-                running
-                    .into_iter()
-                    .map(|(p, sheet)| (StyleOwner::Plugin(p.name.clone()), sheet)),
-            );
-            found.extend(self.live_sheets());
+            found.extend(running.into_iter().map(|(p, sheet)| Source {
+                owner: StyleOwner::Plugin(p.name.clone()),
+                sheet,
+                version: Some((p.version().loaded(), p.version().generation())),
+            }));
+            found.extend(self.live_sheets().map(|(owner, sheet)| Source {
+                owner,
+                sheet,
+                version: None,
+            }));
         }
-        found.retain(|(_, sheet)| !sheet.is_empty());
+        found.retain(|source| !source.sheet.is_empty());
         found
     }
 
     /// Rebuilds the stack if a sheet came, went or changed. Runs before every frame.
     pub(crate) fn refresh_styles(&mut self) {
         let now = self.style_sources();
-        let held = &self.styles.layers;
-        let same = now.len() == held.len()
-            && now
-                .iter()
-                .zip(held)
-                .all(|((owner, sheet), l)| *owner == l.owner && **sheet == *l.sheet);
+        let held = &self.styles;
+        let versions: Vec<_> = now.iter().map(|source| source.version).collect();
+        let is_held = |i: usize, source: &Source| {
+            let layer = &held.layers[i];
+            source.owner == layer.owner
+                && ((source.version.is_some() && source.version == held.versions[i])
+                    || *source.sheet == *layer.sheet)
+        };
+        let same = now.len() == held.layers.len()
+            && now.iter().enumerate().all(|(i, source)| is_held(i, source));
         if same {
+            // Saving the config makes a new version of the same look.
+            self.styles.versions = versions;
             return;
         }
         let layers: Vec<StyleLayer> = now
             .into_iter()
-            .map(|(owner, sheet)| {
-                let known = held.iter().find(|l| l.owner == owner && *l.sheet == *sheet);
+            .map(|Source { owner, sheet, .. }| {
+                let mut known = held.layers.iter();
+                let known = known.find(|l| l.owner == owner && *l.sheet == *sheet);
                 let sheet = known.map_or_else(|| Arc::new(sheet.clone()), |l| l.sheet.clone());
                 StyleLayer { owner, sheet }
             })
             .collect();
         self.styles.layers = layers;
+        self.styles.versions = versions;
         self.styles.rev += 1;
         self.tell_unknown_colours();
         self.bump();
@@ -222,8 +253,8 @@ impl Controller {
     ) -> Result<(), StyleError> {
         sheet.validate()?;
         let sources = self.style_sources();
-        let mut sheets: Vec<&StyleSheet> = sources.iter().map(|(_, s)| *s).collect();
-        let at = sources.iter().position(|(o, _)| o == owner);
+        let mut sheets: Vec<&StyleSheet> = sources.iter().map(|s| s.sheet).collect();
+        let at = sources.iter().position(|s| s.owner == *owner);
         let at = at.unwrap_or_else(|| {
             sheets.push(sheet);
             sheets.len() - 1

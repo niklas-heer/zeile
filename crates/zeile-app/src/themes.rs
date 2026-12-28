@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zeile_core::Severity;
 use zeile_display::{ThemeCatalog, ThemePalette as DisplayPalette};
@@ -67,8 +68,9 @@ pub(crate) struct CustomThemes {
     pub(crate) files: Vec<(PathBuf, String)>,
     /// Theme files that failed to load.
     pub(crate) errors: Vec<ThemeLoadError>,
-    /// What each theme restyles besides its colours, by theme name.
-    styles: BTreeMap<String, StyleSheet>,
+    /// What each theme restyles besides its colours, by theme name, and a number that no
+    /// other sheet has.
+    styles: BTreeMap<String, (u64, StyleSheet)>,
 }
 
 impl CustomThemes {
@@ -76,16 +78,19 @@ impl CustomThemes {
         self.inline.len() + self.files.len()
     }
 
-    pub(crate) fn style(&self, name: &str) -> Option<&StyleSheet> {
-        self.styles.get(name)
+    pub(crate) fn style(&self, name: &str) -> Option<(u64, &StyleSheet)> {
+        self.styles.get(name).map(|(made, sheet)| (*made, sheet))
     }
 
     /// A later theme of the same name replaces the earlier one with its style.
     fn set_style(&mut self, theme: &ThemeDef) {
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let made = MADE.fetch_add(1, Ordering::Relaxed);
         if theme.style.is_empty() {
             self.styles.remove(&theme.name);
         } else {
-            self.styles.insert(theme.name.clone(), theme.style.clone());
+            self.styles
+                .insert(theme.name.clone(), (made, theme.style.clone()));
         }
     }
 }
