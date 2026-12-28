@@ -64,7 +64,8 @@ impl Editor {
 
     fn raw(&self) -> Raw {
         let stream = UnixStream::connect(self.server.socket()).unwrap();
-        stream.set_read_timeout(Some(SOON)).unwrap();
+        // macOS refuses when the editor hung up already. Then no read waits either.
+        let _ = stream.set_read_timeout(Some(SOON));
         Raw(BufReader::new(stream))
     }
 
@@ -489,6 +490,16 @@ fn the_app_can_end_a_session() {
     assert!(matches!(editor.event(), LiveEvent::Closed(c) if c == conn));
 }
 
+/// A socket nobody accepts connections on, as a crashed editor leaves it.
+///
+/// Closing a listener is not enough: a process that another test starts at that moment has
+/// it open a little longer, and the socket still answers. This one never listened.
+fn abandoned_socket(path: &Path) {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, socket};
+    let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    bind(&socket, &SocketAddrUnix::new(path).unwrap()).unwrap();
+}
+
 #[test]
 fn what_a_crashed_editor_left_is_cleared() {
     let dir = TempDir::new("live");
@@ -498,7 +509,7 @@ fn what_a_crashed_editor_left_is_cleared() {
         dir.path().join(format!("{pid}.sock"))
     };
     let stale = write(4_000_001);
-    drop(UnixListener::bind(&stale).unwrap());
+    abandoned_socket(&stale);
     assert!(stale.exists());
     let alive = write(4_000_002);
     let _listener = UnixListener::bind(&alive).unwrap();
@@ -509,7 +520,7 @@ fn what_a_crashed_editor_left_is_cleared() {
 
     // The same process id again: the old socket does not get in the way.
     let own = write(std::process::id());
-    drop(UnixListener::bind(&own).unwrap());
+    abandoned_socket(&own);
     let server = LiveServer::start(dir.path(), Path::new("/new"), "2.0.0", Arc::new(|| {}));
     let server = server.unwrap();
     assert!(UnixStream::connect(server.socket()).is_ok());
