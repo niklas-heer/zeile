@@ -78,6 +78,29 @@ fn recolored(base: &ThemePalette, tokens: &TokenTable) -> ThemePalette {
     palette
 }
 
+/// Every colour a rule can name, with what the layers make of it. For the inspector: it is
+/// worked out anew each time, while drawing reads the finished [`Theme`].
+pub(crate) struct Colours {
+    tokens: TokenTable,
+    palette: ThemePalette,
+}
+
+impl Colours {
+    pub(crate) fn of(base: &ThemePalette, stack: StyleStack<'_>) -> Self {
+        let layers: Vec<&StyleSheet> = stack.layers.iter().map(|l| &*l.sheet).collect();
+        let original = |name: &str| base.token(name).map(Rgba::from_rgb);
+        let (tokens, _) = TokenTable::resolve(&layers, &original);
+        let palette = recolored(base, &tokens);
+        Self { tokens, palette }
+    }
+
+    /// The colour a rule gets for `$name`.
+    pub(crate) fn get(&self, name: &str) -> Option<Rgba> {
+        let held = self.tokens.get(name);
+        held.or_else(|| self.palette.token(name).map(Rgba::from_rgb))
+    }
+}
+
 impl Theme {
     /// The style of `part` at rest.
     pub(crate) fn part(&self, part: Part) -> &PartStyle {

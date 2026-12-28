@@ -25,7 +25,7 @@ use crate::live::{LiveCmd, StyleEdit, pressable};
 use crate::motion;
 use crate::parts::{PartMark, Spot, face_part, part_of_key, spots};
 use crate::state::UiState;
-use crate::style::paint;
+use crate::style::{Colours, paint};
 use crate::theme::{Theme, from_hsl, to_hsl};
 
 /// The card with the values. Its key starts like everything inspect mode draws.
@@ -1068,8 +1068,9 @@ fn color_editor(s: &UiState, t: &Theme, p: &Property) -> El {
         .fill(t.surface_alt)
         .border(1.0, if wrong { t.error } else { t.hairline_strong })
         .child(el().grow(1.0).min_w(0.0).child(field));
+    let colours = colours(s);
     let tokens = SWATCHES.iter().filter_map(|name| {
-        let color = theme_color(s, name)?;
+        let color = colours.get(name)?;
         Some(
             pressable(el().key(format!("inspect-style-token-{name}")), t)
                 .size(20.0, 20.0)
@@ -1085,7 +1086,7 @@ fn color_editor(s: &UiState, t: &Theme, p: &Property) -> El {
         )
     });
     let now = p.now.as_deref().and_then(Rgba::parse);
-    let now = now.unwrap_or_else(|| theme_color(s, "accent").unwrap_or(Rgba::from_rgb(0)));
+    let now = now.unwrap_or_else(|| colours.get("accent").unwrap_or(Rgba::from_rgb(0)));
     col()
         .key("inspect-style-editor")
         .w_full()
@@ -1099,8 +1100,9 @@ fn color_editor(s: &UiState, t: &Theme, p: &Property) -> El {
         )
 }
 
-fn theme_color(s: &UiState, name: &str) -> Option<Rgba> {
-    s.host.theme().token(name).map(Rgba::from_rgb)
+/// The colours as rules get them, with every `$name` a layer gave another value.
+fn colours(s: &UiState) -> Colours {
+    Colours::of(&s.host.theme(), s.host.style())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

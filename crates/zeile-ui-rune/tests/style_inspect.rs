@@ -577,3 +577,25 @@ fn controls_of_the_window_and_the_palette_can_be_picked() {
     });
     assert!(field, "the field of the palette");
 }
+
+#[test]
+fn swatches_show_the_colours_after_every_layer() {
+    let mut window = editor();
+    window.set_style(vec![StyleLayer {
+        owner: StyleOwner::Config,
+        sheet: Arc::new(StyleSheet {
+            tokens: [("accent".to_owned(), "#ff8800".to_owned())].into(),
+            rules: Vec::new(),
+        }),
+    }]);
+    let mut rt = styling_over(window, &[]);
+    choose_status(&mut rt);
+    let color = at(&rt, "inspect-style-color-fg");
+    click(&mut rt, color);
+    let mut all = rt.elements().into_iter();
+    let shown = all.find(|e| e.path.contains("inspect-style-token-accent/") && e.fill.a > 0.9);
+    let shown = shown.expect("a filled square").fill;
+    let orange = rune::Color::srgb(0x00ff_8800);
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    assert!(near(shown.r, orange.r) && near(shown.g, orange.g) && near(shown.b, orange.b));
+}
