@@ -598,6 +598,7 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         s.host.command(cmd);
                         tx.focus("agent-composer-text", true);
                     }
+                    Some(UiCommand::Agent(AgentStudioCmd::Approve)) => agent_studio::approve(s, tx),
                     Some(cmd) => s.host.command(cmd),
                     // Unclaimed Ctrl or Super chords reach the editor, which runs only its
                     // global commands (the palette, pickers, quit) while the studio is open.

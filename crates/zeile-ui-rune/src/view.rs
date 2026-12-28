@@ -6,7 +6,7 @@ use rune::{Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, Transition, Tx, col, 
 use zeile_core::{BufferKind, CommandId, Mode, Severity, SplitAxis, SplitNode};
 use zeile_protocol::{BarPosition, PanelLayout, Part, PartState};
 
-use crate::agent_studio::agent_studio;
+use crate::agent_studio::{agent_studio, question_sheet, watch_question};
 use crate::chrome::command_strip;
 use crate::git_workbench::git_workbench;
 use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
@@ -124,6 +124,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     // sidebar while open.
     let mut full_canvas: Option<El> = if let Some(a) = s.host.agent_studio() {
         s.studio_ui.bar_room.set(crate::live::bar_room(s));
+        watch_question(s, cx);
         Some(agent_studio(
             &t,
             &s.plain_theme(),
@@ -253,11 +254,16 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .map(|b| agent_follow_hud(&t, b, s.blink_on()));
     root = root.children(crate::live::bar_layer(s, &t, cx, hud));
     let overlay = s.host.overlay();
+    let modal = s.trusted_prompt();
+    // What the person opened lies over the question of an agent, and nothing else does.
+    let mut question = question_sheet(s, cx.window_size());
+    if overlay.is_some() || modal {
+        root = root.children(question.take());
+    }
     if let Some(o) = overlay {
         root = root.child(render_overlay(s, &t, o, cx));
     }
     root = root.children(crate::popup::command_card(s, &t, cx.window_size()));
-    let modal = s.trusted_prompt();
     // The which-key sheet belongs to the editor; any overlay or modal hides it.
     let pending = ws.keymap().is_pending() && overlay.is_none() && !modal && !canvas_open;
     if s.whichkey_due(pending, s.host.view_prefs().whichkey_delay_ms) {
@@ -277,6 +283,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if let Some(toasts) = toast_stack(s, &t, lift, news) {
         root = root.child(toasts);
     }
+    root = root.children(question);
     root = root.children(crate::live::top_layer(s, &t, cx));
     let window = cx.window_size();
     let mut question = None;

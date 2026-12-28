@@ -934,8 +934,10 @@ fn pending(v: &AgentStudioView) -> bool {
 mod input;
 mod live;
 mod markdown;
+mod question;
 pub(crate) use input::pasted;
 pub use live::AgentLive;
+pub(crate) use question::{approve, sheet as question_sheet, watch as watch_question};
 
 #[derive(Default)]
 pub(crate) struct StudioUi {
@@ -953,6 +955,7 @@ pub(crate) struct StudioUi {
     replies: std::cell::RefCell<Replies>,
     /// The height the live bar takes above the composer.
     pub(crate) bar_room: std::cell::Cell<f32>,
+    question: std::cell::RefCell<question::Question>,
 }
 
 /// The parsed messages of the thread on screen, by turn.
@@ -1895,7 +1898,7 @@ fn conversation(t: &Theme, plain: &Theme, v: &AgentStudioView, ui: &StudioUi, he
                 );
             }
             if let Some(a) = &th.pending_approval {
-                main = main.child(approval_card(plain, a));
+                main = main.child(question::card(plain, a, ui));
             }
         }
         None => main = main.child(empty_state(t, v)),
@@ -2540,91 +2543,6 @@ fn file_pill(t: &Theme, k: usize, f: &AgentFilePill) -> El {
 
 /// What the agent asks to do. It is a question of permission, so `t` is the theme without any
 /// rule ([`UiState::plain_theme`]) and nothing can hide or disguise it.
-fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
-    let button = |key: &'static str, label: &'static str, primary: bool, cmd: AgentStudioCmd| {
-        motion::quick(
-            el().key(key)
-                .h(26.0)
-                .px(12.0)
-                .radius(6.0)
-                .center()
-                .fill(if primary { t.caret } else { t.raised })
-                .border(1.0, if primary { t.caret } else { t.hairline_strong })
-                .press_scale(0.97)
-                .label(label)
-                .on_press(move |s: &mut UiState| s.host.command(UiCommand::Agent(cmd.clone())))
-                .child(
-                    text(label)
-                        .font(TextStyle::new(12.0, 650.0))
-                        .color(if primary { t.on_caret } else { t.text }),
-                ),
-        )
-    };
-    row()
-        .key("agent-approval")
-        .w_full()
-        .justify_center()
-        .shrink_by(0.0)
-        .px(24.0)
-        .py(8.0)
-        .child(
-            // Its own ground, so the words are readable on any background of a style.
-            el().w_full()
-                .min_w(0.0)
-                .max_w(860.)
-                .radius(9.0)
-                .fill(t.bg)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .px(14.0)
-                        .py(10.0)
-                        .gap(12.0)
-                        .radius(9.0)
-                        .center_y()
-                        .fill(t.warning.alpha(0.08))
-                        .border(1.0, t.warning)
-                        .child(icons::glyph("alert", 15.0, t.warning))
-                        .child(
-                            col()
-                                .key(format!("agent-approval-text-{}", a.id))
-                                .grow(1.0)
-                                .w(0.)
-                                .min_w(0.0)
-                                .max_h(94.)
-                                .scroll(ScrollSpec::default())
-                                .gap(3.0)
-                                .child(
-                                    text(a.summary.clone())
-                                        .key("agent-approval-summary")
-                                        .font(TextStyle::new(12.5, 650.0))
-                                        .color(t.text)
-                                        .min_w(0.0)
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(a.command_or_path.clone())
-                                        .key("agent-approval-command")
-                                        .font(TextStyle::new(11.5, 550.0).mono())
-                                        .color(t.muted)
-                                        .min_w(0.0)
-                                        .w_full()
-                                        .wrap()
-                                        .help(a.command_or_path.clone()),
-                                ),
-                        )
-                        .child(button("agent-deny", "Deny", false, AgentStudioCmd::Deny))
-                        .child(button(
-                            "agent-approve",
-                            "Approve",
-                            true,
-                            AgentStudioCmd::Approve,
-                        )),
-                ),
-        )
-}
-
 fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
     let c = &v.composer;
     let working = v.working();
