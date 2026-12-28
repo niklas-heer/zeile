@@ -595,6 +595,49 @@ fn approving_a_stale_capability_prompt_shows_the_new_request() {
     assert_eq!(plugin_sha(&c), zeile_plugin_host::source_sha256(PLUGIN_V1));
 }
 
+/// Behind the question nobody sees what a key does, so only an answer or a way to save works.
+#[test]
+fn the_quit_question_takes_no_text_and_no_held_key() {
+    let (dir, file) = workspace();
+    let ask = || {
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        c.open_path(&file).unwrap();
+        keys(&mut c, "ix");
+        c.handle_key(KeyInput::parse("esc").unwrap());
+        c.studio.drawer.visible = true;
+        c.studio.drawer.focused = true;
+        assert!(!c.on_close_request());
+        let mut rt = zeile_ui_rune::build_app(Box::new(c), Default::default())
+            .headless_runtime((900.0, 600.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    };
+    let press = |rt: &mut rune::Runtime<zeile_ui_rune::UiState>, text: &str| {
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text(text.into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.02);
+    };
+    for text in ["qu", "d", "x"] {
+        let mut rt = ask();
+        let text_of = |c: &Controller| c.ws.active_text().map(ToString::to_string);
+        let before = text_of(rt.state.host_as::<Controller>().unwrap());
+        press(&mut rt, text);
+        let c = rt.state.host_as::<Controller>().unwrap();
+        assert!(!c.quit_requested() && c.quit_confirm().is_some(), "{text}");
+        assert_eq!(text_of(c), before);
+        assert_eq!(c.studio.drawer.input, "");
+    }
+    let mut rt = ask();
+    press(&mut rt, ":");
+    let c = rt.state.host_as::<Controller>().unwrap();
+    assert!(c.quit_confirm().is_none() && c.ws.command_line().is_some());
+    let mut rt = ask();
+    press(&mut rt, "q");
+    assert!(rt.state.host_as::<Controller>().unwrap().quit_requested());
+}
+
 #[test]
 fn closing_is_vetoed_with_unsaved_changes_and_allowed_when_clean() {
     let (dir, file) = workspace();

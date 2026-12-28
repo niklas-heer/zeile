@@ -452,10 +452,7 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(used) = live::on_key(s, ev, tx) {
         return used;
     }
-    if s.host.quit_confirm().is_some() && scroll_prompt(s, ev, tx) {
-        return true;
-    }
-    if s.host.capability_prompt().is_some() {
+    if s.asked() {
         // A key still held from the document answers nothing.
         if tx.key_repeat() {
             return true;
