@@ -1,6 +1,6 @@
 //! The keymap out of its layers, and the key that takes them away.
 
-use zeile_core::{KeyAction, KeyInput, KeyTrie, LogicalKey, Mode};
+use zeile_core::{CommandId, KeyAction, KeyInput, KeyTrie, LogicalKey, Mode};
 use zeile_ui_rune::{EditorHost as _, UiCommand};
 
 use crate::advice::tests::{Editor, advice};
@@ -244,4 +244,52 @@ pub pure fn config() -> editor.EditorConfig {
         bound(&e, Mode::Normal, "C-t").as_deref(),
         Some("toggle_zen_mode")
     );
+}
+
+#[test]
+fn the_pause_key_ends_a_plugin_mode_and_what_was_typed_in_it() {
+    let mut e = Editor::open("pause-mode", "abcdef");
+    e.plugin(
+        "mode",
+        r#"mode: "Demo", mode_keys: ["d": "mark", "x d": "mark"], mode_exit: "mark", keys: ["C-y": "plugin_mode:mode"]"#,
+    );
+    e.c.handle_key(KeyInput::ctrl('y'));
+    e.keys("x");
+    pause(&mut e);
+    assert_eq!(e.text(), "abcdef", "the plugin does nothing on its way out");
+    e.keys("d");
+    assert_eq!(e.text(), "bcdef");
+
+    // Nobody gets back into it before the plugins are back.
+    e.c.run_command(CommandId::PluginMode("mode".into()));
+    e.keys("d");
+    assert_eq!(e.text(), "cdef");
+
+    // The second press brings the key back, not the mode.
+    pause(&mut e);
+    e.keys("d");
+    assert_eq!(e.text(), "def");
+    e.c.handle_key(KeyInput::ctrl('y'));
+    e.keys("d");
+    assert_eq!(e.text(), "mark def");
+}
+
+#[test]
+fn the_pause_key_ends_every_chord_and_a_typing_filter() {
+    let mut e = Editor::open("pause-typing", "abc");
+    e.keys("g");
+    pause(&mut e);
+    e.keys("d");
+    assert_eq!(e.text(), "bc", "the key after it starts afresh");
+    pause(&mut e);
+
+    e.c.app_command("input-filter editing");
+    e.keys("i“");
+    assert_eq!(e.text(), "\"bc");
+    pause(&mut e);
+    e.keys("“");
+    assert_eq!(e.text(), "\"“bc");
+    e.c.app_command("input-filter editing");
+    e.keys("“");
+    assert_eq!(e.text(), "\"““bc");
 }

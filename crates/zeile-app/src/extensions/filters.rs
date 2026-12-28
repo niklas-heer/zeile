@@ -17,6 +17,8 @@ impl Controller {
         if name == "off" {
             self.extensions.filter = None;
             self.status(Severity::Info, "Typing filter off");
+        } else if !self.may_take_typing() {
+            return;
         } else if let Some(plugin) = self.plugins.plugin(name)
             && self.ws.active_document().is_some()
             && let Some(mut runner) = TypingFilter::new(plugin)

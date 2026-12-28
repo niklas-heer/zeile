@@ -71,6 +71,7 @@ Zeile also turns the layer off without running `mode_exit` when:
 
 - the user switches to another buffer,
 - the plugin is reloaded, updated, disabled or uninstalled,
+- the user presses `Ctrl+Alt+Escape` to [switch plugins off](overrides.md#what-cannot-be-taken). No layer starts until they are back,
 - the typing action fails. Zeile shows the error and gives the keyboard back to the editor instead of sending more keys to a plugin that just failed.
 
 If your plugin keeps state across these cases, reset it in the `enter` hook as well.

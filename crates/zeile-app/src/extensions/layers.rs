@@ -59,7 +59,7 @@ impl Layers {
 type Problem = (Severity, String);
 
 /// How the person switches everything off, as the window names it.
-const WAY_OUT: &str = if cfg!(target_os = "macos") {
+pub(super) const WAY_OUT: &str = if cfg!(target_os = "macos") {
     "⌃⌥Esc"
 } else {
     "Ctrl+Alt+Escape"
@@ -414,6 +414,7 @@ impl Controller {
         self.suspension = Some(Suspension { paused_live });
         // Whatever is open may be drawn or filled by one of them.
         self.close_overlay();
+        self.drop_plugin_typing();
         if paused_live {
             self.pause_live();
         }
@@ -421,7 +422,7 @@ impl Controller {
         self.settle_suspension(
             "Only your own setup is on",
             &format!(
-                "Styles, keys, commands and popups of plugins and live sessions are off. \
+                "Styles, keys, modes, commands and popups of plugins and live sessions are off. \
                  {WAY_OUT} brings them back."
             ),
         );
