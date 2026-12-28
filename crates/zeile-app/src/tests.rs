@@ -4957,6 +4957,12 @@ mod wave6c {
         );
     }
 
+    /// Looks at the watched files without the pause between two looks.
+    fn look_at_files(c: &mut Controller) {
+        c.check_hot_reload();
+        c.poll(0.0);
+    }
+
     #[test]
     fn the_watcher_stays_quiet_about_zeiles_own_write_and_applies_a_foreign_one() {
         let (mut c, config, _file) = with_config_path("watcher");
@@ -4969,7 +4975,7 @@ mod wave6c {
         let generation = c.config.generation();
 
         // The hot-reload check sees a file it already knows.
-        c.poll(100.0);
+        look_at_files(&mut c);
         assert_eq!(c.config.generation(), generation, "no second reload");
         assert!(c.toasts().is_empty(), "{:?}", c.toasts());
         assert_eq!(status_text(&c), "");
@@ -4990,7 +4996,7 @@ mod wave6c {
             .unwrap()
             .set_modified(later)
             .unwrap();
-        c.poll(200.0);
+        look_at_files(&mut c);
         assert!(c.toasts().is_empty(), "{:?}", c.toasts());
         assert_eq!(status_text(&c), "");
         assert_eq!(c.theme_id, "tokyo-night");
@@ -5008,7 +5014,7 @@ mod wave6c {
             .unwrap()
             .set_modified(later + Duration::from_secs(5))
             .unwrap();
-        c.poll(300.0);
+        look_at_files(&mut c);
         assert_eq!(c.theme_id, "zeile-light");
         assert!((c.view_prefs().font_size - 20.0).abs() < f32::EPSILON);
         assert_eq!(studio(&c).config.font_size, 20);
