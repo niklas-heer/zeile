@@ -883,3 +883,25 @@ fn a_new_loss_asks_about_the_whole_key_again() {
         Some("plugin_command:live_binder:mark")
     );
 }
+
+#[test]
+fn enter_over_a_marked_region_asks_even_for_the_same_command() {
+    let mut w = Window::open("keys-region-enter");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.c.set_keymap_preset(zeile_core::KeymapPreset::Emacs);
+    let path = w.dir.join("demo.txt");
+    w.c.open_text(&path, "abc", LanguageId::Plain);
+    let status = w.binds(&mut agent, &[("select:enter", Some("insert_newline"))]);
+    assert_eq!(status.keys_waiting.len(), 1);
+    w.enter();
+    assert!(
+        lines(&w)[0].contains("replace_region_with_newline"),
+        "{:?}",
+        lines(&w)
+    );
+    w.say_no();
+    for key in ["C-e", "C-space", "C-b", "ret"] {
+        w.key(KeyInput::parse(key).unwrap());
+    }
+    assert_eq!(w.c.ws.active_text().unwrap().to_string(), "ab\n");
+}
