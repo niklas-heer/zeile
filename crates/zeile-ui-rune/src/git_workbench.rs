@@ -288,12 +288,14 @@ fn composer_key(c: &GitCommitComposer, key: KeyInput) -> Option<UiCommand> {
 }
 
 /// Runs what a key of the workbench stands for. A yes to a discard only counts while the
-/// person sees what it is about.
-pub(crate) fn run(s: &mut UiState, tx: &mut Tx, cmd: UiCommand) {
+/// person sees what it is about, and with a key that was `meant` for it.
+pub(crate) fn run(s: &mut UiState, tx: &mut Tx, cmd: UiCommand, meant: bool) {
     if cmd == git(GitWorkbenchCmd::ConfirmDiscard) {
-        consent::yes(s, tx, consent::Kind::Discard, move |s, _| {
-            s.host.command(cmd)
-        });
+        if meant {
+            consent::yes(s, tx, consent::Kind::Discard, move |s, _| {
+                s.host.command(cmd);
+            });
+        }
     } else {
         s.host.command(cmd);
     }
@@ -4506,9 +4508,9 @@ fn discard_card(t: &Theme, p: &GitPromptState, (width, height): (f32, f32), more
         GitPromptKind::ConfirmDiscard {
             label,
             is_hunk: true,
-        } => format!("Discard this hunk of {label}?"),
+        } => format!("Discard this hunk of {}?", consent::spelled_name(label)),
         GitPromptKind::ConfirmDiscard { label, .. } => {
-            format!("Discard all changes to {label}?")
+            format!("Discard all changes to {}?", consent::spelled_name(label))
         }
         _ => String::new(),
     };

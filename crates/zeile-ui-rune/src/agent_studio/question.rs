@@ -11,6 +11,7 @@ use rune::tok::TextStyle;
 use rune::{Cx, El, ScrollSpec, Tx, WakeKey, col, el, row, text};
 
 use super::{AgentApprovalView, AgentStudioCmd, AgentStudioView, StudioUi};
+use crate::consent::spelled;
 use crate::host::UiCommand;
 use crate::sight::{self, Seen, Spot};
 use crate::state::UiState;
@@ -256,24 +257,6 @@ fn deny(t: &Theme) -> El {
 
 fn yes(t: &Theme) -> El {
     button(t, APPROVE, "Approve", true)
-}
-
-/// `command` with every character that draws nothing or reorders the text written out, so
-/// that what is in sight is what runs.
-fn spelled(command: &str) -> String {
-    let mut out = String::with_capacity(command.len());
-    for c in command.chars() {
-        let hidden = matches!(c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-            | '\u{e0000}'..='\u{e007f}');
-        if hidden || c.is_control() && !matches!(c, '\n' | '\t') {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// The words of the agent and the command. When both have too little room, the words give way

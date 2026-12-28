@@ -20,8 +20,8 @@ use crate::overlay::{PROMPT_LINES, PROMPT_TEXT, QUIT_LINES, QUIT_TEXT};
 use crate::sight::{self, Seen, Spot};
 use crate::state::UiState;
 
-/// How long a question is in sight before a click on its yes counts, and how long more of its
-/// text is in sight before any yes counts again.
+/// How long a question is in sight before a click on its yes counts, and how long it
+/// stays as it is before any yes counts again.
 const REST: Duration = Duration::from_millis(500);
 /// A permission says itself when it takes an answer, a little later than this.
 const PERMISSION_REST: Duration = Duration::from_millis(350);
@@ -128,8 +128,8 @@ pub(crate) struct Asked {
     /// The size of a text that scrolls, and how much of it was in sight, from its start.
     text: Option<(f32, f32)>,
     read: f32,
-    /// When more of it came into sight than the first look showed.
-    more: Option<Instant>,
+    /// When it last moved, or more of it came into sight than the first look showed.
+    stirred: Option<Instant>,
     /// When the window was drawn, and whether [`poll`] has to look since then.
     drawn: Instant,
     look: bool,
@@ -144,7 +144,7 @@ impl Asked {
             since: None,
             text: None,
             read: 0.0,
-            more: None,
+            stirred: None,
             drawn: Instant::now(),
             look: true,
         }
@@ -170,6 +170,9 @@ impl Asked {
             return;
         };
         if self.at != Some(found.at) {
+            if self.at.is_some() {
+                self.stirred = Some(Instant::now());
+            }
             self.at = Some(found.at);
             self.since = None;
         }
@@ -187,7 +190,7 @@ impl Asked {
         {
             self.read = to;
             if !first {
-                self.more = Some(Instant::now());
+                self.stirred = Some(Instant::now());
             }
         }
     }
@@ -381,15 +384,47 @@ fn answer(
             return;
         };
         asked.saw(found.as_ref());
-        if !ready(asked) || asked.more.is_some_and(|at| at.elapsed() < REST) {
+        if !ready(asked) || asked.stirred.is_some_and(|at| at.elapsed() < REST) {
             return;
         }
         if asked.is_read() {
             drop(open);
             act(s, tx);
         } else if let Some((place, _)) = kind.text() {
-            asked.more = Some(Instant::now());
+            asked.stirred = Some(Instant::now());
             tx.scroll_to_instant(place, 0.0, (asked.read - OVERLAP).max(0.0));
         }
     });
+}
+
+/// `text` with every character that draws nothing or reorders the text written out, so
+/// that what is in sight is what runs.
+pub(crate) fn spelled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = matches!(c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}');
+        if hidden || c.is_control() && !matches!(c, '\n' | '\t') {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The same for a name, where a line break or any space but the common one is part of what
+/// tells two of them apart.
+pub(crate) fn spelled_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in spelled(name).chars() {
+        if c.is_whitespace() && c != ' ' {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }

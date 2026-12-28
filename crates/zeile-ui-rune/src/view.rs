@@ -662,7 +662,7 @@ fn conflict_banner(s: &UiState, c: &ConflictBanner, win_w: f32) -> El {
                     .nowrap(),
             )
     };
-    let path = live::plain(&c.path, 200);
+    let path = crate::consent::spelled_name(&c.path);
     let (what, theirs, mine) = match &c.live {
         None => (
             format!("{path} changed on disk while you have unsaved edits"),

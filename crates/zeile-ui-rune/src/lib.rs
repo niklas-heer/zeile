@@ -671,10 +671,14 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.host.git_workbench().is_some() {
+            // A held key and a letter that belongs to composed text answer no question.
+            let composed =
+                matches!(&ev.key, rune::Key::Text(text) if text.chars().nth(1).is_some());
+            let meant = !composed && !tx.key_repeat();
             for k in keys {
                 let routed = s.host.git_workbench().and_then(|g| git_key(g, k));
                 match routed {
-                    Some(cmd) => git_workbench::run(s, tx, cmd),
+                    Some(cmd) => git_workbench::run(s, tx, cmd, meant),
                     // Unclaimed chords with Ctrl or Super (the palette, quit) still reach
                     // the editor; plain keys stop here.
                     None if k.ctrl || k.super_key => {
