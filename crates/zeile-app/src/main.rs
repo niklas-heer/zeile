@@ -37,6 +37,7 @@ mod session;
 mod settings;
 mod shell;
 mod studio;
+mod styles;
 mod syntax_queries;
 mod templates;
 #[cfg(test)]

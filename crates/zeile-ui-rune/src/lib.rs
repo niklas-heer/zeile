@@ -70,7 +70,7 @@ pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use live::{
     LIVE_ASK_KEYS, LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd,
     LiveEvalView, LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNeed, LiveNews,
-    LivePermission, LivePulse, LivePulseTarget, LiveUi, Painter, Picture, PictureLook,
+    LivePermission, LivePulse, LivePulseTarget, LiveUi, Painter, Picture, PictureLook, StyleEdit,
 };
 pub use metrics::code_font_features;
 pub use settings::{settings_key, settings_text, visible_settings};

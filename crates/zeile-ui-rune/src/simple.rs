@@ -10,7 +10,7 @@ use zeile_core::{
 };
 use zeile_display::BufferDecorations;
 use zeile_protocol::{
-    EditorConfig, EditorLayout, FONT_FAMILY_AUTO, SettingValue, UiDocument, UiToast,
+    EditorConfig, EditorLayout, FONT_FAMILY_AUTO, SettingValue, StyleSheet, UiDocument, UiToast,
     render_config_mr,
 };
 
@@ -19,10 +19,10 @@ use crate::host::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, GitCommitComposer,
     GitCreateReviewComposer, GitPromptKind, GitPromptState, GitSectionKind,
     GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView, QuitConfirm,
-    SettingsCmd, SettingsView, SidebarPanel, StartPage, SurfaceItem, UiCommand, UiOverlay, UiWaker,
-    ViewPrefs,
+    SettingsCmd, SettingsView, SidebarPanel, StartPage, StyleLayer, StyleOwner, StyleStack,
+    SurfaceItem, UiCommand, UiOverlay, UiWaker, ViewPrefs,
 };
-use crate::live::{LiveCmd, LiveModuleLayout, LiveUi};
+use crate::live::{LiveCmd, LiveModuleLayout, LiveUi, StyleEdit};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
 
@@ -72,6 +72,8 @@ pub struct SimpleHost {
     toolbar_replacement: Option<String>,
     pane_replacement: Option<String>,
     live: Option<LiveUi>,
+    style: Vec<StyleLayer>,
+    style_rev: u64,
     live_ask: bool,
     paste_request: Option<CommandId>,
     typed: usize,
@@ -103,6 +105,31 @@ impl SimpleHost {
         self.version += 1;
     }
 
+    /// Replaces the style layers under what the person restyles.
+    pub fn set_style(&mut self, layers: Vec<StyleLayer>) {
+        self.style = layers;
+        self.style_rev += 1;
+        self.version += 1;
+    }
+
+    /// Draws what the inspector asks for: the latest rule alone is the person's layer.
+    fn edit_style(&mut self, edit: &StyleEdit) {
+        self.style.retain(|l| !l.owner.is_person());
+        if let StyleEdit::Preview(Some(rule)) | StyleEdit::Set(rule) = edit
+            && !rule.is_empty()
+        {
+            self.style.push(StyleLayer {
+                owner: StyleOwner::Live(StyleOwner::PERSON.to_owned()),
+                sheet: std::sync::Arc::new(StyleSheet {
+                    rules: vec![rule.clone()],
+                    ..StyleSheet::default()
+                }),
+            });
+        }
+        self.style_rev += 1;
+        self.version += 1;
+    }
+
     /// How many keys the host was told about by [`EditorHost::typed`].
     pub fn typed_keys(&self) -> usize {
         self.typed
@@ -121,6 +148,9 @@ impl SimpleHost {
 
     /// Does to the view what a live manager would, without running anything.
     fn live_command(&mut self, cmd: &LiveCmd) {
+        if let LiveCmd::Style(edit) = cmd {
+            self.edit_style(edit);
+        }
         let Some(live) = &mut self.live else {
             return;
         };
@@ -167,6 +197,7 @@ impl SimpleHost {
             LiveCmd::Ask(_)
             | LiveCmd::Answer { .. }
             | LiveCmd::Eval(_)
+            | LiveCmd::Style(_)
             | LiveCmd::FindAgents
             | LiveCmd::Review { .. }
             | LiveCmd::Edit { .. } => {}
@@ -753,6 +784,12 @@ impl SimpleHost {
 }
 
 impl EditorHost for SimpleHost {
+    fn style(&self) -> StyleStack<'_> {
+        StyleStack {
+            rev: self.style_rev,
+            layers: &self.style,
+        }
+    }
     fn workspace(&self) -> &Workspace {
         &self.ws
     }

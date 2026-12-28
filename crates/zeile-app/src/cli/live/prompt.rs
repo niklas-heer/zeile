@@ -40,7 +40,11 @@ Commands:
   :undo [NAME]                   go back one change
   :remove NAME                   take a module away
   :style SETTING VALUE           change a setting for this session, `null` restores it
+  :style PART[:STATE] PROPERTY=VALUE...   restyle a part, such as
+                                 :style editor.caret:insert shape=bar width=3
+  :style $NAME COLOUR            change a colour everywhere, such as :style $accent #ff8800
   :api [WORDS]                   search the plugin interface; without words, the guide
+  :api style [WORD]              parts, states and properties that :style knows
   :source NAME                   source of a live module or a built-in tool
   :status                        modules, scope and overrides
   :quit                          leave (or Ctrl+D)

@@ -22,6 +22,7 @@ mod prompt;
 mod saved;
 mod scene;
 mod session;
+mod sheet;
 mod style;
 #[cfg(all(test, unix))]
 mod tests;
@@ -58,7 +59,7 @@ use crate::replacements::Surface;
 
 /// The session name of the person in front of the window. No client can get it: theirs
 /// are numbered.
-pub(crate) const PERSON: &str = "you";
+pub(crate) const PERSON: &str = zeile_ui_rune::StyleOwner::PERSON;
 /// The person as the author of a change.
 const YOU: &str = "You";
 /// Time one frame spends on requests before it lets the window paint.
@@ -100,6 +101,13 @@ struct Change {
     yours: bool,
     /// For a change of style: what the session's overrides were.
     before: Before,
+}
+
+impl Change {
+    /// A change of style that no longer changes anything.
+    fn is_empty_style(&self) -> bool {
+        self.module.is_empty() && self.before.settings.is_empty() && self.before.sheet.is_none()
+    }
 }
 
 /// Who a change comes from.
@@ -148,6 +156,10 @@ pub(crate) struct LiveState {
     /// Approved changes that wait for the end of a pause.
     held: Vec<(String, Task)>,
     style: style::Overlay,
+    personal: sheet::Personal,
+    /// The `style` of `config.mr` when live sheets were last compared with it, with the
+    /// config's generation.
+    config_sheet: Option<(u64, zeile_protocol::StyleSheet)>,
     /// Oldest first.
     changes: Vec<Change>,
     pulses: Vec<LivePulse>,
@@ -472,6 +484,7 @@ impl Controller {
 
     pub(crate) fn poll_live(&mut self) {
         self.finish_work();
+        self.settle_live_sheets();
         if self.live.ui.is_none() {
             return;
         }
@@ -731,8 +744,8 @@ impl Controller {
                 LiveErrorCode::Refused,
                 "Live keys are not here yet.",
             )),
-            LiveRequest::Style { settings, sheet: _ } => self
-                .change_live_style(&session, settings)
+            LiveRequest::Style { settings, sheet } => self
+                .change_live_style(&session, settings, &sheet)
                 .map(|()| self.live_status(&session)),
             LiveRequest::Eval { expression, module } => {
                 let name = module.as_deref().and_then(live_plugin_name);
@@ -854,6 +867,7 @@ impl Controller {
             scope: self.live.sessions.scope(session),
             modules,
             style: own.map(|s| s.style.clone()).unwrap_or_default(),
+            sheet: own.map(|s| s.sheet.clone()).unwrap_or_default(),
             paused: self.live.paused,
             kept: self.plugins.kept_plugins(),
         })
@@ -1716,7 +1730,13 @@ impl Controller {
 
     /// What the window's own controls ask for. Nothing a plugin draws can send these.
     pub(crate) fn live_command(&mut self, cmd: LiveCmd) {
-        if self.live.ui.is_none() {
+        // What the person restyles themselves needs no live session.
+        let own = match &cmd {
+            LiveCmd::Style(_) => true,
+            LiveCmd::Keep { module } => module.as_deref() == Some(""),
+            _ => false,
+        };
+        if self.live.ui.is_none() && !own {
             return;
         }
         match cmd {
@@ -1745,6 +1765,7 @@ impl Controller {
             LiveCmd::Undo { to } => self.undo_live_changes(to),
             LiveCmd::Pause => self.pause_live(),
             LiveCmd::Resume => self.resume_live(),
+            LiveCmd::Style(edit) => self.edit_style(edit),
             LiveCmd::Review { module } => self.review_permission(&module),
             LiveCmd::EnterPrompt => self.enter_prompt(),
             LiveCmd::PutAside => self.put_prompt_aside(),
@@ -1785,7 +1806,7 @@ impl Controller {
             }),
             "keep" => {
                 self.live_command(LiveCmd::Keep { module: None });
-                if !self.live_style().is_empty() {
+                if !self.live_style().is_empty() || !self.live_sheet().is_empty() {
                     let how = "Type :live keep look to write it to config.mr.";
                     self.toast("info", "The look is not kept", how);
                 }
@@ -2157,6 +2178,7 @@ impl Controller {
             };
         }
         let _ = write!(text, "Theme: {}", self.theme_id);
+        text.push_str(&self.sheet_outline(session));
         text
     }
 

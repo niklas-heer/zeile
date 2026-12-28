@@ -303,6 +303,7 @@ pub struct Controller {
     pub(crate) theme_id: String,
     /// Where custom themes came from, and the files that failed.
     pub(crate) custom_themes: CustomThemes,
+    pub(crate) styles: crate::styles::Styles,
     /// The inspector's tab and last replay verdict.
     pub(crate) inspector: InspectorState,
     /// The version, plugin runs and time the shown inspector was last built for.
@@ -513,6 +514,7 @@ impl Controller {
             themes: ThemeCatalog::new(),
             theme_id: FALLBACK_DARK.to_owned(),
             custom_themes: CustomThemes::default(),
+            styles: Default::default(),
             inspector: InspectorState::default(),
             inspector_seen: (0, 0, 0.0),
             authoring: Default::default(),
@@ -3276,6 +3278,10 @@ impl Drop for Controller {
 }
 
 impl EditorHost for Controller {
+    fn style(&self) -> zeile_ui_rune::StyleStack<'_> {
+        self.styles.stack()
+    }
+
     fn workspace_epoch(&self) -> u64 {
         self.workspace_epoch
     }
@@ -3551,6 +3557,7 @@ impl EditorHost for Controller {
         self.sync();
         self.poll_studio(now_secs);
         self.poll_live();
+        self.refresh_styles();
         self.poll_extensions();
         self.poll_wrapped_export();
         self.expire_toasts();

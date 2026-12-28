@@ -13,7 +13,8 @@ pub(crate) const GUIDE: &str = include_str!("guide.md");
 pub(crate) const INSTRUCTIONS: &str = "\
 These tools change the Zeile text editor in front of the person while they keep using it. \
 Use them when asked to add, change or restyle something in Zeile: a panel, a status item, \
-a timer, marks in the text, the theme.
+a timer, marks in the text, the theme, a colour, the caret. For looks alone zeile_style is \
+enough, without a module.
 
 You send modules written in Morrow, a small typed language you probably do not know. Before \
 your first module call zeile_api without a query: it returns a short guide with complete \
@@ -192,6 +193,12 @@ pub(crate) fn api(query: &str) -> String {
     if words.is_empty() {
         return GUIDE.to_owned();
     }
+    if let Some(("style" | "styles", part)) = query
+        .split_once(char::is_whitespace)
+        .or((words.len() == 1).then_some((words[0], "")))
+    {
+        return style_api(part.trim());
+    }
     let hits = search(&words);
     if hits.is_empty() {
         let names: Vec<&str> = ITEMS.iter().map(|item| item.name.as_str()).collect();
@@ -212,6 +219,29 @@ pub(crate) fn api(query: &str) -> String {
         text.push_str(&rest.join(", "));
     }
     text.trim_end().to_owned()
+}
+
+/// What can be restyled: the parts with `asked` in their name, also when it is written as
+/// several words or with a state.
+fn style_api(asked: &str) -> String {
+    let words: Vec<&str> = asked
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let found = [
+        words.join("."),
+        words.first().copied().unwrap_or_default().to_owned(),
+    ]
+    .iter()
+    .map(|part| zeile_protocol::style_reference(part))
+    .find(|found| !found.is_empty());
+    found.unwrap_or_else(|| {
+        let parts: Vec<&str> = zeile_protocol::Part::ALL.iter().map(|p| p.id()).collect();
+        format!(
+            "No part has `{asked}` in its name. These exist: {}",
+            parts.join(", ")
+        )
+    })
 }
 
 /// The items that fit `words`, best first.

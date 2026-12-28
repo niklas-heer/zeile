@@ -25,6 +25,7 @@ use crate::controller::{Controller, ControllerOptions};
 mod edit;
 mod held;
 mod kept;
+mod sheet;
 
 /// A panel with a counter. `label` tells versions apart, `step` is what one press adds.
 fn tally(label: &str, step: u32) -> String {

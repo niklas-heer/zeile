@@ -11,7 +11,7 @@ use zeile_core::Severity;
 use zeile_protocol::live::{LiveError, LiveErrorCode};
 use zeile_protocol::{
     BarPosition, EditorConfig, EditorLayout, SETTINGS_CATALOG, SettingControl, SettingValue,
-    SidebarSide, setting_descriptor,
+    SidebarSide, StyleSheet, setting_descriptor,
 };
 use zeile_ui_rune::{LiveChangeState, LivePulseTarget};
 
@@ -245,9 +245,11 @@ fn config_lines(cfg: &EditorConfig, style: &BTreeMap<String, Value>) -> String {
 #[derive(Default)]
 pub(super) struct Before {
     /// The settings it changed: `None` for one it did not override.
-    settings: BTreeMap<String, Option<Value>>,
+    pub(super) settings: BTreeMap<String, Option<Value>>,
+    /// Its tokens and rules, if they changed.
+    pub(super) sheet: Option<StyleSheet>,
     /// Where the session stood among the others.
-    styled: u64,
+    pub(super) styled: u64,
 }
 
 /// The theme on screen in place of the person's.
@@ -319,10 +321,12 @@ impl Controller {
         layout
     }
 
+    /// One request is one change: a mistake anywhere in it refuses all of it.
     pub(super) fn change_live_style(
         &mut self,
         session: &str,
         settings: BTreeMap<String, Value>,
+        patch: &StyleSheet,
     ) -> Result<(), LiveError> {
         let invalid = |message: String| LiveError::new(LiveErrorCode::Invalid, message);
         let mut trial = EditorConfig::default();
@@ -349,14 +353,21 @@ impl Controller {
                 ));
             }
         }
+        let sheet = match patch.is_empty() {
+            true => None,
+            false => Some(self.patched_sheet(session, patch)?),
+        };
         let order = self.live.sessions.style_order();
         let Some(own) = self.live.sessions.get_mut(session) else {
             return Ok(());
         };
         let mut before = Before {
-            settings: BTreeMap::new(),
             styled: own.styled,
+            ..Before::default()
         };
+        if let Some(sheet) = sheet.filter(|sheet| *sheet != own.sheet) {
+            before.sheet = Some(std::mem::replace(&mut own.sheet, sheet));
+        }
         for (id, value) in settings {
             let new = (!value.is_null()).then_some(value);
             let old = own.style.get(&id).cloned();
@@ -369,18 +380,25 @@ impl Controller {
             };
             before.settings.insert(id, old);
         }
-        if before.settings.is_empty() {
+        if before.settings.is_empty() && before.sheet.is_none() {
             return Ok(());
         }
         own.styled = order;
         let client = own.client.clone();
+        let restyled = match &before.sheet {
+            Some(_) => super::sheet::note(patch),
+            None => Vec::new(),
+        };
         let ids: Vec<&str> = before.settings.keys().map(String::as_str).collect();
         let note = match ids.as_slice() {
-            [id] => match own.style.get(*id) {
+            [id] if restyled.is_empty() => match own.style.get(*id) {
                 Some(value) => format!("{id}: {}", value.to_string().trim_matches('"')),
                 None => format!("{id} as before"),
             },
-            ids => super::one_line(&ids.join(", ")),
+            ids => {
+                let ids = ids.iter().map(|id| (*id).to_owned());
+                super::one_line(&ids.chain(restyled).collect::<Vec<_>>().join(", "))
+            }
         };
         let id = self.live.id();
         self.live.record(Change {
@@ -404,7 +422,10 @@ impl Controller {
 
     /// Puts a session's overrides, and their place among those of other sessions, back to
     /// what they were before a change.
-    pub(super) fn restore_live_style(&mut self, session: &str, before: Before) {
+    pub(super) fn restore_live_style(&mut self, session: &str, mut before: Before) {
+        if let Some(sheet) = before.sheet.take() {
+            self.restore_sheet(session, sheet);
+        }
         if let Some(own) = self.live.sessions.get_mut(session) {
             own.styled = before.styled;
             for (id, value) in before.settings {
@@ -450,6 +471,11 @@ impl Controller {
 
     /// Computes what the window shows from the person's config and the sessions' overrides.
     pub(super) fn apply_live_style(&mut self) {
+        self.apply_live_settings();
+        self.refresh_styles();
+    }
+
+    fn apply_live_settings(&mut self) {
         let style = self.live_style();
         let undoable = self
             .live
@@ -528,7 +554,7 @@ impl Controller {
             }
             self.live.changes.retain_mut(|c| {
                 c.before.settings.retain(|id, _| !taken.contains(id));
-                !c.module.is_empty() || !c.before.settings.is_empty()
+                !c.is_empty_style()
             });
             self.live.changed();
             self.apply_live_style();
@@ -554,8 +580,8 @@ impl Controller {
     /// Writes the overrides into the person's config, because the person said so. One they
     /// wrote themselves stays as it is, and they learn what to add.
     pub(super) fn keep_live_style(&mut self) {
-        let style = self.live_style();
-        if style.is_empty() {
+        let (style, sheet) = (self.live_style(), self.live_sheet());
+        if style.is_empty() && sheet.is_empty() {
             let why = if self.live.paused {
                 "Resume live changes to keep the look"
             } else {
@@ -568,8 +594,16 @@ impl Controller {
         for (id, value) in &style {
             let _ = apply(&mut next, id, value);
         }
+        next.style.patch(&sheet);
+        if let Err(e) = next.style.validate() {
+            self.toast("warning", "Could not keep the look", &e.to_string());
+            return;
+        }
         if self.config_is_handwritten() {
-            let lines = config_lines(&next, &style);
+            let settings = Some(config_lines(&next, &style)).filter(|lines| !lines.is_empty());
+            let sheet = self.live_sheet_lines(&sheet);
+            let lines: Vec<String> = settings.into_iter().chain(sheet).collect();
+            let lines = lines.join("\n");
             self.toast_config_lines("Add this to config.mr to keep the look", &lines);
             return;
         }
@@ -590,11 +624,25 @@ impl Controller {
         }
         for session in &mut self.live.sessions.list {
             session.style.clear();
+            session.sheet = StyleSheet::default();
         }
+        self.live.personal.clear();
+        self.note_config_sheet();
         self.live.changes.retain(|c| !c.module.is_empty());
         self.apply_live_style();
         self.live.changed();
-        self.toast("success", "Kept the look", "It is in your config.mr now.");
+        let over = self.plugins_over(&sheet);
+        let detail = if over.is_empty() {
+            "It is in your config.mr now.".to_owned()
+        } else {
+            let over: Vec<String> = over.into_iter().collect();
+            format!(
+                "It is in your config.mr now. Some of it does not show, because these plugins \
+                 restyle the same: {}.",
+                over.join(", ")
+            )
+        };
+        self.toast("success", "Kept the look", &detail);
     }
 }
 

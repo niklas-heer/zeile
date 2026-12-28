@@ -32,6 +32,8 @@ pub(super) struct Session {
     pub(super) acted: u64,
     /// Settings it overrides, by id.
     pub(super) style: BTreeMap<String, Value>,
+    /// Its tokens and rules.
+    pub(super) sheet: zeile_protocol::StyleSheet,
     /// Orders the overrides of several sessions.
     pub(super) styled: u64,
 }
@@ -178,6 +180,7 @@ impl Sessions {
         self.list.retain(|s| {
             s.is_connected()
                 || !s.style.is_empty()
+                || !s.sheet.is_empty()
                 || owns(&s.id)
                 || links.iter().any(|l| Some(&l.thread) == s.thread.as_ref())
         });
@@ -535,6 +538,8 @@ impl Controller {
         if session.is_none() {
             // A thread the person allowed may not have connected yet.
             self.end_all_agent_live();
+            self.live.personal.clear();
+            self.live.changes.retain(|c| c.session != super::PERSON);
         }
         self.apply_live_style();
         self.arrange_live_modules();

@@ -1,0 +1,344 @@
+//! Tokens and rules from a session, and what the person restyles in the inspector.
+
+use zeile_protocol::StyleRule;
+use zeile_ui_rune::{StyleEdit, StyleOwner};
+
+use super::*;
+use crate::styles::{rule_from, sheet_words};
+
+/// `("status", "", "height=30 gap=4")` as a rule.
+fn rule(part: &str, state: &str, props: &str) -> StyleRule {
+    let props = props.split_whitespace().filter_map(|p| p.split_once('='));
+    rule_from(part, state, props.map(|(k, v)| (k, v.to_owned()))).unwrap()
+}
+
+fn restyle(tokens: &[(&str, &str)], rules: &[StyleRule]) -> LiveRequest {
+    LiveRequest::Style {
+        settings: BTreeMap::new(),
+        sheet: StyleSheet {
+            tokens: tokens
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            rules: rules.to_vec(),
+        },
+    }
+}
+
+fn edit(edit: StyleEdit) -> LiveCmd {
+    LiveCmd::Style(edit)
+}
+
+fn keep_look() -> LiveCmd {
+    LiveCmd::Keep {
+        module: Some(String::new()),
+    }
+}
+
+impl Window {
+    /// Every layer in words, weakest first.
+    fn layers(&self) -> Vec<(StyleOwner, Vec<String>)> {
+        let layers = self.c.style().layers.iter();
+        layers
+            .map(|l| (l.owner.clone(), sheet_words(&l.sheet).collect()))
+            .collect()
+    }
+
+    /// What the top layer sets.
+    fn top(&self) -> Vec<String> {
+        self.layers()
+            .pop()
+            .map(|(_, words)| words)
+            .unwrap_or_default()
+    }
+
+    fn config_text(&self) -> String {
+        std::fs::read_to_string(self.dir.join("config/config.mr")).unwrap_or_default()
+    }
+}
+
+#[test]
+fn a_session_patches_its_sheet_undoes_it_and_ends_with_it() {
+    let mut w = Window::open("live-sheet");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let before = w.files();
+    w.call(
+        &mut agent,
+        restyle(&[("accent", "#ff8800")], &[rule("status", "", "height=30")]),
+    )
+    .unwrap();
+    assert_eq!(w.top(), ["$accent #ff8800", "status height=30"]);
+    assert_eq!(w.ui().changes.len(), 1);
+    assert_eq!(w.ui().changes[0].note, "$accent, status");
+    w.call(&mut agent, restyle(&[], &[rule("status", "", "gap=4")]))
+        .unwrap();
+    assert_eq!(w.top(), ["$accent #ff8800", "status gap=4 height=30"]);
+    let look = w
+        .call(&mut agent, LiveRequest::Look { name: None })
+        .unwrap();
+    let LiveAnswer::Text { text } = look else {
+        panic!("{look:?}");
+    };
+    assert!(text.contains("\n  status gap=4 height=30"), "{text}");
+
+    // The same again is no change, and a colour can be taken back alone.
+    let rev = w.c.style().rev;
+    w.call(&mut agent, restyle(&[], &[rule("status", "", "gap=4")]))
+        .unwrap();
+    assert_eq!((w.c.style().rev, w.ui().changes.len()), (rev, 2));
+    w.call(&mut agent, restyle(&[("accent", "")], &[])).unwrap();
+    assert_eq!(w.top(), ["status gap=4 height=30"]);
+    assert_eq!(w.ui().changes[2].note, "$accent as before");
+
+    for left in [
+        &["$accent #ff8800", "status gap=4 height=30"][..],
+        &["$accent #ff8800", "status height=30"],
+        &[],
+    ] {
+        w.call(&mut agent, LiveRequest::Undo { name: None })
+            .unwrap();
+        assert_eq!(w.top(), left);
+    }
+    assert!(w.ui().changes.is_empty());
+
+    w.call(&mut agent, restyle(&[], &[rule("status", "", "height=30")]))
+        .unwrap();
+    w.press(LiveCmd::Pause);
+    assert!(w.layers().is_empty());
+    w.press(LiveCmd::Resume);
+    assert_eq!(w.top(), ["status height=30"]);
+    w.press(LiveCmd::End { session: None });
+    assert!(w.layers().is_empty());
+    assert_eq!(w.files(), before, "nothing was written");
+}
+
+#[test]
+fn a_mistake_refuses_the_whole_request() {
+    let mut w = Window::open("live-sheet-refused");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let size = w.c.view_prefs().font_size;
+    let nowhere = StyleRule {
+        part: "nowhere".into(),
+        height: 3,
+        ..StyleRule::default()
+    };
+    let good = rule("status", "", "height=30");
+    for (sheet, hint) in [
+        (restyle(&[], &[good.clone(), nowhere]), "nowhere"),
+        (
+            restyle(&[], &[good.clone(), rule("status", "", "bg=$brand")]),
+            "$brand",
+        ),
+        (
+            restyle(&[("accent", "orange")], std::slice::from_ref(&good)),
+            "orange",
+        ),
+    ] {
+        let LiveRequest::Style { sheet, .. } = sheet else {
+            unreachable!()
+        };
+        let request = LiveRequest::Style {
+            settings: BTreeMap::from([("font_size".into(), json!(22))]),
+            sheet,
+        };
+        let e = w.refused(&mut agent, request);
+        assert_eq!(e.code, LiveErrorCode::Invalid);
+        assert!(e.message.contains(hint), "{}", e.message);
+    }
+    // And a wrong setting takes the good rule down with it.
+    let request = LiveRequest::Style {
+        settings: BTreeMap::from([("font_size".into(), json!(200))]),
+        sheet: StyleSheet {
+            rules: vec![good],
+            ..StyleSheet::default()
+        },
+    };
+    w.refused(&mut agent, request);
+    assert!(w.layers().is_empty() && w.ui().changes.is_empty());
+    assert_eq!((w.c.style().rev, w.c.view_prefs().font_size), (0, size));
+}
+
+#[test]
+fn sessions_lie_in_the_order_they_styled_with_the_person_on_top() {
+    let mut w = Window::open("live-sheet-order");
+    let mut one = w.granted("One", LiveScope::Interface);
+    let mut two = w.granted("Two", LiveScope::Interface);
+    let height = |n: u32| restyle(&[], &[rule("status", "", &format!("height={n}"))]);
+    w.press(edit(StyleEdit::Set(rule("status", "", "height=50"))));
+    w.call(&mut one, height(31)).unwrap();
+    w.call(&mut two, height(32)).unwrap();
+    let words = |w: &Window| -> Vec<String> {
+        w.layers()
+            .into_iter()
+            .flat_map(|(_, words)| words)
+            .collect()
+    };
+    assert_eq!(
+        words(&w),
+        ["status height=31", "status height=32", "status height=50"]
+    );
+    w.call(&mut one, height(33)).unwrap();
+    assert_eq!(
+        words(&w),
+        ["status height=32", "status height=33", "status height=50"]
+    );
+    assert!(w.layers()[2].0.is_person());
+}
+
+#[test]
+fn the_person_previews_commits_once_and_takes_it_back() {
+    let mut w = Window::open("live-sheet-person");
+    let height = |n: u32| rule("status", "", &format!("height={n}"));
+    for n in 30..34 {
+        w.press(edit(StyleEdit::Preview(Some(height(n)))));
+        assert_eq!(w.top(), [format!("status height={n}")]);
+    }
+    assert!(w.ui().changes.is_empty(), "a drag is no change yet");
+    w.press(edit(StyleEdit::Preview(None)));
+    assert!(w.layers().is_empty());
+
+    w.press(edit(StyleEdit::Preview(Some(height(40)))));
+    w.press(edit(StyleEdit::Set(height(41))));
+    assert_eq!(w.top(), ["status height=41"]);
+    assert_eq!(w.ui().changes.len(), 1);
+    assert!(w.ui().changes[0].yours);
+    // The same value is no change, and an empty rule takes it away.
+    w.press(edit(StyleEdit::Set(height(41))));
+    assert_eq!(w.ui().changes.len(), 1);
+    w.press(edit(StyleEdit::Set(rule("status", "", ""))));
+    assert!(w.layers().is_empty());
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(w.top(), ["status height=41"]);
+
+    // An agent cannot undo it, and Keep writes it.
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.refused(&mut agent, LiveRequest::Undo { name: None });
+    w.press(edit(StyleEdit::Preview(Some(height(60)))));
+    w.press(keep_look());
+    assert_eq!(
+        w.layers(),
+        [(StyleOwner::Config, vec!["status height=41".to_owned()])]
+    );
+    assert!(w.ui().changes.is_empty());
+    assert!(w.config_text().contains("height: 41"));
+}
+
+#[test]
+fn a_kept_sheet_comes_back_from_the_config() {
+    let mut w = Window::open("live-sheet-keep");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let caret = || rule("editor.caret", "insert", "width=3 shape=bar bg=$brand/60");
+    let sheet = restyle(
+        &[("brand", "#ff8800")],
+        &[caret(), rule("status", "", "height=30")],
+    );
+    let words = [
+        "$brand #ff8800",
+        &crate::styles::rule_words(&caret()),
+        "status height=30",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    w.call(&mut agent, sheet.clone()).unwrap();
+    w.press(keep_look());
+    assert_eq!(w.layers(), [(StyleOwner::Config, words.clone())]);
+    assert!(w.status(&mut agent).sheet.is_empty());
+    let rev = w.c.style().rev;
+    w.c.reload_config();
+    w.frame();
+    assert_eq!(
+        (w.layers(), w.c.style().rev),
+        (vec![(StyleOwner::Config, words)], rev)
+    );
+
+    // What is sent right after a keep stays, and the person's own later edit wins.
+    w.call(
+        &mut agent,
+        restyle(&[], &[rule("status", "", "height=36 gap=9")]),
+    )
+    .unwrap();
+    w.frame();
+    assert_eq!(w.top(), ["status gap=9 height=36"]);
+    let mut cfg = w.c.config.config().clone();
+    cfg.style.rules.last_mut().unwrap().height = 38;
+    assert!(w.c.use_config(&cfg));
+    w.frame();
+    assert_eq!(w.top(), ["status gap=9"]);
+    w.call(&mut agent, LiveRequest::Undo { name: None })
+        .unwrap();
+    assert_eq!(w.layers().len(), 1);
+}
+
+#[test]
+fn a_handwritten_config_stays_and_the_lines_do_what_they_say() {
+    let mut w = Window::open("live-sheet-hand");
+    let config = w.dir.join("config/config.mr");
+    let hand = |field: &str| {
+        format!(
+            "// mine\nimport editor\npub pure fn config() -> editor.EditorConfig {{\n    \
+             editor.EditorConfig(\n{field}\n)\n}}\n"
+        )
+    };
+    std::fs::write(&config, hand("font_size: 15,")).unwrap();
+    w.c.config_file_changed();
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let mut request = restyle(
+        &[("brand", "#ff8800")],
+        &[rule(
+            "editor.caret",
+            "insert",
+            "width=3 shape=bar bg=$brand",
+        )],
+    );
+    if let LiveRequest::Style { settings, .. } = &mut request {
+        settings.insert("font_size".into(), json!(21));
+    }
+    w.call(&mut agent, request).unwrap();
+    let shown = w.top();
+    w.press(keep_look());
+    assert_eq!(w.config_text(), hand("font_size: 15,"));
+    let lines = w.c.toasts().last().unwrap().detail.clone();
+    assert!(lines.contains("editor.StyleRule("), "{lines}");
+    std::fs::write(&config, hand(&lines)).unwrap();
+    w.press(LiveCmd::End { session: None });
+    w.c.config_file_changed();
+    w.frame();
+    assert_eq!(w.layers(), [(StyleOwner::Config, shown)]);
+    assert!((w.c.view_prefs().font_size - 21.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn a_live_module_brings_its_rules_and_takes_them_along() {
+    let mut w = Window::open("live-sheet-module");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = |height: u32| {
+        format!(
+            "{}\npub pure fn extensions() -> editor.Extensions {{\n    editor.Extensions(style: \
+             editor.StyleSheet(rules: [editor.StyleRule(part: \"status\", height: {height})]))\n}}\n",
+            tally("Look", 1)
+        )
+    };
+    w.module(
+        &mut agent,
+        put("tally", &source(30), None, LivePlace::Right),
+    );
+    w.frame();
+    let owner = || StyleOwner::Plugin("live_tally".into());
+    assert_eq!(w.layers(), [(owner(), vec!["status height=30".to_owned()])]);
+    w.module(&mut agent, change("tally", &source(31), 1));
+    w.frame();
+    assert_eq!(w.layers(), [(owner(), vec!["status height=31".to_owned()])]);
+    w.press(LiveCmd::Pause);
+    assert!(w.layers().is_empty());
+    w.press(LiveCmd::Resume);
+    assert_eq!(w.top(), ["status height=31"]);
+    w.call(
+        &mut agent,
+        LiveRequest::Remove {
+            name: "tally".into(),
+        },
+    )
+    .unwrap();
+    w.frame();
+    assert!(w.layers().is_empty());
+}

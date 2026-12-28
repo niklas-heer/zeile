@@ -47,6 +47,17 @@ pub enum StyleOwner {
     Live(String),
 }
 
+impl StyleOwner {
+    /// The id of the layer with what the person changed in the inspector. It lies over all
+    /// sessions, and no session can get this id.
+    pub const PERSON: &'static str = "you";
+
+    #[must_use]
+    pub fn is_person(&self) -> bool {
+        matches!(self, Self::Live(id) if id == Self::PERSON)
+    }
+}
+
 /// One sheet on top of the theme's colours.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyleLayer {

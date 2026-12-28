@@ -89,6 +89,11 @@ impl PluginVersion {
     pub const fn generation(self) -> u64 {
         self.generation
     }
+
+    /// Grows with every plugin that is loaded. A reload keeps it.
+    pub const fn loaded(self) -> u64 {
+        self.instance
+    }
 }
 
 /// One plugin and everything the host keeps for it.

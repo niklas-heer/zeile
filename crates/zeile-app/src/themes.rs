@@ -1,12 +1,13 @@
 //! The theme catalog: 42 built-ins plus custom pure-Morrow themes from `config.mr` and
 //! `~/.config/zeile/themes/*.mr`, the active theme, and live preview.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use zeile_core::Severity;
 use zeile_display::{ThemeCatalog, ThemePalette as DisplayPalette};
 use zeile_plugin_host::{ThemeLoadError, load_themes_dir};
-use zeile_protocol::{EditorConfig, ThemeDef};
+use zeile_protocol::{EditorConfig, StyleSheet, ThemeDef};
 use zeile_ui_rune::ThemePalette;
 
 use crate::controller::Controller;
@@ -66,11 +67,26 @@ pub(crate) struct CustomThemes {
     pub(crate) files: Vec<(PathBuf, String)>,
     /// Theme files that failed to load.
     pub(crate) errors: Vec<ThemeLoadError>,
+    /// What each theme restyles besides its colours, by theme name.
+    styles: BTreeMap<String, StyleSheet>,
 }
 
 impl CustomThemes {
     pub(crate) fn count(&self) -> usize {
         self.inline.len() + self.files.len()
+    }
+
+    pub(crate) fn style(&self, name: &str) -> Option<&StyleSheet> {
+        self.styles.get(name)
+    }
+
+    /// A later theme of the same name replaces the earlier one with its style.
+    fn set_style(&mut self, theme: &ThemeDef) {
+        if theme.style.is_empty() {
+            self.styles.remove(&theme.name);
+        } else {
+            self.styles.insert(theme.name.clone(), theme.style.clone());
+        }
     }
 }
 
@@ -130,6 +146,7 @@ pub(crate) fn build_catalog(
         let report = load_themes_dir(dir);
         for loaded in report.themes {
             catalog.register_custom(palette_from_def(&loaded.theme));
+            custom.set_style(&loaded.theme);
             custom.files.push((loaded.path, loaded.theme.name));
         }
         custom.errors = report.errors;
@@ -138,6 +155,7 @@ pub(crate) fn build_catalog(
         match def.validate() {
             Ok(()) => {
                 catalog.register_custom(palette_from_def(def));
+                custom.set_style(def);
                 custom.inline.push(def.name.clone());
             }
             Err(e) => custom.errors.push(ThemeLoadError {

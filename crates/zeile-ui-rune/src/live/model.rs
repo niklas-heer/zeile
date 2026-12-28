@@ -3,6 +3,7 @@
 //! Nothing here can be reached by a plugin: a plugin's controls send
 //! [`UiCommand::PluginAction`](crate::UiCommand::PluginAction), never a [`LiveCmd`].
 
+use zeile_protocol::StyleRule;
 use zeile_protocol::live::{LiveRect, LiveScope};
 
 /// Live sessions as the window shows them. A host that offers live sessions always returns
@@ -215,6 +216,16 @@ pub struct LiveModuleLayout {
     pub size: Option<[f32; 2]>,
 }
 
+/// What the person changes in the style inspector. Each rule is everything they set for its
+/// part and state, and takes the place of what they set there before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StyleEdit {
+    /// Show it without making it a change. `None` takes the preview back.
+    Preview(Option<StyleRule>),
+    /// Make it one change in the timeline. A rule without properties takes theirs away.
+    Set(StyleRule),
+}
+
 /// What the person does with live sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveCmd {
@@ -253,6 +264,8 @@ pub enum LiveCmd {
     /// Stop and hide every live module and style. Also `Ctrl+Alt+Escape`.
     Pause,
     Resume,
+    /// The person restyles a part themselves. Also works where live sessions are not on offer.
+    Style(StyleEdit),
     /// Show the question about this module now.
     Review {
         module: String,

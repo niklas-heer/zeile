@@ -17,6 +17,10 @@ Start small, get something on screen, then grow it. Write one short `note` per c
 
 When you are done, start your last message with one short sentence: what is new and where it is. If something does not work or nothing changed, say so in the second one. Zeile shows the person only the first two or three short sentences, next to their text. If you need an answer, end with one question.
 
+## Only the look
+
+A colour, the caret, a height or a font size needs no module. `zeile_style` takes `settings`, `tokens` for colours that count everywhere, and `rules` for one part, such as `{"part": "editor.caret", "state": "insert", "shape": "bar", "width": 3}`. `zeile_api` with `style`, or `style` and a word, lists the parts. Name colours of the theme, such as `$accent` or `$accent/40`, where you can: they follow when the person changes the theme. A module can bring its own rules in `extensions`, as `style: editor.StyleSheet(...)`.
+
 ## A complete module
 
 `init` makes the first state, `update` turns an event into the next state, `view` draws a state. State is JSON text. Keep it in a record.

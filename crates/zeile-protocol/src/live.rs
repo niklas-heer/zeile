@@ -282,6 +282,9 @@ pub struct LiveStatus {
     pub modules: Vec<LiveModuleSummary>,
     /// Settings this session overrides.
     pub style: BTreeMap<String, Value>,
+    /// Tokens and rules of this session.
+    #[serde(default, skip_serializing_if = "crate::StyleSheet::is_empty")]
+    pub sheet: crate::StyleSheet,
     /// The person paused live changes. Calls that change something are refused until they
     /// resume.
     pub paused: bool,

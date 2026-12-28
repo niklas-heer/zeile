@@ -43,6 +43,7 @@ struct Model {
     host: PluginSupervisor,
     modules: BTreeMap<String, Module>,
     style: BTreeMap<String, Value>,
+    sheet: StyleSheet,
     /// Requests in the order they came, without the token.
     log: Arc<Mutex<Vec<LiveRequest>>>,
     verbose: bool,
@@ -66,6 +67,7 @@ impl Model {
                     })
                     .collect(),
                 style: self.style.clone(),
+                sheet: self.sheet.clone(),
                 ..LiveStatus::default()
             })),
             LiveRequest::Api { query } => Ok(LiveAnswer::Text {
@@ -118,8 +120,9 @@ impl Model {
             LiveRequest::Bind { .. } => Ok(LiveAnswer::Text {
                 text: "bound".into(),
             }),
-            LiveRequest::Style { settings, .. } => {
+            LiveRequest::Style { settings, sheet } => {
                 self.style.extend(settings);
+                self.sheet.patch(&sheet);
                 Ok(LiveAnswer::Text {
                     text: "changed".into(),
                 })
@@ -300,6 +303,7 @@ impl FakeEditor {
             ),
             modules: BTreeMap::new(),
             style: BTreeMap::new(),
+            sheet: StyleSheet::default(),
             log: Arc::clone(&log),
             verbose,
         };
@@ -513,6 +517,62 @@ fn one_shot_commands_change_the_editor() {
     assert!(out.contains("style font_family = \"Fira Code\"\n"), "{out}");
     let (code, out, _) = cli(&env, &["remove", "my_counter"]);
     assert_eq!((code, out.as_str()), (OK, "removed live_my_counter\n"));
+}
+
+#[test]
+fn parts_and_colours_are_restyled_and_taken_back() {
+    let editor = FakeEditor::start(Person::Allows);
+    let env = editor.env(None);
+    for args in [
+        &["style", "editor.caret:insert", "shape=bar", "width=3"][..],
+        &["style", "status", "bg=$accent/20"],
+        &["style", "$accent", "#ff8800"],
+        &["style", "font_size", "18"],
+    ] {
+        assert_eq!(cli(&env, args).0, OK, "{args:?}");
+    }
+    let (_, out, _) = cli(&env, &["status"]);
+    for line in [
+        "style font_size = 18\n",
+        "style $accent #ff8800\n",
+        "style editor.caret:insert width=3 shape=bar\n",
+        "style status bg=$accent/20\n",
+    ] {
+        assert!(out.contains(line), "{out}");
+    }
+    cli(&env, &["style", "status", "null"]);
+    cli(&env, &["style", "$accent", "null"]);
+    let (_, out, _) = cli(&env, &["status"]);
+    assert!(!out.contains("accent"), "{out}");
+
+    // Mistakes never reach the person, and name what there is.
+    let before = editor.requests().len();
+    for (args, hint) in [
+        (
+            &["style", "nowhere:x", "bg=#000000"][..],
+            "no part `nowhere`",
+        ),
+        (&["style", "status", "colour=red"], "has: fg, bg"),
+        (&["style", "status", "red"], "PROPERTY=VALUE"),
+        (&["style", "$accent", "#ff8800", "x"], "one colour"),
+        (&["style", "status"], "style"),
+    ] {
+        let (code, _, err) = cli(&env, args);
+        assert_eq!(code, USAGE, "{args:?}");
+        assert!(err.contains(hint), "{err}");
+    }
+    assert_eq!(editor.requests().len(), before);
+
+    let (code, out, _) = cli(&env, &["api", "style"]);
+    assert_eq!(code, OK);
+    assert!(
+        out.contains("editor.caret: ") && out.contains("Caret shapes"),
+        "{out}"
+    );
+    let (_, out, _) = cli(&env, &["api", "style", "editor.caret:insert"]);
+    assert!(out.starts_with("editor.caret"), "{out}");
+    let (_, out, _) = cli(&env, &["api", "style", "zzz"]);
+    assert!(out.contains("These exist: "), "{out}");
 }
 
 #[test]

@@ -18,13 +18,14 @@ use zeile_protocol::live::{
     LiveOutcome, LivePlace, LiveRequest, LiveScope, LiveStatus, MAX_LIVE_SOURCE_BYTES,
     live_plugin_name,
 };
-use zeile_protocol::{Action, StyleSheet};
+use zeile_protocol::{Action, Part, StyleSheet, setting_descriptor};
 use zeile_services::live::{
     LIVE_KEY_ENV, LIVE_SOCKET_ENV, LiveClient, LiveClientError, LiveInstance, live_instances,
     live_key, live_runtime_dir, live_secret,
 };
 
 use crate::live::guide;
+use crate::styles::{rule_from, sheet_words};
 
 mod mcp;
 mod picture;
@@ -62,7 +63,11 @@ Commands:
   undo [NAME]                        go back one change
   remove NAME                        take a module away
   style SETTING VALUE                change a setting for this session, `null` restores it
+  style PART[:STATE] PROPERTY=VALUE...
+                                     restyle a part: style editor.caret:insert shape=bar width=3
+  style '$NAME' COLOUR               change a colour everywhere: style '$accent' '#ff8800'
   api [WORDS]                        search the plugin interface; without words, the guide
+  api style [WORD]                   parts, states and properties that `style` knows
   source NAME                        source of a live module or a built-in tool
   status                             modules, scope and overrides
   list                               running editors
@@ -364,6 +369,38 @@ impl PutFile {
     }
 }
 
+/// `style` with what follows it: `editor.caret:insert shape=bar`, `$accent #ff8800` or a
+/// setting and its value. `null` takes any of them back.
+fn style_request(target: &str, rest: &[&str]) -> Result<LiveRequest, String> {
+    let mut sheet = StyleSheet::default();
+    let mut settings = BTreeMap::new();
+    let (part, state) = target.split_once(':').unwrap_or((target, ""));
+    let taken_back = matches!(rest, ["null"]);
+    if let Some(name) = target.strip_prefix('$') {
+        let [value] = rest else {
+            return Err(format!("`{target}` takes one colour, such as #ff8800"));
+        };
+        let value = if taken_back { "" } else { value };
+        sheet.tokens.insert(name.to_owned(), value.to_owned());
+    } else if Part::from_id(part).is_some()
+        || (setting_descriptor(target).is_none() && (target.contains(':') || rest[0].contains('=')))
+    {
+        let mut props = Vec::new();
+        for word in rest.iter().filter(|_| !taken_back) {
+            let (name, value) = word
+                .split_once('=')
+                .ok_or_else(|| format!("write `{word}` as PROPERTY=VALUE, such as radius=6"))?;
+            props.push((name, value.to_owned()));
+        }
+        sheet.rules.push(rule_from(part, state, props)?);
+    } else {
+        let text = rest.join(" ");
+        let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        settings.insert(target.to_owned(), value);
+    }
+    Ok(LiveRequest::Style { settings, sheet })
+}
+
 /// `right`, `replace:status_line` and so on.
 fn parse_place(text: &str) -> Result<LivePlace, String> {
     Ok(match text {
@@ -551,14 +588,7 @@ impl Ask {
             ["remove", name] => LiveRequest::Remove {
                 name: module(name)?,
             },
-            ["style", setting, rest @ ..] if !rest.is_empty() => {
-                let text = rest.join(" ");
-                let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
-                LiveRequest::Style {
-                    settings: BTreeMap::from([((*setting).to_owned(), value)]),
-                    sheet: StyleSheet::default(),
-                }
-            }
+            ["style", setting, rest @ ..] if !rest.is_empty() => style_request(setting, rest)?,
             ["api", rest @ ..] => LiveRequest::Api {
                 query: rest.join(" "),
             },
@@ -752,6 +782,9 @@ fn status_text(status: &LiveStatus, paint: Paint) -> String {
     }
     for (id, value) in &status.style {
         let _ = writeln!(out, "style {} = {value}", plain(id));
+    }
+    for line in sheet_words(&status.sheet) {
+        let _ = writeln!(out, "style {}", plain(&line));
     }
     out
 }

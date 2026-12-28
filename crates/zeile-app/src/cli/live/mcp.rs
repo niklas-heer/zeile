@@ -24,6 +24,8 @@ use zeile_protocol::live::{
 use zeile_protocol::{Action, StyleSheet};
 use zeile_services::live::{Line, LineReader, LiveClientError, MAX_LIVE_CLIENT_NAME};
 
+use crate::styles::rule_from;
+
 use super::picture::{self, Studio};
 use super::{
     FIRST_WAIT, Knock, LiveEnv, Paint, Session, answer_text, client_error_text, guide, parse_place,
@@ -461,7 +463,39 @@ struct SendArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StyleArguments {
+    #[serde(default)]
     settings: BTreeMap<String, Value>,
+    #[serde(default)]
+    tokens: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    rules: Vec<BTreeMap<String, Value>>,
+}
+
+impl StyleArguments {
+    fn sheet(&self) -> Result<StyleSheet, String> {
+        // A property with `null` is one the agent leaves alone.
+        let word = |value: &Value| match value {
+            Value::Null => None,
+            Value::String(text) => Some(text.clone()),
+            other => Some(other.to_string()),
+        };
+        let tokens = self.tokens.iter().map(|(name, color)| {
+            let name = name.strip_prefix('$').unwrap_or(name);
+            (name.to_owned(), color.clone().unwrap_or_default())
+        });
+        let rules = self.rules.iter().map(|rule| {
+            let text = |name: &str| rule.get(name).and_then(word).unwrap_or_default();
+            let props = rule
+                .iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "part" | "state"))
+                .filter_map(|(name, value)| Some((name.as_str(), word(value)?)));
+            rule_from(&text("part"), &text("state"), props)
+        });
+        Ok(StyleSheet {
+            tokens: tokens.collect(),
+            rules: rules.collect::<Result<_, _>>()?,
+        })
+    }
 }
 
 /// Turns a tool call into the request for the editor.
@@ -531,10 +565,14 @@ fn request(tool: &str, arguments: Value) -> Result<LiveRequest, String> {
             LiveRequest::Remove { name }
         }
         "zeile_style" => {
-            let StyleArguments { settings } = read(arguments)?;
+            let style: StyleArguments = read(arguments)?;
+            let sheet = style.sheet()?;
+            if style.settings.is_empty() && sheet.is_empty() {
+                return Err("wrong arguments: give settings, tokens or rules".into());
+            }
             LiveRequest::Style {
-                settings,
-                sheet: StyleSheet::default(),
+                settings: style.settings,
+                sheet,
             }
         }
         _ => return Err(format!("unknown tool `{tool}`")),
@@ -700,16 +738,41 @@ fn tools() -> Vec<Value> {
             "zeile_style",
             "Zeile: change the look",
             false,
-            "Change appearance settings for this session, such as \
-             {\"theme\": \"tokyo-night\", \"font_size\": 16}. `null` restores the person's own \
-             value. zeile_api with `setting` and a word lists settings and their values.",
+            "Change how the window looks for this session. `settings` such as \
+             {\"theme\": \"tokyo-night\", \"font_size\": 16}, where zeile_api with `setting` and \
+             a word lists them. `tokens` change a colour everywhere. `rules` restyle one part, \
+             like CSS; zeile_api with `style` lists parts, states and properties. `null`, or a \
+             rule with only its part and state, restores what the person has. One mistake \
+             refuses the whole call. zeile_look without a name lists your style.",
             (
-                json!({ "settings": {
-                    "type": "object",
-                    "description": "Setting names and their new values.",
-                    "additionalProperties": true,
-                } }),
-                &["settings"],
+                json!({
+                    "settings": {
+                        "type": "object",
+                        "description": "Setting names and their new values.",
+                        "additionalProperties": true,
+                    },
+                    "tokens": {
+                        "type": "object",
+                        "description": "Colour names and colours: {\"accent\": \"#ff8800\"}. A \
+                                        new name works in rules as \"$name\" or \"$name/40\".",
+                        "additionalProperties": { "type": ["string", "null"] },
+                    },
+                    "rules": {
+                        "type": "array",
+                        "description": "For example {\"part\": \"editor.caret\", \"state\": \
+                                        \"insert\", \"shape\": \"bar\", \"width\": 3}.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "part": { "type": "string" },
+                                "state": { "type": "string" },
+                            },
+                            "required": ["part"],
+                            "additionalProperties": true,
+                        },
+                    },
+                }),
+                &[],
             ),
         ),
     ]
@@ -776,6 +839,48 @@ mod tests {
                 other => panic!("{other}"),
             };
             config.apply_setting(&id, &value).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_style_call_takes_settings_tokens_and_rules() {
+        let style = |arguments| request("zeile_style", arguments);
+        let Ok(LiveRequest::Style { settings, sheet }) = style(json!({
+            "settings": {"font_size": 16},
+            "tokens": {"$accent": "#ff8800", "brand": null},
+            "rules": [
+                {"part": "editor.caret", "state": "insert", "shape": "bar", "width": 3, "bg": null},
+                {"part": "status"},
+            ],
+        })) else {
+            panic!("refused");
+        };
+        assert_eq!(settings["font_size"], 16);
+        assert_eq!(sheet.tokens["accent"], "#ff8800");
+        assert_eq!(sheet.tokens["brand"], "", "taken back");
+        assert_eq!(
+            (sheet.rules[0].width, sheet.rules[0].shape.as_str()),
+            (3, "bar")
+        );
+        assert!(sheet.rules[1].is_empty(), "taken back");
+        for (arguments, hint) in [
+            (json!({}), "settings, tokens or rules"),
+            (
+                json!({"rules": [{"part": "nowhere", "bg": "#000000"}]}),
+                "no part `nowhere`",
+            ),
+            (
+                json!({"rules": [{"part": "status", "colour": "red"}]}),
+                "has: fg, bg",
+            ),
+            (
+                json!({"rules": [{"part": "status", "height": "tall"}]}),
+                "whole number",
+            ),
+            (json!({"sheet": {}}), "unknown field"),
+        ] {
+            let e = style(arguments).unwrap_err();
+            assert!(e.contains(hint), "{e}");
         }
     }
 
