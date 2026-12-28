@@ -143,7 +143,7 @@ pub(crate) fn mode_pill(t: &Theme, mode: Mode, terminal: bool, preset: KeymapPre
     motion::quick(
         el().key("mode-pill")
             .part_tag(Part::StatusMode, state)
-            .h(look.fit(17.0))
+            .tall(17.0, &look)
             .px(7.0)
             .radius(4.0)
             .center()
@@ -243,7 +243,7 @@ fn status_left(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         left = left.child(
             row()
                 .key("status-diagnostics")
-                .h(look.fit(18.0))
+                .tall(18.0, &look)
                 .px(5.0)
                 .gap(4.0)
                 .radius(4.0)
@@ -411,7 +411,7 @@ fn status_right(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     right = right
         .child(motion::quick(
             el().key("keymap-badge")
-                .h(look.fit(16.0))
+                .tall(16.0, &look)
                 .px(5.0)
                 .radius(4.0)
                 .center()

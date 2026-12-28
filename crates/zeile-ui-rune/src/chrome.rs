@@ -55,7 +55,13 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
     let palette_open = matches!(s.host.overlay(), Some(UiOverlay::Picker(_)));
     let center = palette_launcher(t, ws, palette_open, compact, tiny);
     let agent_live = chrome.agent_running || chrome.agent_following;
+    let press = t.look(Part::Button, None).square();
     let button = if compact { 23.0 } else { 28.0 };
+    let button = button
+        + press
+            .now()
+            .width
+            .map_or(0.0, |w| (f32::from(w) + 2.0 - button).max(0.0));
     let extra = if plugin_items.is_some() { 60.0 } else { 0.0 };
     let right = row()
         .key("strip-right")
@@ -284,7 +290,7 @@ fn project_selector(t: &Theme, chrome: &ChromeInfo, open: bool, compact: bool) -
     let look = t.look_on(Part::Button, open).within(t.part(Part::Toolbar));
     let r = row()
         .key("project-selector")
-        .h(if compact { 20.0 } else { 24.0 })
+        .tall(if compact { 20.0 } else { 24.0 }, &look)
         .px(if compact { 6.0 } else { 8.0 })
         .gap(if compact { 4.0 } else { 6.0 })
         .radius(if compact { 5.0 } else { 6.0 })
@@ -324,7 +330,7 @@ fn branch_badge(
     let look = t.look_on(Part::Button, open).within(t.part(Part::Toolbar));
     let mut b = row()
         .key("project-branch-button")
-        .h(if compact { 20.0 } else { 24.0 })
+        .tall(if compact { 20.0 } else { 24.0 }, &look)
         .px(if compact { 5.0 } else { 7.0 })
         .gap(if compact { 4.0 } else { 5.0 })
         .radius(if compact { 5.0 } else { 6.0 })
@@ -380,7 +386,7 @@ fn palette_launcher(t: &Theme, ws: &Workspace, open: bool, compact: bool, icon: 
         })
         .min_w(if icon { 30.0 } else { 80.0 })
         .shrink()
-        .h(if compact { 20.0 } else { 24.0 })
+        .tall(if compact { 20.0 } else { 24.0 }, &look)
         .pl(if compact { 7.0 } else { 9.0 })
         .pr(if compact { 3.0 } else { 4.0 })
         .gap(if compact { 5.0 } else { 7.0 })
@@ -431,7 +437,7 @@ fn compact_keycaps(t: &Theme, keys: &str, key: &str) -> El {
     for k in keys.split(' ').filter(|k| !k.is_empty()) {
         r = r.child(
             el().px(4.0)
-                .h(look.fit(15.0))
+                .tall(15.0, &look)
                 .min_w(15.0)
                 .radius(3.5)
                 .center()
@@ -454,7 +460,7 @@ fn compact_keycaps(t: &Theme, keys: &str, key: &str) -> El {
 pub(crate) fn keycap(t: &Theme, k: &str) -> El {
     let look = t.look(Part::Key, None);
     el().px(5.0)
-        .h(look.fit(17.0))
+        .tall(17.0, &look)
         .min_w(17.0)
         .radius(4.0)
         .center()

@@ -18,18 +18,22 @@ fn changed(s: &mut UiState) {
 
 pub(super) fn control(t: &Theme, key: &str, label: &str, active: bool) -> El {
     let look = t.look(Part::Button, None);
-    text(label.to_owned())
-        .key(key.to_owned())
+    el().key(key.to_owned())
         .role("button")
-        .font(look.font(TextStyle::new(12., 600.)))
-        .color(if active { t.caret } else { t.muted })
+        .label(label.to_owned())
+        .center()
         .px(7.)
         .py(4.)
         .radius(5.)
         .hover_fill(t.chrome)
         .wear(&look)
-        .ink(&look)
         .cursor(rune::Cursor::Pointer)
+        .child(
+            text(label.to_owned())
+                .font(look.font(TextStyle::new(12., 600.)))
+                .color(if active { t.caret } else { t.muted })
+                .ink(&look),
+        )
 }
 
 pub(super) fn field(t: &Theme, v: &AgentStudioView, ui: &StudioUi) -> El {

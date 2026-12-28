@@ -154,27 +154,42 @@ pub(crate) struct Bars {
 
 impl Bars {
     pub(crate) fn of(t: &Theme, compact: bool) -> Self {
-        // A bar grows with text that is too large for it, unless a rule sets its height.
-        let height = |part: Part, built_in: f32| {
+        let line = |part: Part| t.part(part).border_width.map_or(0.0, f32::from);
+        // A bar grows with text that is too large for it and with what it holds. A height of
+        // its own never cuts either, nor what the bar holds as built (`least`).
+        let height = |part: Part, built_in: f32, least: f32| {
             let bar = t.look(part, None);
-            bar.now()
-                .height
-                .map_or_else(|| bar.fit(built_in), f32::from)
+            bar.fit(match bar.now().height {
+                Some(height) => f32::from(height).max(least + line(part)),
+                None => built_in + (line(part) - 1.0).max(0.0),
+            })
         };
-        let tab = [None, Some(PartState::Selected)].map(|state| {
-            let tab = t.look(Part::Tab, state);
-            tab.now().height.map_or_else(|| tab.fit(0.0), f32::from)
-        });
-        let tabs = height(Part::Tabs, tab_h(compact));
+        // The room for the largest of `parts` in a bar, beside the bar's own line.
+        let holds = |bar: Part, parts: &[Part]| {
+            let room = parts
+                .iter()
+                .flat_map(|&part| {
+                    [None, Some(PartState::Selected)].map(|state| t.look(part, state).room())
+                })
+                .fold(0.0, f32::max);
+            if room > 0.0 { room + line(bar) } else { 0.0 }
+        };
         Self {
-            strip: height(Part::Toolbar, strip_h(compact)),
-            tabs: if t.part(Part::Tabs).height.is_some() {
-                tabs
-            } else {
-                tabs.max(tab[0]).max(tab[1])
-            },
-            crumb: height(Part::Breadcrumb, CRUMB_H),
-            status: height(Part::Status, STATUS_H),
+            strip: height(
+                Part::Toolbar,
+                strip_h(compact),
+                if compact { 22.0 } else { 26.0 },
+            )
+            .max(holds(
+                Part::Toolbar,
+                &[Part::Button, Part::Input, Part::Key],
+            )),
+            tabs: height(Part::Tabs, tab_h(compact), 22.0)
+                .max(holds(Part::Tabs, &[Part::Tab, Part::Button])),
+            // Its border runs all around.
+            crumb: height(Part::Breadcrumb, CRUMB_H, 16.0).max(16.0 + 2.0 * line(Part::Breadcrumb)),
+            status: height(Part::Status, STATUS_H, 18.0)
+                .max(holds(Part::Status, &[Part::StatusItem, Part::StatusMode])),
             divider: t
                 .part(Part::Divider)
                 .width

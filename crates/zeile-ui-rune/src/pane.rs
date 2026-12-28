@@ -73,7 +73,7 @@ fn segment(t: &Theme, key: String, label: &str, on: bool, compact: bool, cmd: Ui
     let look = t.look_on(Part::Button, on).within(t.part(Part::Tabs));
     motion::quick(
         el().key(key)
-            .h(look.fit(if compact { 18.0 } else { 20.0 }))
+            .tall(if compact { 18.0 } else { 20.0 }, &look)
             .px(if compact { 6.0 } else { 8.0 })
             .radius(if compact { 4.0 } else { 5.0 })
             .center()
@@ -513,13 +513,13 @@ fn breadcrumb(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
     let mut r = row()
         .key(format!("crumb-{}", pane_id.0))
         .w_full()
-        .h(Bars::of(t, false).crumb)
         .shrink_by(0.0)
         .px(12.0)
         .gap(5.0)
         .center_y()
         .fill(t.bg)
         .wear(&bar)
+        .h(Bars::of(t, false).crumb)
         .clip_x()
         .clip_fade_x_edges(0.0, 18.0);
     if focused
@@ -1195,6 +1195,7 @@ fn code_row(
             shape: caret_shape,
             caret_bg: t.has_styles.then_some(caret_bg),
             caret_fg: t.has_styles.then_some(caret_fg),
+            bar_width: None,
         },
     );
     let map = composed.map.clone();
@@ -1454,6 +1455,7 @@ fn generated_row(
             shape: caret_shape,
             caret_bg,
             caret_fg,
+            bar_width: c_style.width,
             ..CaretStyle::default()
         },
     );
@@ -1629,6 +1631,7 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
             shape: caret_shape,
             caret_bg,
             caret_fg,
+            bar_width: c_style.width,
         },
     );
     let map = composed.map.clone();

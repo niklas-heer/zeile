@@ -1,6 +1,6 @@
 //! A searchable guide and a non-modal hint while Alt is held (Option on a Mac).
 use crate::{option_key, state::UiState, style::Wear};
-use rune::{El, ScrollSpec, Tx, col, row, text, tok::TextStyle};
+use rune::{El, ScrollSpec, Tx, col, el, row, text, tok::TextStyle};
 use std::time::{Duration, Instant};
 use zeile_core::{KeyInput, LogicalKey, Mode};
 use zeile_protocol::{Part, PartState};
@@ -116,16 +116,13 @@ pub fn button(s: &UiState) -> El {
     let t = s.theme();
     let t = t.inside(t.part(Part::Toolbar));
     let look = t.look(Part::Button, None);
-    text("?")
-        .key("btn-shortcuts")
-        .font(look.font(TextStyle::new(14., 700.)))
-        .color(t.muted)
+    el().key("btn-shortcuts")
+        .center()
         .px(7.)
         .py(3.)
         .radius(5.)
         .hover_fill(t.raised)
         .wear(&look)
-        .ink(&look)
         .cursor(rune::Cursor::Pointer)
         .label("Keyboard shortcuts")
         .help(format!(
@@ -133,6 +130,12 @@ pub fn button(s: &UiState) -> El {
             local("Hold Alt")
         ))
         .on_press(|s: &mut UiState| toggle(s))
+        .child(
+            text("?")
+                .font(look.font(TextStyle::new(14., 700.)))
+                .color(t.muted)
+                .ink(&look),
+        )
 }
 
 /// Keys as this platform names them.
@@ -342,7 +345,7 @@ pub fn draw(s: &UiState, root: El, (w, h): (f32, f32)) -> El {
             row()
                 .key(format!("guide-item-{i}"))
                 .w_full()
-                .h(look.fit(32.))
+                .tall(32., &look)
                 .shrink_by(0.)
                 .px(8.)
                 .gap(10.)

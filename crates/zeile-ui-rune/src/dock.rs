@@ -1087,7 +1087,7 @@ pub(crate) fn rail_room(t: &Theme) -> PartStyle {
 fn chip(t: &Theme, key: String, on: bool, look: &Look) -> El {
     motion::quick(
         crate::live::pressable(row().key(key), t)
-            .h(22.0)
+            .tall(22.0, look)
             .px(7.0)
             .gap(5.0)
             .radius(6.0)
@@ -1129,7 +1129,7 @@ fn header(t: &Theme, id: Dock, plugin: &str, shown: &str, side: SidebarSide) -> 
     let look = t.look(Part::PanelTitle, None);
     let title = rune::row()
         .key(id.key("placement"))
-        .h(look.fit(26.))
+        .tall(26., &look)
         .w_full()
         .center_y()
         .px(9.)

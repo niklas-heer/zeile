@@ -57,6 +57,13 @@ A rule names a part and only what changes. Everything else stays as it is.
 
 If you name a part, a state or a property that does not exist, Zeile refuses the change and says which names fit. For a part it names the closest ones.
 
+### Sizes
+
+- A `height` is the least a part takes. Larger text, wide padding and thick borders make it grow, so nothing in it is cut.
+- A thick `border_width` takes room of its own. The text starts beside it.
+- Bars, headers and rows of buttons grow with what they hold. If the buttons no longer fit side by side, they use more lines.
+- The columns of key hints grow with their text. Set `width` on `which_key.row` if you want them wider or narrower.
+
 ## Colours
 
 Write a colour as `#RRGGBB`, or `#RRGGBBAA` with its opacity. `$accent` is a colour of the active theme, and `$accent/40` is the same colour at 40 % opacity. Rules with `$` names fit any theme.
@@ -99,5 +106,5 @@ A plugin puts its sheet into `style` of its [`extensions()`](programming.md). It
 - One sheet holds up to 256 rules and 128 named colours.
 - The caret always stays visible. If its colour is too close to the background, Zeile uses the caret colour of the theme.
 - On a bar or panel you paint, Zeile adjusts the colours of warnings, errors and change counts if they would be hard to see.
-- Questions about permissions, unsaved changes and live sessions always use the plain theme, so no style can hide them.
+- Questions about permissions, unsaved changes and live sessions always use the plain theme, so no style can hide them. That includes what an agent asks in Agent Studio.
 - `Ctrl+Alt+Escape` takes back the styles of all plugins and live sessions. Press it again to bring them back. The style in `config.mr` stays.

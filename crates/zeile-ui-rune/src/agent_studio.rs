@@ -1012,7 +1012,14 @@ fn offer_copy(s: &mut UiState, source: &str) {
     }
 }
 
-pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView, ui: &StudioUi, size: (f32, f32)) -> El {
+/// `plain` is the theme without any rule, for questions of permission.
+pub(crate) fn agent_studio(
+    t: &Theme,
+    plain: &Theme,
+    v: &AgentStudioView,
+    ui: &StudioUi,
+    size: (f32, f32),
+) -> El {
     let rail_visible = ui
         .show_rail
         .unwrap_or(size.0 >= if ui.stats { 1020. } else { 800. })
@@ -1023,7 +1030,7 @@ pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView, ui: &StudioUi, size: 
     } else if let Some(c) = &v.compare {
         compare_canvas(t, c)
     } else {
-        conversation(t, v, ui, size.1)
+        conversation(t, plain, v, ui, size.1)
     };
     col()
         .key("agent-studio")
@@ -1083,7 +1090,7 @@ fn studio_input(t: &Theme, v: &AgentStudioView) -> El {
                         .role("textbox")
                         .min_w(0.0)
                         .grow(1.0)
-                        .h(30.0)
+                        .tall(30.0, &input)
                         .px(10.0)
                         .center_y()
                         .radius(6.0)
@@ -1166,7 +1173,7 @@ fn pill_in(
 ) -> El {
     let mut r = row()
         .key(key)
-        .h(look.fit(22.0))
+        .tall(22.0, look)
         .px(8.0)
         .gap(5.0)
         .radius(6.0)
@@ -1230,7 +1237,7 @@ fn compliance_badge(t: &Theme, key: &str, lane: &str) -> El {
     let look = t.look(Part::Badge, None);
     row()
         .key(key.to_owned())
-        .h(20.0)
+        .tall(20.0, &look)
         .px(7.0)
         .gap(4.0)
         .radius(5.0)
@@ -1360,7 +1367,9 @@ fn top_strip(t: &Theme, v: &AgentStudioView, rail_visible: bool) -> El {
     row()
         .key("agent-top")
         .w_full()
-        .h(STRIP_H)
+        // Large buttons make the strip taller.
+        .min_h(STRIP_H)
+        .py(3.0)
         .shrink_by(0.0)
         .px(14.0)
         .gap(12.0)
@@ -1376,7 +1385,7 @@ fn tab(t: &Theme, key: &'static str, label: &'static str, on: bool) -> El {
     let look = t.look_on(Part::Button, on);
     motion::quick(
         el().key(key)
-            .h(22.0)
+            .tall(22.0, &look)
             .px(10.0)
             .radius(6.0)
             .center()
@@ -1405,7 +1414,7 @@ fn follow_toggle(t: &Theme, on: bool) -> El {
     motion::quick(
         row()
             .key("agent-follow")
-            .h(24.0)
+            .tall(24.0, &look)
             .px(9.0)
             .gap(6.0)
             .radius(6.0)
@@ -1430,7 +1439,11 @@ fn follow_toggle(t: &Theme, on: bool) -> El {
                     .radius(3.0)
                     .fill(if on { t.agent } else { t.dim }),
             )
-            .child(small("Follow Agent", if on { t.text } else { t.muted }).ink(&look)),
+            .child(
+                small("Follow Agent", if on { t.text } else { t.muted })
+                    .font(look.font(TextStyle::new(11.0, 500.0)))
+                    .ink(&look),
+            ),
     )
 }
 
@@ -1443,7 +1456,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
         row()
             .key("agent-new-thread")
             .w_full()
-            .h(30.0)
+            .tall(30.0, &press)
             .px(10.0)
             .gap(8.0)
             .radius(7.0)
@@ -1508,6 +1521,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
         .child(
             row()
                 .gap(5.0)
+                .wrap_for(&press)
                 .child(button_pill(
                     t,
                     "agent-group-projects",
@@ -1539,6 +1553,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
         .child(
             row()
                 .gap(5.0)
+                .wrap_for(&press)
                 .child(button_pill(
                     t,
                     "agent-active",
@@ -1576,15 +1591,19 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
                 )),
         );
     if v.compare.is_none() && !v.query.is_empty() {
-        let mut search = row().gap(4.0).center_y().child(button_pill(
-            t,
-            "agent-search-query",
-            Some("search"),
-            v.query.chars().take(17).collect(),
-            &format!("Search all projects and threads ({})", option_key::alt("/")),
-            v.field == Some(AgentField::Search),
-            BeginField(AgentField::Search),
-        ));
+        let mut search = row()
+            .gap(4.0)
+            .center_y()
+            .wrap_for(&press)
+            .child(button_pill(
+                t,
+                "agent-search-query",
+                Some("search"),
+                v.query.chars().take(17).collect(),
+                &format!("Search all projects and threads ({})", option_key::alt("/")),
+                v.field == Some(AgentField::Search),
+                BeginField(AgentField::Search),
+            ));
         search = search.child(button_pill(
             t,
             "agent-search-clear",
@@ -1698,7 +1717,8 @@ fn thread_row(
         Some(_) => Some(AgentStudioCmd::CompareWith(id)),
         None => Some(AgentStudioCmd::SelectThread(id)),
     };
-    let look = t.row_look(r.selected).lines();
+    let look = t.row_look(r.selected);
+    let t = &*t.inside(look.now());
     let mut meta = row().gap(5.0).center_y().min_w(0.0);
     if !base && (r.state == AgentThreadState::Approval || unread) {
         let (label, tone) = if r.state == AgentThreadState::Approval {
@@ -1830,7 +1850,7 @@ fn thread_row(
 
 // ----- conversation ----------------------------------------------------------------------
 
-fn conversation(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
+fn conversation(t: &Theme, plain: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
     let mut main = col()
         .key("agent-main")
         .grow(1.0)
@@ -1875,7 +1895,7 @@ fn conversation(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> E
                 );
             }
             if let Some(a) = &th.pending_approval {
-                main = main.child(approval_card(t, a));
+                main = main.child(approval_card(plain, a));
             }
         }
         None => main = main.child(empty_state(t, v)),
@@ -2488,7 +2508,7 @@ fn file_pill(t: &Theme, k: usize, f: &AgentFilePill) -> El {
     motion::quick(
         row()
             .key(format!("agent-file-{k}"))
-            .h(22.0)
+            .tall(22.0, &look)
             .px(8.0)
             .gap(5.0)
             .radius(6.0)
@@ -2518,8 +2538,9 @@ fn file_pill(t: &Theme, k: usize, f: &AgentFilePill) -> El {
     )
 }
 
+/// What the agent asks to do. It is a question of permission, so `t` is the theme without any
+/// rule ([`UiState::plain_theme`]) and nothing can hide or disguise it.
 fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
-    let look = t.look(Part::Button, None);
     let button = |key: &'static str, label: &'static str, primary: bool, cmd: AgentStudioCmd| {
         motion::quick(
             el().key(key)
@@ -2530,14 +2551,12 @@ fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
                 .fill(if primary { t.caret } else { t.raised })
                 .border(1.0, if primary { t.caret } else { t.hairline_strong })
                 .press_scale(0.97)
-                .wear(&look)
                 .label(label)
                 .on_press(move |s: &mut UiState| s.host.command(UiCommand::Agent(cmd.clone())))
                 .child(
                     text(label)
-                        .font(look.font(TextStyle::new(12.0, 650.0)))
-                        .color(if primary { t.on_caret } else { t.text })
-                        .ink(&look),
+                        .font(TextStyle::new(12.0, 650.0))
+                        .color(if primary { t.on_caret } else { t.text }),
                 ),
         )
     };
@@ -2549,53 +2568,60 @@ fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
         .px(24.0)
         .py(8.0)
         .child(
-            row()
-                .w_full()
+            // Its own ground, so the words are readable on any background of a style.
+            el().w_full()
                 .min_w(0.0)
-                .px(14.0)
-                .py(10.0)
-                .gap(12.0)
-                .radius(9.0)
-                .center_y()
                 .max_w(860.)
-                .fill(t.warning.alpha(0.08))
-                .border(1.0, t.warning)
-                .child(icons::glyph("alert", 15.0, t.warning))
+                .radius(9.0)
+                .fill(t.bg)
                 .child(
-                    col()
-                        .key(format!("agent-approval-text-{}", a.id))
-                        .grow(1.0)
-                        .w(0.)
+                    row()
+                        .w_full()
                         .min_w(0.0)
-                        .max_h(94.)
-                        .scroll(ScrollSpec::default())
-                        .gap(3.0)
+                        .px(14.0)
+                        .py(10.0)
+                        .gap(12.0)
+                        .radius(9.0)
+                        .center_y()
+                        .fill(t.warning.alpha(0.08))
+                        .border(1.0, t.warning)
+                        .child(icons::glyph("alert", 15.0, t.warning))
                         .child(
-                            text(a.summary.clone())
-                                .key("agent-approval-summary")
-                                .font(TextStyle::new(12.5, 650.0))
-                                .color(t.text)
+                            col()
+                                .key(format!("agent-approval-text-{}", a.id))
+                                .grow(1.0)
+                                .w(0.)
                                 .min_w(0.0)
-                                .truncate(),
+                                .max_h(94.)
+                                .scroll(ScrollSpec::default())
+                                .gap(3.0)
+                                .child(
+                                    text(a.summary.clone())
+                                        .key("agent-approval-summary")
+                                        .font(TextStyle::new(12.5, 650.0))
+                                        .color(t.text)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(a.command_or_path.clone())
+                                        .key("agent-approval-command")
+                                        .font(TextStyle::new(11.5, 550.0).mono())
+                                        .color(t.muted)
+                                        .min_w(0.0)
+                                        .w_full()
+                                        .wrap()
+                                        .help(a.command_or_path.clone()),
+                                ),
                         )
-                        .child(
-                            text(a.command_or_path.clone())
-                                .key("agent-approval-command")
-                                .font(TextStyle::new(11.5, 550.0).mono())
-                                .color(t.muted)
-                                .min_w(0.0)
-                                .w_full()
-                                .wrap()
-                                .help(a.command_or_path.clone()),
-                        ),
-                )
-                .child(button("agent-deny", "Deny", false, AgentStudioCmd::Deny))
-                .child(button(
-                    "agent-approve",
-                    "Approve",
-                    true,
-                    AgentStudioCmd::Approve,
-                )),
+                        .child(button("agent-deny", "Deny", false, AgentStudioCmd::Deny))
+                        .child(button(
+                            "agent-approve",
+                            "Approve",
+                            true,
+                            AgentStudioCmd::Approve,
+                        )),
+                ),
         )
 }
 
@@ -2638,7 +2664,7 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
         send = send.child(motion::quick(
             row()
                 .key("agent-stop")
-                .h(28.0)
+                .tall(28.0, &press)
                 .px(12.0)
                 .gap(6.0)
                 .radius(7.0)
@@ -2653,7 +2679,11 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                     s.host.command(UiCommand::Agent(AgentStudioCmd::StopThread));
                 })
                 .child(icons::glyph("pause", 12.0, t.error).ink(&press))
-                .child(small("Stop", t.error).ink(&press)),
+                .child(
+                    small("Stop", t.error)
+                        .font(press.font(TextStyle::new(11.0, 500.0)))
+                        .ink(&press),
+                ),
         ));
     }
     if !working || v.queued.is_none() {
@@ -2662,7 +2692,7 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
         send = send.child(motion::quick(
             row()
                 .key(if working { "agent-queue" } else { "agent-send" })
-                .h(28.0)
+                .tall(28.0, &press)
                 .px(12.0)
                 .gap(6.0)
                 .radius(7.0)
@@ -2877,11 +2907,12 @@ fn menu_item(
     cmd: AgentStudioCmd,
 ) -> El {
     let look = t.row_look(on);
+    let t = &*t.inside(look.now());
     let mut r = row()
         .key(key)
         .w_full()
         .min_w(0.0)
-        .h(look.fit(28.0))
+        .tall(28.0, &look)
         .px(10.0)
         .gap(8.0)
         .radius(6.0)

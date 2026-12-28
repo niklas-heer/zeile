@@ -627,8 +627,14 @@ fn render_widget<S: 'static>(
             if all_badges {
                 r = r.flex_wrap().gaps(5.0, 5.0);
             }
+            // Restyled buttons take the width of their label and use more lines before one is
+            // cut.
+            let own_width = all_buttons && !t.look(Part::Button, None).is_plain();
+            if own_width {
+                r = r.flex_wrap().gaps(4.0, 4.0);
+            }
             r.children(built.into_iter().zip(kinds).map(|(c, kind)| {
-                if kind == Some(NodeKind::Badge) {
+                if own_width || kind == Some(NodeKind::Badge) {
                     el().min_w(0.0).shrink().child(c)
                 } else {
                     col().grow(1.0).min_w(0.0).child(c)
@@ -1113,7 +1119,7 @@ fn text_input_widget<S: 'static>(
         .key(key.to_owned())
         .w_full()
         .min_w(0.0)
-        .h(look.fit(if surface.is_canvas() { 34.0 } else { 30.0 }))
+        .tall(if surface.is_canvas() { 34.0 } else { 30.0 }, &look)
         .px(9.0)
         .gap(7.0)
         .radius(7.0)
@@ -1132,6 +1138,17 @@ fn text_input_widget<S: 'static>(
     }
     let field = inspectable(field, plugin, n, bindings);
     wrapper.child(el().grow(1.0).shrink().min_w(0.0).child(field))
+}
+
+/// The mark at the left of a chosen row, `top` points down. In a row that a rule makes taller
+/// it takes the whole height.
+fn chosen_mark(look: &Look, top: f32) -> El {
+    let mark = if look.is_plain() {
+        el().absolute(0.0, top).h(16.0)
+    } else {
+        el().pin(Some(0.0), Some(4.0), None, Some(4.0))
+    };
+    mark.w(2.0).radius(1.0)
 }
 
 /// Horizontal tab strip (`NodeKind::Tabs`) plus active tab panel content when the active
@@ -1273,7 +1290,6 @@ fn tab_button<S: 'static>(
     let look = control_look(t, Part::Button, tab.active);
     let mut btn = row()
         .key(tab_key.to_owned())
-        .grow(1.0)
         .min_w(0.0)
         .px(9.0)
         .py(5.0)
@@ -1299,6 +1315,12 @@ fn tab_button<S: 'static>(
         .label(a11y_label(&tab.text, &tab.id))
         .checked(tab.active)
         .motion(motion::SNAPPY);
+    // Restyled tabs take the width of their label, so the strip wraps before one is cut.
+    btn = if look.is_plain() {
+        btn.grow(1.0)
+    } else {
+        btn.shrink()
+    };
     if let Some((pos, total)) = pos_in_set {
         btn = btn.position_in_set(pos, total);
     }
@@ -1569,7 +1591,7 @@ fn table_row_widget<S: 'static>(
     let look = if is_header {
         t.look(Part::Panel, None).text_only()
     } else {
-        t.row_look(n.active).within(t.part(Part::Panel)).lines()
+        t.row_look(n.active).within(t.part(Part::Panel))
     };
     let shown = if n.active { Face::Default } else { n.face };
     let pad_x = if surface.is_canvas() { 14.0 } else { 8.0 };
@@ -1601,13 +1623,9 @@ fn table_row_widget<S: 'static>(
     if is_header {
         r = r.fill(t.raised);
     } else if n.active {
-        r = r.fill(t.accent_soft).child(
-            el().absolute(0.0, 4.0)
-                .w(2.0)
-                .h(16.0)
-                .radius(1.0)
-                .fill(t.accent),
-        );
+        r = r
+            .fill(t.accent_soft)
+            .child(chosen_mark(&look, 4.0).fill(t.accent));
     }
     if let Some(action) = n.action.clone() {
         let plugin_name = plugin.to_owned();
@@ -2032,7 +2050,7 @@ fn list_item(t: &Theme, n: &UiNode, pressable: bool) -> El {
     let mut r = row()
         .w_full()
         .min_w(0.0)
-        .h(look.fit(26.0))
+        .tall(26.0, &look)
         .pl(8.0 + indent)
         .pr(8.0)
         .gap(7.0)
@@ -2049,13 +2067,9 @@ fn list_item(t: &Theme, n: &UiNode, pressable: bool) -> El {
         r = r.level((n.indent_level() + 1) as u32);
     }
     if n.active {
-        r = r.fill(t.accent_soft).child(
-            el().absolute(0.0, 5.0)
-                .w(2.0)
-                .h(16.0)
-                .radius(1.0)
-                .fill(t.accent),
-        );
+        r = r
+            .fill(t.accent_soft)
+            .child(chosen_mark(&look, 5.0).fill(t.accent));
     }
     if pressable {
         r = r
