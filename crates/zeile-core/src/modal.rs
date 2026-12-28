@@ -157,6 +157,37 @@ impl KeyInput {
         }
     }
 
+    /// The letter of the clipboard shortcut this key is wherever nothing is bound to it: `c`
+    /// copies, `x` cuts and `v` pastes. Super holds all three, and Ctrl also pastes.
+    #[must_use]
+    pub const fn clipboard_letter(&self) -> Option<char> {
+        let LogicalKey::Char(c) = self.key else {
+            return None;
+        };
+        let c = c.to_ascii_lowercase();
+        let held = !self.alt && ((self.super_key && !self.ctrl) || (self.ctrl && c == 'v'));
+        if held && matches!(c, 'c' | 'x' | 'v') {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    /// The edit this key makes on an active Emacs region while nothing is bound to it.
+    fn region_edit(self) -> Option<CommandId> {
+        if let Some(c) = self.printable_char() {
+            return Some(CommandId::InsertText(c.to_string()));
+        }
+        if self.ctrl || self.alt || self.super_key {
+            return None;
+        }
+        match self.key {
+            LogicalKey::Enter => Some(CommandId::InsertNewline),
+            LogicalKey::Backspace => Some(CommandId::Backspace),
+            _ => None,
+        }
+    }
+
     const fn has_modifiers(&self) -> bool {
         self.ctrl || self.alt || self.shift || self.super_key
     }
@@ -1958,6 +1989,26 @@ pub struct Displaced {
     pub now: Option<CommandId>,
 }
 
+impl Displaced {
+    /// Whether the layer took this away with `keys` in `mode`.
+    #[must_use]
+    pub fn is_about(&self, mode: Mode, keys: &[KeyInput], preset: KeymapPreset) -> bool {
+        self.mode == mode && self.key == preset.format_keys(keys)
+    }
+
+    /// As [`Self::is_about`], for a binding as `config.mr` writes it.
+    #[must_use]
+    pub fn is_of(&self, raw: &str, preset: KeymapPreset) -> bool {
+        parse_binding(raw, preset).is_ok_and(|(mode, keys)| self.is_about(mode, &keys, preset))
+    }
+
+    /// The key as `config.mr` writes it.
+    #[must_use]
+    pub fn raw(&self) -> String {
+        format!("{}:{}", self.mode.name().to_lowercase(), self.key)
+    }
+}
+
 /// The value that unbinds a key.
 const NO_OP: &str = "no_op";
 
@@ -3245,7 +3296,8 @@ impl Keymap {
     /// Puts `layer` on top, all of it or nothing, and says which bindings it displaced.
     ///
     /// A layer leaves the ways out alone: Escape, typing, and every key that runs a sealed
-    /// command ([`CommandId::is_sealed`]).
+    /// command ([`CommandId::is_sealed`]). What a key does without a binding counts too, such
+    /// as pasting.
     pub fn apply_layer(&mut self, layer: &KeyLayer) -> Result<Vec<Displaced>, KeymapError> {
         let mut next = self.clone();
         let mut lost = Vec::new();
@@ -3283,14 +3335,33 @@ impl Keymap {
                 return Err(refuse(format!("it hides `{other}` of the same layer")));
             }
             own.push((*mode, keys));
-            for (hidden, action) in next.hidden_by(*mode, keys) {
+            let always = |keys: &[KeyInput], was: &str| {
+                refuse(format!(
+                    "`{}` runs `{was}`, and that key always works",
+                    self.preset.format_keys(keys)
+                ))
+            };
+            if let Some(command) = command
+                && let Some((was, runs)) = self.without_binding(*mode, keys[0])
+            {
+                if runs.as_ref().is_some_and(CommandId::is_sealed) {
+                    return Err(always(&keys[..1], &was));
+                }
+                if keys.len() > 1 || runs.as_ref() != Some(command) {
+                    lost.push(Displaced {
+                        mode: *mode,
+                        key: shown.clone(),
+                        lost: self.preset.format_key(&keys[0]),
+                        was,
+                        now: Some(command.clone()),
+                    });
+                }
+            }
+            // Against what is beneath, so that no key of the layer hides what another takes.
+            for (hidden, action) in self.hidden_by(*mode, keys) {
                 let was = match &action {
                     KeyAction::Command(c) if c.is_sealed() => {
-                        return Err(refuse(format!(
-                            "`{}` runs `{}`, and that key always works",
-                            self.preset.format_keys(&hidden),
-                            c.name()
-                        )));
+                        return Err(always(&hidden, &c.name()));
                     }
                     KeyAction::Command(c) if Some(c) == command.as_ref() && hidden == *keys => {
                         continue;
@@ -3322,6 +3393,23 @@ impl Keymap {
         }
         *self = next;
         Ok(lost)
+    }
+
+    /// What `key` does in `mode` although nothing is bound to it, by name, and the command if
+    /// it is one. A binding that starts with `key` ends that.
+    fn without_binding(&self, mode: Mode, key: KeyInput) -> Option<(String, Option<CommandId>)> {
+        if self.lookup(mode, &[key]).is_some() {
+            return None;
+        }
+        let region = mode == Mode::Select && self.preset.default_mode() == Mode::Insert;
+        let command = match key.clipboard_letter() {
+            // It pastes at the caret, which no command does.
+            Some('v') => return Some(("paste".to_owned(), None)),
+            Some('c') => CommandId::Yank,
+            Some(_) => CommandId::DeleteSelection,
+            None => region.then(|| key.region_edit())??,
+        };
+        Some((command.name(), Some(command)))
     }
 
     /// Whether `key` writes into the text in `mode` as long as nothing is bound to it.
@@ -4217,20 +4305,7 @@ impl Workspace {
     /// The edit an unbound key makes on an active Emacs region: typing,
     /// Enter, and Backspace replace the region and return to typing.
     fn region_key_command(&self, k: KeyInput) -> Option<CommandId> {
-        if !self.emacs_region() {
-            return None;
-        }
-        if let Some(c) = k.printable_char() {
-            return Some(CommandId::InsertText(c.to_string()));
-        }
-        if k.ctrl || k.alt || k.super_key {
-            return None;
-        }
-        match k.key {
-            LogicalKey::Enter => Some(CommandId::InsertNewline),
-            LogicalKey::Backspace => Some(CommandId::Backspace),
-            _ => None,
-        }
+        self.emacs_region().then(|| k.region_edit())?
     }
 
     /// Deletes the active Emacs region (without touching the yank register),

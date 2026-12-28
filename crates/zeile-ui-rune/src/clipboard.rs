@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rune::{Ime, Key, KeyEvent, Mods, Tx};
-use zeile_core::{CommandId, KeyInput, LogicalKey, Mode};
+use zeile_core::{CommandId, KeyInput, Mode};
 
 use crate::git_workbench::git_text;
 use crate::host::UiCommand;
@@ -120,16 +120,6 @@ fn read(
     });
 }
 
-/// The letter of a desktop clipboard shortcut: `Cmd`/`Super` with C, X, or V, and `Ctrl+V`.
-fn shortcut(key: KeyInput) -> Option<char> {
-    let LogicalKey::Char(c) = key.key else {
-        return None;
-    };
-    let c = c.to_ascii_lowercase();
-    let held = !key.alt && ((key.super_key && !key.ctrl) || (key.ctrl && c == 'v'));
-    (held && matches!(c, 'c' | 'x' | 'v')).then_some(c)
-}
-
 /// Shift+Insert and Ctrl+Insert, the older shortcuts Linux desktops also send for
 /// their own copy and paste keys.
 pub(crate) fn insert_key(ev: &KeyEvent) -> Option<KeyInput> {
@@ -189,7 +179,7 @@ fn field(s: &UiState, tx: &Tx) -> Option<Field> {
 /// field is open.
 pub(crate) fn paste_into_field(s: &mut UiState, keys: &[KeyInput], tx: &mut Tx) -> bool {
     let &[key] = keys else { return false };
-    if shortcut(key) != Some('v') {
+    if key.clipboard_letter() != Some('v') {
         return false;
     }
     let Some(target) = field(s, tx) else {
@@ -215,7 +205,7 @@ pub(crate) fn paste_into_field(s: &mut UiState, keys: &[KeyInput], tx: &mut Tx) 
 
 /// `Cmd+C`, `Cmd+X`, and `Cmd+V` in the editor, in every keymap home that leaves them free.
 pub(crate) fn editor_shortcut(s: &mut UiState, key: KeyInput, tx: &mut Tx) -> bool {
-    let Some(letter) = shortcut(key) else {
+    let Some(letter) = key.clipboard_letter() else {
         return false;
     };
     let ws = s.host.workspace();

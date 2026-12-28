@@ -112,6 +112,49 @@ fn keys_that_run_sealed_commands_cannot_be_taken_in_any_home() {
 }
 
 #[test]
+fn a_clipboard_shortcut_counts_as_what_its_key_does() {
+    let paste = |lost: &str| Ok(vec![(lost.to_owned(), "paste".to_owned())]);
+    let mut km = Keymap::helix();
+    for keys in ["C-v", "C-v x", "insert:C-v", "insert:C-S-v"] {
+        let shown = if keys.contains("S-") { "C-S-v" } else { "C-v" };
+        let lost = put(&mut km.clone(), &[(keys, "close_buffer_force")]);
+        assert_eq!(lost, paste(shown), "{keys}");
+    }
+    let lost = put(&mut km.clone(), &[("select:M-c", "undo"), ("M-x", "undo")]);
+    assert_eq!(lost.unwrap().len(), 2);
+    // To its own meaning, or to nothing: both leave it as it was.
+    assert_eq!(put(&mut km.clone(), &[("M-c", "yank")]), Ok(vec![]));
+    assert_eq!(put(&mut km.clone(), &[("C-v", "no_op")]), Ok(vec![]));
+    // Two chords of one layer both say so, whichever comes first.
+    let both = [("C-v a", "move_down"), ("C-v b", "move_up")];
+    assert_eq!(put(&mut km, &both).unwrap().len(), 2);
+    assert_eq!(put(&mut km, &[("C-v c", "move_up")]), Ok(vec![]));
+    // A home with a binding of its own for the key says what that does.
+    let lost = put(&mut Keymap::emacs(), &[("C-v", "move_down")]).unwrap();
+    assert_eq!(lost[0].1, "page_down");
+}
+
+#[test]
+fn what_replaces_a_marked_region_counts_too() {
+    for preset in KeymapPreset::all() {
+        let home = Keymap::for_preset(*preset);
+        let marks = preset.default_mode() == Mode::Insert;
+        for key in [
+            "select:backspace",
+            "select:S-backspace",
+            "select:backspace x",
+        ] {
+            let taken = put(&mut home.clone(), &[(key, "move_down")]);
+            assert_eq!(taken.is_err(), marks, "{preset} {key}: {taken:?}");
+        }
+        if marks {
+            let lost = put(&mut home.clone(), &[("select:ret", "move_down")]).unwrap();
+            assert_eq!(lost, [("ret".to_owned(), "insert_newline".to_owned())]);
+        }
+    }
+}
+
+#[test]
 fn a_chord_goes_on_across_a_new_keymap_or_ends() {
     let mut ws = Workspace::new();
     ws.handle_key(KeyInput::char(' '));
