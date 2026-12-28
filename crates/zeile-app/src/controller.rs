@@ -1100,6 +1100,20 @@ impl Controller {
             self.next_prompt();
             return;
         }
+        let mut lost = Vec::new();
+        if approve && state.ui.ask.is_some() {
+            let shown = state.ui.lines.clone();
+            self.settle_layers();
+            lost = self.lost_to_request(&req);
+            let now = self.live_ask(&req).map(|(_, lines)| lines);
+            if now.is_some_and(|now| now != shown) {
+                // The same yes would take away something else by now.
+                self.prompt = None;
+                self.open_prompt(req, true);
+                self.status(Severity::Info, "This changed. Read it again.");
+                return;
+            }
+        }
         let answered = self.answer_words(&req, approve);
         if approve {
             self.prompt = None;
@@ -1114,6 +1128,7 @@ impl Controller {
                         if let Some(answered) = answered {
                             self.permission_answered(answered);
                         }
+                        self.agree_to_module(plugin, lost);
                         self.start_approved_live(plugin, req.capabilities.externs);
                         self.status(Severity::Info, format!("approved {plugin}"));
                     }

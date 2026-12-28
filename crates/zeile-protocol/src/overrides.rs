@@ -16,6 +16,8 @@ use crate::codec::{
 
 /// Most keys one plugin may bind outside its own mode.
 pub const MAX_LAYER_KEYS: usize = 128;
+/// Longest key sequence of a binding, with its mode.
+pub const MAX_LAYER_KEY_BYTES: usize = 48;
 /// Most commands one plugin may advise.
 pub const MAX_ADVICE: usize = 64;
 /// Most rows a popup is given. The host pages longer lists.
@@ -223,7 +225,7 @@ impl Extensions {
         };
         if self.keys.len() > MAX_LAYER_KEYS
             || self.keys.iter().any(|(key, command)| {
-                key.len() > 48 || !name(split_layer_key(key).1) || !name(command)
+                key.len() > MAX_LAYER_KEY_BYTES || !name(split_layer_key(key).1) || !name(command)
             })
         {
             return Err(format!(

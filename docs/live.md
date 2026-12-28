@@ -23,7 +23,7 @@ Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter.
 
 To ask another agent, press `Tab`, choose it with `Up` and `Down`, and press Enter. You can also click the name of the agent in the field. The list has the installed agents that can change the window. Your choice is for the next request, and later requests go to the agent you asked last. If you choose a new default provider in Agent Studio, it gets the next request too.
 
-What an agent made belongs to its thread, and no other agent can change it. When you ask another one, Zeile starts a new thread for it and hands over the panels and the list of changes. It does not hand over what you allowed: a panel that may edit your text or run commands stops, and Zeile asks you again. A panel may also know something it read with such a permission, for example text from your terminal. The new agent then sees the code of the panel, but not what it shows or stored. To change that panel it has to ask you for the same permission first. It can also remove the panel or build another one. The new agent also has to read code you wrote yourself before it can replace it. **Live** then goes off in the first thread. Zeile does this only when you ask, and never while the first agent works. Let it finish or choose **Stop** first.
+What an agent made belongs to its thread, and no other agent can change it. When you ask another one, Zeile starts a new thread for it and hands over the panels and the list of changes. It does not hand over the [keys](#try-a-key) or what you allowed: a panel that may edit your text or run commands stops, and Zeile asks you again. A panel may also know something it read with such a permission, for example text from your terminal. The new agent then sees the code of the panel, but not what it shows or stored. To change that panel it has to ask you for the same permission first. It can also remove the panel or build another one. The new agent also has to read code you wrote yourself before it can replace it. **Live** then goes off in the first thread. Zeile does this only when you ask, and never while the first agent works. Let it finish or choose **Stop** first.
 
 An empty field has a few ideas that fit the open file. Choose one with `Down` and Enter, or click it. It goes into the field, so you can change it first. Press Enter again to send it. `Up` brings back what you asked before in this window, and `Down` returns to what you were writing.
 
@@ -217,9 +217,11 @@ zeile> :bind C-y null
 
 A key counts in normal mode unless you put `insert:` or `select:` in front. The command is one you could write in `keybindings`, or `MODULE:COMMAND` for a command of a live module. `null` gives the key back. `:api bind` followed by a word searches the commands.
 
-A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. Your yes holds until you undo the change or end the session.
+A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. The shortcuts for copy, cut and paste count too. Your yes holds until you undo the change or end the session. If you hand the work to another agent, the keys go.
 
-A client cannot take `Escape`, or a key that saves, undoes, quits, opens the command palette or gives you back a working Zeile. If one key of a request is wrong, none of them changes.
+Your yes is only about what you were shown. If you later bind the same key in `config.mr`, choose another keymap or add a plugin that uses it, the key does what you set up. Zeile then asks whether the client may take it again. The other keys of the client go on. This is the same for the keys of a live module.
+
+A client cannot take `Escape`, or a key that saves, undoes, deletes a character, quits, opens the command palette or gives you back a working Zeile. If one key of a request is wrong, none of them changes.
 
 ## Change something you kept
 
@@ -279,6 +281,8 @@ You can answer in three ways:
 - Click **Deny** or **Allow** in the window.
 - Press `F6` while the window is open. Now it has the keyboard.
 - Choose **Review** in the live bar. This opens the window with the keyboard in it.
+
+The window names every key, command and popup it is about. If the list is long, scroll it, or press `Page Up` and `Page Down`.
 
 With the keyboard in the window, **Deny** is selected first. Choose with `Tab` or the arrow keys, wait half a second and press Enter. If you press Enter too early, your choice stays and the half second starts again. `Escape` closes the window without an answer, and the question waits in the bar. Letters do nothing there.
 

@@ -6,13 +6,16 @@
 
 use std::time::Instant;
 
+use zeile_core::{Displaced, KeymapPreset};
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::live::LivePlace;
-use zeile_protocol::{CapabilityKind, CapabilitySummary, POPUP_SURFACES, capability_of};
-use zeile_ui_rune::{CapabilityAsk, LiveNeed, LiveNews};
+use zeile_protocol::{
+    CapabilityKind, CapabilitySummary, POPUP_SURFACES, capability_of, describe_declared,
+};
+use zeile_ui_rune::{CapabilityAsk, LIVE_KEYS, LiveNeed, LiveNews};
 
-use super::side_of;
 use super::work::bare;
+use super::{keys, side_of};
 use crate::controller::Controller;
 
 /// A capability after "wants to".
@@ -64,20 +67,32 @@ pub(super) fn thing(module: &str, place: &LivePlace) -> String {
     format!("{} {what}", bare(module).replace('_', " "))
 }
 
-/// Everything `asks` reaches, one plain line each.
-fn reaches(asks: &CapabilitySummary) -> Vec<String> {
-    CapabilityKind::ALL
-        .into_iter()
-        .flat_map(|kind| {
-            let externs = asks.externs.iter().filter_map(|name| capability_of(name));
-            externs.filter(move |c| c.kind == kind)
-        })
-        .map(|c| {
-            let mut words = c.description.chars();
+/// Everything `asks` reaches, one plain line each. A key, command or popup is named, and what
+/// a key takes away is in `lost`.
+fn reaches(asks: &CapabilitySummary, lost: &[Displaced], preset: KeymapPreset) -> Vec<String> {
+    let takes = |name: &str| {
+        let key = name.strip_prefix(LIVE_KEYS);
+        key.is_some_and(|key| lost.iter().any(|lost| lost.is_of(key, preset)))
+    };
+    let mut lines = Vec::new();
+    for kind in CapabilityKind::ALL {
+        for name in &asks.externs {
+            let Some(c) = capability_of(name).filter(|c| c.kind == kind) else {
+                continue;
+            };
+            if takes(name) {
+                continue;
+            }
+            let what = describe_declared(name);
+            let mut words = what.as_deref().unwrap_or(c.description).chars();
             let first = words.next().map(|c| c.to_ascii_uppercase());
-            first.into_iter().chain(words).collect()
-        })
-        .collect()
+            lines.push(first.into_iter().chain(words).collect());
+        }
+        if kind == CapabilityKind::BindKeys {
+            lines.extend(lost.iter().map(keys::spoken_loss));
+        }
+    }
+    lines
 }
 
 const fn may(lines: &[String]) -> &'static str {
@@ -201,6 +216,35 @@ impl Controller {
         self.live.changed();
     }
 
+    /// What a yes to `request` allows. Replacing something means all of it, not only what is
+    /// new.
+    fn asked<'a>(&self, request: &'a ApprovalRequest) -> &'a CapabilitySummary {
+        if self.plugins.has_offer(&request.name) {
+            &request.capabilities
+        } else {
+            &request.added
+        }
+    }
+
+    /// What the keys that `request` is about would take away.
+    pub(crate) fn lost_to_request(&self, request: &ApprovalRequest) -> Vec<Displaced> {
+        let name = &request.name;
+        let Some(spec) = self.plugins.asked_extensions(name) else {
+            return Vec::new();
+        };
+        // The live version still runs while the person decides to keep it. Then it goes.
+        let kept = self.live.keeping.get(name).map(|kept| &*kept.live);
+        let without: Vec<&str> = kept.into_iter().collect();
+        // Keys that cannot work take nothing away. The question names them all the same.
+        let lost = self.lost_to_plugin(name, spec, &without);
+        let mut lost = lost.unwrap_or_default();
+        let preset = self.ws.keymap().preset();
+        let externs = self.asked(request).externs.iter();
+        let asked: Vec<&str> = externs.filter_map(|e| e.strip_prefix(LIVE_KEYS)).collect();
+        lost.retain(|lost| asked.iter().any(|key| lost.is_of(key, preset)));
+        lost
+    }
+
     /// How to ask about `request` when an agent wrote it: a live module, or the copy of
     /// one the person keeps. The lines say exactly what a yes allows.
     pub(crate) fn live_ask(
@@ -211,12 +255,8 @@ impl Controller {
             return Some(ask);
         }
         let offered = self.plugins.has_offer(&request.name);
-        // Replacing something means all of it, not only what is new.
-        let mut lines = reaches(if offered {
-            &request.capabilities
-        } else {
-            &request.added
-        });
+        let lost = self.lost_to_request(request);
+        let mut lines = reaches(self.asked(request), &lost, self.ws.keymap().preset());
         if !request.shared_modules.is_empty() {
             lines.push(format!("Uses {}", request.shared_modules.join(", ")));
         }
@@ -283,7 +323,7 @@ mod tests {
     #[test]
     fn what_it_reaches_is_said_in_plain_words() {
         let asks = CapabilitySummary::from_reaches(["editor.git_commit", "editor.propose_edit"]);
-        let lines = reaches(&asks);
+        let lines = reaches(&asks, &[], KeymapPreset::Helix);
         assert_eq!(lines.len(), 2);
         for line in lines {
             assert!(line.starts_with(char::is_uppercase), "{line}");

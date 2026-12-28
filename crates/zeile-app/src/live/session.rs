@@ -477,7 +477,8 @@ impl Controller {
 
     /// What the agent of thread `from` made belongs to the one of `to` from now on, who has
     /// nothing of its own yet. The person asked it to go on. They allowed the modules more
-    /// for the other agent, so what needs that stops and asks again.
+    /// for the other agent, so what needs that stops and asks again. The keys of the other
+    /// agent go.
     pub(crate) fn hand_over_live(&mut self, from: &str, to: &str) {
         let mut sessions = self.live.sessions.list.iter_mut();
         if let Some(session) = sessions.find(|s| s.thread.as_deref() == Some(from)) {
@@ -485,6 +486,7 @@ impl Controller {
             let id = session.id.clone();
             self.plugins.forget_live_reads(&id);
             self.plugins.forget_live_grants(&id);
+            self.drop_live_keys(&id);
             self.live_scope_changed(&id);
         }
     }

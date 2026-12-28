@@ -14,9 +14,9 @@ use morrow::{
 };
 use zeile_protocol::live::LiveError;
 use zeile_protocol::{
-    Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, HostCodec, NoModules, PluginEvent,
-    PluginView, ResolvedSource, SharedModuleDir, StateEnvelope, UiToast, WorkReply, WorkRequest,
-    decode_view, is_valid_plugin_name, resolve_shared,
+    Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, Extensions, HostCodec, NoModules,
+    PluginEvent, PluginView, ResolvedSource, SharedModuleDir, StateEnvelope, UiToast, WorkReply,
+    WorkRequest, decode_view, is_valid_plugin_name, resolve_shared,
 };
 
 use crate::bridge::{
@@ -1091,6 +1091,16 @@ impl PluginSupervisor {
         plugin.status = PluginStatus::Active;
         plugin.last_error = None;
         plugin.basis.edits += 1;
+    }
+
+    /// What the version of `name` declares that waits for approval, or else the running one.
+    pub fn asked_extensions(&self, name: &str) -> Option<&Extensions> {
+        let plugin = self.plugins.get(name)?;
+        let module = match &plugin.pending {
+            Some(pending) => Some(&pending.compiled.module),
+            None => plugin.module.as_ref(),
+        };
+        Some(&module?.extensions)
     }
 
     /// The approval `name` waits for, computed against the current lockfile.

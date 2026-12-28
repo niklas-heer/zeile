@@ -657,8 +657,10 @@ impl Controller {
         let begun = Instant::now();
         let name = run.name.clone();
         if prepared.is_live() {
-            let free = self.free_keys(&name, prepared.bound_keys());
-            prepared = prepared.with_free_keys(free);
+            let free = prepared
+                .extensions()
+                .map(|spec| self.free_keys(&name, spec));
+            prepared = prepared.with_free_keys(free.unwrap_or_default());
         }
         let (place, note, author) = match &run.task {
             Task::Reload(_) | Task::Load(_) | Task::Approve(_) => {

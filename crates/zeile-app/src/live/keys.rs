@@ -3,16 +3,22 @@
 //! A key that did nothing before works at once. One that takes something away waits until the
 //! person has seen which key it is and both commands. A request counts as a whole, so no
 //! question is ever about half of what the session meant.
+//!
+//! The person agrees to a loss, not to an owner of the key. When something beneath changes and
+//! a key would take away what nobody agreed to, that key waits like a new one. The same goes
+//! for the keys of live modules.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use zeile_core::{CommandId, Displaced, KeyInput, KeyLayer, KeymapPreset, Mode, parse_binding};
-use zeile_core::{KeymapError, Severity};
+use zeile_core::{
+    CommandId, Displaced, KeyInput, KeyLayer, Keymap, KeymapError, KeymapPreset, Mode, Severity,
+    parse_binding,
+};
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::CapabilitySummary;
 use zeile_protocol::live::{LiveAnswer, LiveError, LiveErrorCode, live_plugin_name};
-use zeile_protocol::overrides::MAX_LAYER_KEYS;
+use zeile_protocol::overrides::{MAX_LAYER_KEY_BYTES, MAX_LAYER_KEYS};
 use zeile_ui_rune::{CapabilityAsk, LIVE_KEYS, LiveChangeState, LivePulseTarget};
 
 use super::work::bare;
@@ -22,53 +28,93 @@ use crate::extensions::live_binding;
 
 /// What a session did when it changed keys.
 const CHANGED_KEYS: &str = "changed some keys";
-/// Lines of a question. Whatever is left is counted.
-const MAX_LINES: usize = 12;
+const NEEDS_YES: &str = "needs your permission for some keys";
+/// Longest command of a binding. The full name of an action has the module in it.
+const MAX_COMMAND_BYTES: usize = 160;
 
 /// Keys as a session sends them. `None` gives one back.
 type Wishes = BTreeMap<String, Option<String>>;
 
-/// What the timeline knows about changes of keys, besides what it shows.
+/// What the timeline knows about changes of keys, besides what it shows, and what the person
+/// agreed to lose to live modules.
 #[derive(Default)]
 pub(super) struct Keys {
-    /// Grows with every change to a session's keys.
+    /// Grows with every change to live keys, or to what they may take away.
     rev: u64,
     changes: BTreeMap<u64, KeyChange>,
+    modules: BTreeMap<String, ModuleKeys>,
 }
 
+/// The person's answers about the keys of one live module.
+#[derive(Default)]
+struct ModuleKeys {
+    agreed: Vec<Displaced>,
+    /// Not asked about again.
+    denied: Vec<Displaced>,
+}
+
+#[derive(Default)]
 struct KeyChange {
     /// What the session wants. Once it has it, this is only the past.
     wants: Wishes,
     /// What the session had for these keys, and where it stood among the others.
     before: Wishes,
     bound: u64,
-    /// While it waits: what a yes takes away, a line each.
-    asks: Vec<String>,
+    /// While it waits: what a yes takes away.
+    asks: Vec<Displaced>,
+    /// What the person agreed to lose with this change, and not before.
+    agreed: Vec<Displaced>,
+    /// The session had these keys already. They wait because something beneath changed.
+    had: bool,
 }
 
-/// The name under which the timeline and a question know the keys of `session`.
+/// The name under which the timeline and a question know the keys of `session`, or of a live
+/// module.
 fn keys_of(session: &str) -> String {
     format!("{LIVE_KEYS}{session}")
 }
 
-/// The session behind such a name.
+/// The session or the live module behind such a name.
 pub(super) fn session_of(name: &str) -> Option<&str> {
     name.strip_prefix(LIVE_KEYS)
 }
 
-fn same_key(a: &str, b: &str, preset: KeymapPreset) -> bool {
-    let read = |raw| -> Option<(Mode, Vec<KeyInput>)> { parse_binding(raw, preset).ok() };
-    a == b || read(a).is_some_and(|key| Some(key) == read(b))
+/// A binding however it is written. One that makes no sense in this home is only its text.
+type Key = Result<(Mode, Vec<KeyInput>), String>;
+
+fn key_of(raw: &str, preset: KeymapPreset) -> Key {
+    parse_binding(raw, preset).map_err(|_| raw.to_owned())
+}
+
+fn all_keys<'a>(raw: impl IntoIterator<Item = &'a String>, preset: KeymapPreset) -> BTreeSet<Key> {
+    raw.into_iter().map(|raw| key_of(raw, preset)).collect()
 }
 
 /// Puts `wants` into `keys`, however the same key was written before.
 fn fold(keys: &mut BTreeMap<String, String>, wants: &Wishes, preset: KeymapPreset) {
+    let new = all_keys(wants.keys(), preset);
+    keys.retain(|old, _| !new.contains(&key_of(old, preset)));
     for (key, command) in wants {
-        keys.retain(|old, _| !same_key(old, key, preset));
         if let Some(command) = command {
             keys.insert(key.clone(), command.clone());
         }
     }
+}
+
+/// Agrees to `lost`, and returns what of it is new.
+fn agree(agreed: &mut Vec<Displaced>, lost: Vec<Displaced>) -> Vec<Displaced> {
+    let mut new = Vec::new();
+    for lost in lost {
+        if !agreed.contains(&lost) {
+            agreed.push(lost.clone());
+            new.push(lost);
+        }
+    }
+    new
+}
+
+fn spoken(lost: &[Displaced]) -> Vec<String> {
+    lost.iter().map(spoken_loss).collect()
 }
 
 /// `C-j` in insert mode, as a person reads it.
@@ -79,7 +125,7 @@ fn spoken_key(mode: Mode, key: &str) -> String {
     }
 }
 
-fn spoken_loss(lost: &Displaced) -> String {
+pub(super) fn spoken_loss(lost: &Displaced) -> String {
     let key = spoken_key(lost.mode, &lost.key);
     let now = lost.now.as_ref().map(CommandId::name);
     if lost.lost == lost.key {
@@ -99,6 +145,35 @@ fn spoken_loss(lost: &Displaced) -> String {
 fn invalid(e: &KeymapError) -> LiveError {
     let text = format!("{}: {}. No key was changed.", e.input, e.message);
     LiveError::new(LiveErrorCode::Invalid, text)
+}
+
+fn too_many() -> LiveError {
+    let text = format!("A session can bind {MAX_LAYER_KEYS} keys. No key was changed.");
+    LiveError::new(LiveErrorCode::Limit, text)
+}
+
+/// Refuses what no person would write, before anything reads it.
+fn check_size(keys: &Wishes) -> Result<(), LiveError> {
+    if keys.len() > MAX_LAYER_KEYS {
+        return Err(too_many());
+    }
+    for (key, command) in keys {
+        let long = |what, max| {
+            let input = key.chars().take(MAX_LAYER_KEY_BYTES).collect();
+            let message = format!("{what} has up to {max} bytes");
+            Err(invalid(&KeymapError { input, message }))
+        };
+        if key.len() > MAX_LAYER_KEY_BYTES {
+            return long("a key", MAX_LAYER_KEY_BYTES);
+        }
+        if command
+            .as_ref()
+            .is_some_and(|c| c.len() > MAX_COMMAND_BYTES)
+        {
+            return long("a command", MAX_COMMAND_BYTES);
+        }
+    }
+    Ok(())
 }
 
 impl Controller {
@@ -187,9 +262,11 @@ impl Controller {
         session: &str,
         keys: Wishes,
     ) -> Result<LiveAnswer, LiveError> {
+        check_size(&keys)?;
         self.settle_layers();
         let preset = self.ws.keymap().preset();
         let mut wants = Wishes::new();
+        let mut seen = BTreeSet::new();
         for (key, value) in keys {
             let refuse = |message: String| {
                 invalid(&KeymapError {
@@ -197,8 +274,8 @@ impl Controller {
                     message,
                 })
             };
-            parse_binding(&key, preset).map_err(|e| invalid(&e))?;
-            if wants.keys().any(|other| same_key(other, &key, preset)) {
+            let read = parse_binding(&key, preset).map_err(|e| invalid(&e))?;
+            if !seen.insert(Ok(read)) {
                 return Err(refuse("it is there twice".into()));
             }
             let value = value.map(|v| self.live_target(&v)).transpose();
@@ -209,20 +286,21 @@ impl Controller {
         };
         let waiting = self.waiting_keys(session);
         let had = own.keys.clone();
-        let mut next = had.clone();
         if let Some(id) = waiting {
             // One question about everything the session wants now.
-            let mut all = self.live.keys.changes[&id].wants.clone();
-            for (key, value) in std::mem::take(&mut wants) {
-                all.retain(|old, _| !same_key(old, &key, preset));
-                all.insert(key, value);
+            for (key, value) in &self.live.keys.changes[&id].wants {
+                if !seen.contains(&key_of(key, preset)) {
+                    wants.insert(key.clone(), value.clone());
+                }
             }
-            wants = all;
         }
+        // Giving back what it does not have changes nothing.
+        let has = all_keys(had.keys(), preset);
+        wants.retain(|key, command| command.is_some() || has.contains(&key_of(key, preset)));
+        let mut next = had.clone();
         fold(&mut next, &wants, preset);
-        if next.len() > MAX_LAYER_KEYS {
-            let text = format!("A session can bind {MAX_LAYER_KEYS} keys. No key was changed.");
-            return Err(LiveError::new(LiveErrorCode::Limit, text));
+        if wants.len() > MAX_LAYER_KEYS || next.len() > MAX_LAYER_KEYS {
+            return Err(too_many());
         }
         let lost = self.lost_to(session, &next).map_err(|e| invalid(&e))?;
         if let Some(id) = waiting {
@@ -232,25 +310,22 @@ impl Controller {
             self.live.changed();
             return Ok(self.live_status(session));
         }
-        let asks: Vec<String> = self
-            .unasked(session, &lost)
-            .iter()
-            .map(spoken_loss)
-            .collect();
+        let asks = self.unasked(session, lost, &wants);
         let waits = !asks.is_empty();
-        self.record_keys(session, wants, asks);
-        let did = if waits {
-            "needs your permission for some keys"
-        } else {
-            CHANGED_KEYS
+        let change = KeyChange {
+            wants,
+            asks,
+            ..KeyChange::default()
         };
+        self.record_keys(session, change);
+        let did = if waits { NEEDS_YES } else { CHANGED_KEYS };
         self.live.sessions.acted(session, did.into());
         Ok(self.live_status(session))
     }
 
     /// Puts a change of keys into the timeline, and into force unless it `asks` something.
-    fn record_keys(&mut self, session: &str, wants: Wishes, asks: Vec<String>) {
-        let waits = !asks.is_empty();
+    fn record_keys(&mut self, session: &str, mut change: KeyChange) {
+        let waits = !change.asks.is_empty();
         let preset = self.ws.keymap().preset();
         let order = self.live.sessions.style_order();
         let id = self.live.id();
@@ -258,20 +333,16 @@ impl Controller {
             return;
         };
         let client = own.client.clone();
-        let mut change = KeyChange {
-            before: Wishes::new(),
-            bound: own.bound,
-            asks,
-            wants,
-        };
+        change.bound = own.bound;
         if !waits {
+            let had: BTreeMap<Key, &String> =
+                own.keys.keys().map(|k| (key_of(k, preset), k)).collect();
             for key in change.wants.keys() {
-                let old = own.keys.iter().find(|(k, _)| same_key(k, key, preset));
-                if let Some((old, command)) = old {
-                    change.before.insert(old.clone(), Some(command.clone()));
-                } else {
-                    change.before.insert(key.clone(), None);
-                }
+                let old = had.get(&key_of(key, preset)).copied();
+                let command = old.and_then(|old| own.keys.get(old));
+                change
+                    .before
+                    .insert(old.unwrap_or(key).clone(), command.cloned());
             }
             fold(&mut own.keys, &change.wants, preset);
             own.bound = order;
@@ -303,6 +374,83 @@ impl Controller {
         self.bump();
     }
 
+    /// Keys of sessions that would take away what nobody agreed to, now that `km` lies
+    /// beneath them, leave their layer and wait for an answer.
+    pub(crate) fn hold_new_losses(&mut self, km: &Keymap) {
+        if self.live.paused {
+            return;
+        }
+        let preset = km.preset();
+        let mut km = km.clone();
+        let mut order: Vec<_> = self.live.sessions.list.iter().collect();
+        order.retain(|s| !s.keys.is_empty());
+        order.sort_by_key(|s| s.bound);
+        let order: Vec<String> = order.into_iter().map(|s| s.id.clone()).collect();
+        for session in order {
+            let Some(own) = self.live.sessions.get(&session) else {
+                continue;
+            };
+            let lay = |km: &mut Keymap, keys| {
+                let layer = KeyLayer::parse(&own.client, keys, preset, live_binding)?;
+                km.apply_layer(&layer)
+            };
+            let mut with = km.clone();
+            let Ok(mut lost) = lay(&mut with, &own.keys) else {
+                // All of its keys are off, and the person learns why.
+                continue;
+            };
+            lost.retain(|lost| !own.allowed.contains(lost));
+            if lost.is_empty() {
+                km = with;
+                continue;
+            }
+            let mut keys = own.keys.clone();
+            let mut held = Wishes::new();
+            keys.retain(|key, command| {
+                let stays = !lost.iter().any(|lost| lost.is_of(key, preset));
+                if !stays {
+                    held.insert(key.clone(), Some(command.clone()));
+                }
+                stays
+            });
+            let _ = lay(&mut km, &keys);
+            // The window may still have another home than the keymap in the making.
+            self.hold_keys(&session, preset, keys, held, lost);
+        }
+    }
+
+    /// Leaves `session` with `keys`, and lets `held` wait until the person agrees to lose
+    /// `asks`.
+    fn hold_keys(
+        &mut self,
+        session: &str,
+        preset: KeymapPreset,
+        keys: BTreeMap<String, String>,
+        mut held: Wishes,
+        asks: Vec<Displaced>,
+    ) {
+        if let Some(own) = self.live.sessions.get_mut(session) {
+            own.keys = keys;
+        }
+        self.live.keys.rev += 1;
+        let waiting = self.waiting_keys(session);
+        if let Some(change) = waiting.and_then(|id| self.live.keys.changes.get_mut(&id)) {
+            // What the session asked for since goes first.
+            let wants = all_keys(change.wants.keys(), preset);
+            held.retain(|key, _| !wants.contains(&key_of(key, preset)));
+            change.wants.append(&mut held);
+            return;
+        }
+        let change = KeyChange {
+            wants: held,
+            asks,
+            had: true,
+            ..KeyChange::default()
+        };
+        self.record_keys(session, change);
+        self.live.sessions.acted(session, NEEDS_YES.into());
+    }
+
     /// The change of `session`'s keys that waits for an answer.
     fn waiting_keys(&self, session: &str) -> Option<u64> {
         let changes = self.live.changes.iter();
@@ -319,39 +467,97 @@ impl Controller {
         self.live.changed();
     }
 
-    /// What of `lost` the person has not said yes to. A key the session has already was
-    /// answered when it got it.
-    fn unasked(&self, session: &str, lost: &[Displaced]) -> Vec<Displaced> {
-        let Some(own) = self.live.sessions.get(session) else {
-            return Vec::new();
-        };
+    /// What of `lost` the keys `wants` take away and the person has not said yes to. Another
+    /// key of the session that would take more now waits on its own; see
+    /// [`Self::hold_new_losses`].
+    fn unasked(&self, session: &str, mut lost: Vec<Displaced>, wants: &Wishes) -> Vec<Displaced> {
         let preset = self.ws.keymap().preset();
-        let has = |lost: &Displaced| {
-            own.keys.iter().any(|(key, value)| {
-                parse_binding(key, preset).is_ok_and(|(mode, keys)| {
-                    mode == lost.mode && preset.format_keys(&keys) == lost.key
-                }) && live_binding(value).map(|(c, _)| c) == lost.now
-            })
+        let own = self.live.sessions.get(session);
+        let wanted: Vec<_> = wants
+            .keys()
+            .filter_map(|key| parse_binding(key, preset).ok())
+            .map(|(mode, keys)| (mode, preset.format_keys(&keys)))
+            .collect();
+        lost.retain(|lost| {
+            wanted
+                .iter()
+                .any(|(mode, key)| *mode == lost.mode && *key == lost.key)
+                && own.is_some_and(|own| !own.allowed.contains(lost))
+        });
+        lost
+    }
+
+    /// Whether the person agreed that live module `name` takes this away. What its own
+    /// commands do is up to its code, so another one of them is no new question.
+    pub(crate) fn agreed_to(&self, name: &str, lost: &Displaced) -> bool {
+        let own = |command: &Option<CommandId>| match command {
+            Some(CommandId::PluginCommand { plugin, .. }) => plugin == name,
+            _ => false,
         };
-        lost.iter()
-            .filter(|l| !own.allowed.contains(*l) && !has(l))
-            .cloned()
+        let keys = self.live.keys.modules.get(name);
+        keys.is_some_and(|keys| {
+            keys.agreed.iter().any(|yes| {
+                (yes.mode, &yes.key, &yes.lost, &yes.was)
+                    == (lost.mode, &lost.key, &lost.lost, &lost.was)
+                    && (yes.now == lost.now || own(&yes.now) && own(&lost.now))
+            })
+        })
+    }
+
+    /// The person saw `lost` and said yes to live module `name`.
+    pub(crate) fn agree_to_module(&mut self, name: &str, lost: Vec<Displaced>) {
+        if lost.is_empty() {
+            return;
+        }
+        let keys = self.live.keys.modules.entry(name.to_owned()).or_default();
+        keys.denied.retain(|no| !lost.contains(no));
+        agree(&mut keys.agreed, lost);
+        self.live.keys.rev += 1;
+    }
+
+    /// Live module `name` is gone, or belongs to another agent.
+    pub(super) fn forget_module_keys(&mut self, name: &str) {
+        if self.live.keys.modules.remove(name).is_some() {
+            self.live.keys.rev += 1;
+        }
+    }
+
+    /// Keys of live module `name` that wait for an answer, and what they would take away.
+    pub(super) fn held_module_keys(&self, name: &str) -> Vec<Displaced> {
+        let held = self.extensions.layers.held().get(name);
+        let held = held.map(Vec::as_slice).unwrap_or_default();
+        let denied = self.live.keys.modules.get(name).map(|keys| &keys.denied);
+        let is_new = |lost: &Displaced| denied.is_none_or(|denied| !denied.contains(lost));
+        // A key with something new to lose is asked about as a whole.
+        let same_key = |a: &Displaced, b: &Displaced| (a.mode, &a.key) == (b.mode, &b.key);
+        let asks = |lost: &&Displaced| held.iter().any(|h| same_key(h, lost) && is_new(h));
+        held.iter().filter(asks).cloned().collect()
+    }
+
+    /// Every question about keys, one for each session and one for each live module.
+    pub(crate) fn key_requests(&self) -> Vec<ApprovalRequest> {
+        let sessions = self.live.sessions.list.iter().map(|s| &s.id);
+        let modules = self.extensions.layers.held().keys();
+        sessions
+            .chain(modules)
+            .filter_map(|of| self.key_request(of))
             .collect()
     }
 
-    /// Every question about keys, one for each session.
-    pub(crate) fn key_requests(&self) -> Vec<ApprovalRequest> {
-        let sessions = self.live.sessions.list.iter();
-        sessions.filter_map(|s| self.key_request(&s.id)).collect()
-    }
-
-    pub(super) fn key_request(&self, session: &str) -> Option<ApprovalRequest> {
-        let id = self.waiting_keys(session)?;
-        Some(ApprovalRequest {
-            name: keys_of(session),
+    /// The question about the keys of session or live module `of`.
+    pub(super) fn key_request(&self, of: &str) -> Option<ApprovalRequest> {
+        let (id, asks) = match self.waiting_keys(of) {
+            Some(id) => (id, spoken(&self.live.keys.changes.get(&id)?.asks)),
+            None => {
+                let generation = self.plugins.plugin(of).map_or(0, |p| p.generation);
+                (generation, spoken(&self.held_module_keys(of)))
+            }
+        };
+        (!asks.is_empty()).then(|| ApprovalRequest {
+            name: keys_of(of),
             builtin: false,
             // The answer is about these words and no others.
-            source_hash: self.live.keys.changes.get(&id)?.asks.join("\n"),
+            source_hash: asks.join("\n"),
             generation: id,
             added_capabilities: BTreeSet::new(),
             added: CapabilitySummary::default(),
@@ -364,6 +570,9 @@ impl Controller {
     /// The keymap beneath the sessions changed, so a question about keys may be about
     /// something else now, or about nothing.
     pub(crate) fn review_key_questions(&mut self) {
+        if self.live.paused {
+            return;
+        }
         let sessions = self.live.sessions.list.iter();
         let ids: Vec<String> = sessions.map(|s| s.id.clone()).collect();
         for session in ids {
@@ -374,24 +583,43 @@ impl Controller {
                 // A yes finds that out.
                 continue;
             };
-            let asks: Vec<String> = self
-                .unasked(&session, &lost)
-                .iter()
-                .map(spoken_loss)
-                .collect();
+            let Some(change) = self.live.keys.changes.get(&id) else {
+                continue;
+            };
+            let asks = self.unasked(&session, lost, &change.wants);
             if asks.is_empty() {
-                self.put_waiting_keys(&session, id);
+                self.put_waiting_keys(&session, id, Vec::new());
             } else if let Some(change) = self.live.keys.changes.get_mut(&id) {
                 change.asks = asks;
             }
         }
     }
 
-    /// Nothing holds change `id` back any more.
-    fn put_waiting_keys(&mut self, session: &str, id: u64) {
-        let wants = self.live.keys.changes.get(&id).map(|c| c.wants.clone());
+    /// Nothing holds change `id` back any more, now that the person `agreed` to what it takes.
+    fn put_waiting_keys(&mut self, session: &str, id: u64, agreed: Vec<Displaced>) {
+        let Some(change) = self.live.keys.changes.get_mut(&id).map(std::mem::take) else {
+            return;
+        };
         self.drop_key_change(id);
-        self.record_keys(session, wants.unwrap_or_default(), Vec::new());
+        if change.had && agreed.is_empty() {
+            // It only has its keys back.
+            let preset = self.ws.keymap().preset();
+            let order = self.live.sessions.style_order();
+            if let Some(own) = self.live.sessions.get_mut(session) {
+                fold(&mut own.keys, &change.wants, preset);
+                own.bound = order;
+                own.activity.clear();
+            }
+            self.live.keys.rev += 1;
+            self.settle_layers();
+            return;
+        }
+        let change = KeyChange {
+            wants: change.wants,
+            agreed,
+            ..KeyChange::default()
+        };
+        self.record_keys(session, change);
         self.live.sessions.acted(session, CHANGED_KEYS.into());
     }
 
@@ -409,26 +637,36 @@ impl Controller {
         &self,
         request: &ApprovalRequest,
     ) -> Option<(CapabilityAsk, Vec<String>)> {
-        let session = session_of(&request.name)?;
+        let of = session_of(&request.name)?;
+        let session = self.session_that_asks(&request.name)?;
         let mut client = self.live.sessions.client(session);
         if client.is_empty() {
             client = "An agent".into();
         }
-        let mut lines: Vec<String> = request.source_hash.lines().map(str::to_owned).collect();
-        let what = if lines.len() == 1 {
-            "a key does"
-        } else {
-            "some keys do"
+        let lines: Vec<String> = request.source_hash.lines().map(str::to_owned).collect();
+        let (what, about) = match lines.len() {
+            1 => ("what a key does", "Then:".to_owned()),
+            n => (
+                "what some keys do",
+                format!("It is about all {n} of these:"),
+            ),
         };
-        let left = lines.len().saturating_sub(MAX_LINES);
-        if left > 0 {
-            lines.truncate(MAX_LINES);
-            lines.push(format!("And {left} more"));
-        }
+        let live = self.plugins.plugin(of).and_then(|p| p.live());
+        let (title, until) = match live {
+            Some(live) => {
+                let thing = prompt::thing(of, &live.place);
+                let title = format!("{client} wants its {thing} to change {what}");
+                (title, "you remove it")
+            }
+            None => (
+                format!("{client} wants to change {what}"),
+                "you undo it or end the session",
+            ),
+        };
         let ask = CapabilityAsk {
-            title: format!("{client} wants to change what {what}"),
+            title,
             can_wait: true,
-            detail: "Your yes holds until you undo it or end the session. Then:".into(),
+            detail: format!("Your yes holds until {until}. {about}"),
             yes: "Allow".into(),
             ..CapabilityAsk::default()
         };
@@ -448,8 +686,12 @@ impl Controller {
             // question says so.
             return;
         }
+        if self.is_live(&session) {
+            return self.decide_module_keys(&session, yes);
+        }
         let id = request.generation;
         let lost = self.lost_to(&session, &self.keys_after(&session, id));
+        let asks = self.live.keys.changes.get(&id).map(|c| c.asks.clone());
         let mut failed = false;
         let text = if yes && let Err(e) = lost {
             failed = true;
@@ -458,10 +700,11 @@ impl Controller {
             self.status(Severity::Error, text.clone());
             text
         } else if yes {
-            if let Some(own) = self.live.sessions.get_mut(&session) {
-                own.allowed.extend(lost.unwrap_or_default());
-            }
-            self.put_waiting_keys(&session, id);
+            // Only what the question said.
+            let asks = asks.unwrap_or_default();
+            let own = self.live.sessions.get_mut(&session);
+            let agreed = own.map(|own| agree(&mut own.allowed, asks));
+            self.put_waiting_keys(&session, id, agreed.unwrap_or_default());
             self.status(Severity::Info, "The keys work now");
             "Its keys work now.".into()
         } else {
@@ -481,6 +724,32 @@ impl Controller {
         self.live.changed();
     }
 
+    /// The person's answer about keys that live module `name` has no use of yet.
+    fn decide_module_keys(&mut self, name: &str, yes: bool) {
+        let held = self.held_module_keys(name);
+        let live = self.plugins.plugin(name).and_then(|p| p.live());
+        let session = live.map(|live| live.session.clone()).unwrap_or_default();
+        let thing = live.map_or_else(String::new, |live| prompt::thing(name, &live.place));
+        let text = if yes {
+            self.agree_to_module(name, held);
+            self.settle_layers();
+            self.status(Severity::Info, "The keys work now");
+            format!("The keys of the {thing} work now.")
+        } else {
+            self.live.denied_at = Some(Instant::now());
+            let keys = self.live.keys.modules.entry(name.to_owned()).or_default();
+            agree(&mut keys.denied, held);
+            self.status(Severity::Info, "The keys stay as they were");
+            format!("You did not allow some keys of the {thing}, so they stay as they were.")
+        };
+        self.permission_answered(prompt::Answered {
+            session,
+            text,
+            failed: false,
+        });
+        self.live.changed();
+    }
+
     /// Takes back change `id` of `session`'s keys, which left the timeline already.
     pub(super) fn undo_live_keys(&mut self, session: &str, id: u64, was: &LiveChangeState) {
         let Some(change) = self.live.keys.changes.remove(&id) else {
@@ -492,10 +761,30 @@ impl Controller {
         {
             fold(&mut own.keys, &change.before, preset);
             own.bound = change.bound;
+            own.allowed.retain(|lost| !change.agreed.contains(lost));
             self.live.keys.rev += 1;
             self.settle_layers();
         }
         self.review_live_prompt();
+    }
+
+    /// Another agent goes on with `session`. It gets none of the keys, and no yes about them.
+    pub(super) fn drop_live_keys(&mut self, session: &str) {
+        if let Some(own) = self.live.sessions.get_mut(session) {
+            own.keys.clear();
+            own.allowed.clear();
+        }
+        let name = keys_of(session);
+        let gone = self.live.changes.iter().filter(|c| c.module == name);
+        for id in gone.map(|c| c.id).collect::<Vec<_>>() {
+            self.drop_key_change(id);
+        }
+        for module in self.plugins.live_modules() {
+            if module.session == session {
+                self.forget_module_keys(&module.name);
+            }
+        }
+        self.live_keys_ended();
     }
 
     /// Keys of a session that ended are gone.
@@ -643,12 +932,27 @@ impl Controller {
                 }
             }
         };
+        let follow_loss = |lost: &mut Displaced| {
+            follow(&mut lost.was);
+            if let Some(now) = &mut lost.now {
+                let mut name = now.name();
+                follow(&mut name);
+                *now = CommandId::from_name(&name).unwrap_or_else(|| now.clone());
+            }
+        };
         for own in &mut self.live.sessions.list {
             own.keys.values_mut().for_each(follow);
+            own.allowed.iter_mut().for_each(follow_loss);
         }
         for change in self.live.keys.changes.values_mut() {
             let all = change.wants.values_mut().chain(change.before.values_mut());
             all.flatten().for_each(follow);
+            let lost = change.asks.iter_mut().chain(&mut change.agreed);
+            lost.for_each(follow_loss);
+        }
+        for keys in self.live.keys.modules.values_mut() {
+            let lost = keys.agreed.iter_mut().chain(&mut keys.denied);
+            lost.for_each(follow_loss);
         }
         self.live.keys.rev += 1;
     }

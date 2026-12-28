@@ -385,3 +385,407 @@ fn a_question_about_keys_follows_what_is_beneath() {
     w.frame();
     assert!(w.c.capability_prompt().is_none());
 }
+
+#[test]
+fn a_module_command_named_like_a_built_in_one_still_asks_for_its_key() {
+    let mut w = Window::open("keys-builtin-name");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let was = w.bound("d").unwrap();
+    let source = binder(r#""d": "mark""#).replace("mark", &was);
+    let module = w.module(&mut agent, put("binder", &source, None, LivePlace::Right));
+    assert_eq!(w.bound("d"), Some(was), "{:?}", module.health);
+    assert!(matches!(module.health, LiveHealth::NeedsApproval { .. }));
+}
+
+#[test]
+fn undo_takes_the_yes_back_too() {
+    let mut w = Window::open("keys-undo-yes");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let keys = [("d", Some("move_down"))];
+    w.binds(&mut agent, &keys);
+    w.say_yes();
+    w.frame();
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(w.binds(&mut agent, &keys).keys_waiting.len(), 1);
+}
+
+#[test]
+fn a_key_the_config_binds_later_is_the_persons_until_they_say_yes() {
+    let mut w = Window::open("keys-config-later");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.binds(&mut agent, &[("C-y", Some("move_down"))]);
+    std::fs::write(
+        w.dir.join("config/config.mr"),
+        "import editor\npub pure fn config() -> editor.EditorConfig {\n    \
+         editor.EditorConfig(keybindings: [\"C-y\": \"move_up\"])\n}\n",
+    )
+    .unwrap();
+    w.c.reload_config();
+    w.frame();
+    assert_eq!(w.bound("C-y").as_deref(), Some("move_up"));
+    assert_eq!(w.status(&mut agent).keys_waiting.len(), 1);
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.bound("C-y").as_deref(), Some("move_down"));
+}
+
+#[test]
+fn a_question_about_a_module_names_the_key_and_what_it_did() {
+    let mut w = Window::open("keys-module-names");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let was = w.bound("d").unwrap();
+    let source = binder(r#""d": "mark""#);
+    w.module(&mut agent, put("binder", &source, None, LivePlace::Right));
+    w.enter();
+    let lines = w.c.capability_prompt().unwrap().lines.join("\n");
+    assert!(lines.contains("`d`") && lines.contains(&was), "{lines}");
+}
+
+#[test]
+fn a_clipboard_shortcut_is_not_free() {
+    let mut w = Window::open("keys-clipboard");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let status = w.binds(&mut agent, &[("C-v", Some("close_buffer_force"))]);
+    assert_eq!(status.keys_waiting.len(), 1, "{:?}", status.keys);
+}
+
+#[test]
+fn another_agent_takes_over_no_key_and_no_yes() {
+    let mut w = Window::open("keys-handover");
+    let link = w.c.live_link("t1", INTERFACE).unwrap();
+    let mut one = w.client();
+    w.call(&mut one, hello("One", Some(link.token))).unwrap();
+    let was = w.bound("d");
+    w.binds(&mut one, &[("d", Some("move_down"))]);
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.bound("d").as_deref(), Some("move_down"));
+    w.c.revoke_live_link("t1");
+    w.c.hand_over_live("t1", "t2");
+    let link = w.c.live_link("t2", INTERFACE).unwrap();
+    w.frame();
+    assert_eq!(w.bound("d"), was);
+    let mut two = w.client();
+    w.call(&mut two, hello("Two", Some(link.token))).unwrap();
+    let status = w.binds(&mut two, &[("d", Some("move_down"))]);
+    assert_eq!(status.keys_waiting.len(), 1, "the yes was for One");
+}
+
+#[test]
+fn backspace_over_a_marked_region_always_deletes() {
+    let mut w = Window::open("keys-backspace");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.c.set_keymap_preset(zeile_core::KeymapPreset::Emacs);
+    for key in ["select:backspace", "select:backspace x"] {
+        let e = w.refused(&mut agent, bind(&[(key, Some("move_down"))]));
+        assert!(e.message.contains("always works"), "{key}: {}", e.message);
+    }
+}
+
+fn write_config(w: &mut Window, keybindings: &str) {
+    let keybindings = if keybindings.is_empty() {
+        ":"
+    } else {
+        keybindings
+    };
+    let text = format!(
+        "import editor\npub pure fn config() -> editor.EditorConfig {{\n    \
+         editor.EditorConfig(keybindings: [{keybindings}])\n}}\n"
+    );
+    std::fs::write(w.dir.join("config/config.mr"), text).unwrap();
+    w.c.reload_config();
+    w.frame();
+}
+
+fn lines(w: &Window) -> Vec<String> {
+    w.c.capability_prompt()
+        .map(|p| p.lines.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_chord_that_hides_a_clipboard_shortcut_asks_and_says_so() {
+    let mut w = Window::open("keys-clipboard-chord");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let status = w.binds(&mut agent, &[("insert:C-v x", Some("move_down"))]);
+    assert_eq!(status.keys_waiting.len(), 1);
+    w.enter();
+    let line = "`C-v x` in insert mode runs `move_down`, and `C-v` no longer runs `paste`";
+    assert_eq!(lines(&w), [line]);
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.bound("insert:C-v x").as_deref(), Some("move_down"));
+}
+
+#[test]
+fn a_question_leaves_no_key_out() {
+    let mut w = Window::open("keys-many");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let all = w.c.ws.keymap().bindings_summary();
+    let plain = all
+        .iter()
+        .filter(|b| b.keys.len() == 1 && !b.command.is_sealed());
+    let taken: Vec<&str> = plain
+        .map(|b| b.chord.as_str())
+        .filter(|key| !key.contains("esc") && *key != ":")
+        .take(30)
+        .collect();
+    assert_eq!(taken.len(), 30);
+    let keys: Vec<_> = taken
+        .iter()
+        .map(|k| (*k, Some("toggle_zen_mode")))
+        .collect();
+    let status = w.binds(&mut agent, &keys);
+    assert_eq!(status.keys_waiting.len(), 30);
+    w.enter();
+    let lines = lines(&w);
+    for key in taken {
+        let start = format!("`{key}` runs ");
+        assert!(
+            lines.iter().any(|l| l.starts_with(&start)),
+            "{key}: {lines:?}"
+        );
+    }
+    let ask = w.c.capability_prompt().unwrap().ask.clone().unwrap();
+    assert!(ask.detail.contains("all 30"), "{}", ask.detail);
+}
+
+#[test]
+fn a_question_about_a_module_names_commands_and_popups_too() {
+    let mut w = Window::open("keys-module-all");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let source = binder("").replace(
+        "keys: [:]",
+        r#"advice: [editor.Advice(command: "goto_definition", kind: editor.AdviceKind::Instead, action: "mark")]"#,
+    );
+    let place = LivePlace::Replace("command_palette".into());
+    let source = format!(
+        "{source}\npub pure fn popup(state: editor.StateEnvelope, data: editor.PopupData) -> \
+         editor.UiDocument {{ editor.panel(\"popup\", []) }}\n"
+    );
+    w.module(&mut agent, put("binder", &source, None, place));
+    w.enter();
+    let lines = lines(&w).join("\n");
+    assert!(lines.contains("instead of `goto_definition`"), "{lines}");
+    assert!(lines.contains("Draw the command palette"), "{lines}");
+}
+
+#[test]
+fn a_key_waits_when_what_it_takes_changes_and_comes_back_when_it_takes_nothing() {
+    let mut w = Window::open("keys-hold");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let keys = [("C-y", Some("move_down")), ("C-t", Some("toggle_zen_mode"))];
+    w.binds(&mut agent, &keys);
+    let changes = w.ui().changes.len();
+    write_config(&mut w, r#""C-y": "move_up""#);
+    let status = w.status(&mut agent);
+    assert_eq!(w.bound("C-y").as_deref(), Some("move_up"));
+    assert_eq!(status.keys_waiting.len(), 1);
+    assert_eq!(status.keys.len(), 1, "the other key goes on");
+    assert_eq!(w.bound("C-t").as_deref(), Some("toggle_zen_mode"));
+    w.enter();
+    assert_eq!(lines(&w), ["`C-y` runs `move_down` instead of `move_up`"]);
+
+    write_config(&mut w, "");
+    assert_eq!(w.bound("C-y").as_deref(), Some("move_down"));
+    assert!(w.c.capability_prompt().is_none());
+    assert_eq!(w.ui().changes.len(), changes, "nothing happened");
+
+    // A yes is about one loss. Another one is a question again.
+    write_config(&mut w, r#""C-y": "move_up""#);
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.bound("C-y").as_deref(), Some("move_down"));
+    write_config(&mut w, r#""C-y": "line_end""#);
+    assert_eq!(w.bound("C-y").as_deref(), Some("line_end"));
+    write_config(&mut w, r#""C-y": "move_up""#);
+    assert_eq!(w.bound("C-y").as_deref(), Some("move_down"));
+}
+
+#[test]
+fn a_key_waits_when_another_keymap_home_or_a_plugin_uses_it() {
+    let mut w = Window::open("keys-hold-home");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.binds(&mut agent, &[("insert:C-b", Some("move_down"))]);
+    assert_eq!(w.bound("insert:C-b").as_deref(), Some("move_down"));
+    w.c.set_keymap_preset(zeile_core::KeymapPreset::VsCode);
+    assert_eq!(w.bound("insert:C-b").as_deref(), Some("toggle_sidebar"));
+    assert_eq!(w.status(&mut agent).keys_waiting.len(), 1);
+    w.c.set_keymap_preset(zeile_core::KeymapPreset::Helix);
+    assert_eq!(w.bound("insert:C-b").as_deref(), Some("move_down"));
+
+    let source = binder(r#""insert:C-b": "mark""#);
+    w.c.plugins.load_from_source("mine", &source).unwrap();
+    w.c.plugins.approve_plugin("mine").unwrap();
+    w.frame();
+    assert_eq!(
+        w.bound("insert:C-b").as_deref(),
+        Some("plugin_command:mine:mark")
+    );
+    assert_eq!(w.status(&mut agent).keys_waiting.len(), 1);
+}
+
+#[test]
+fn a_free_key_of_a_live_module_waits_too() {
+    let mut w = Window::open("keys-hold-module");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let source = binder(r#""C-y": "mark", "C-t": "mark""#);
+    w.module(&mut agent, put("binder", &source, None, LivePlace::Right));
+    let mark = Some("plugin_command:live_binder:mark");
+    assert_eq!(w.bound("C-y").as_deref(), mark);
+    write_config(&mut w, r#""C-y": "move_up""#);
+    assert_eq!(w.bound("C-y").as_deref(), Some("move_up"));
+    assert_eq!(w.bound("C-t").as_deref(), mark, "the other key goes on");
+    assert!(w.docked("live_binder"), "so does the module");
+
+    w.enter();
+    let ask = w.c.capability_prompt().unwrap().ask.clone().unwrap();
+    assert_eq!(
+        ask.title,
+        "Agent wants its binder panel to change what a key does"
+    );
+    assert!(
+        lines(&w)[0].ends_with("instead of `move_up`"),
+        "{:?}",
+        lines(&w)
+    );
+    w.say_no();
+    w.frame();
+    assert_eq!(w.bound("C-y").as_deref(), Some("move_up"));
+    w.enter();
+    assert!(w.c.capability_prompt().is_none(), "a no is not asked again");
+
+    // Something else to lose is another question, and a yes puts the key in force.
+    write_config(&mut w, r#""C-y": "move_left""#);
+    w.c.live.denied_at = None;
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.bound("C-y").as_deref(), mark);
+    write_config(&mut w, "");
+    assert_eq!(w.bound("C-y").as_deref(), mark);
+}
+
+#[test]
+fn a_yes_counts_only_for_what_the_question_showed() {
+    let mut w = Window::open("keys-shown");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let source = binder(r#""d": "mark""#);
+    w.module(&mut agent, put("binder", &source, None, LivePlace::Right));
+    w.enter();
+    let before = lines(&w);
+    let yes = |w: &mut Window| {
+        w.c.command(UiCommand::CapabilityDecision {
+            plugin: "live_binder".into(),
+            approve: true,
+        });
+    };
+    // The key does something else by the time of the answer.
+    let text = "import editor\npub pure fn config() -> editor.EditorConfig {\n    \
+                editor.EditorConfig(keybindings: [\"d\": \"move_up\"])\n}\n";
+    std::fs::write(w.dir.join("config/config.mr"), text).unwrap();
+    w.c.reload_config();
+    yes(&mut w);
+    assert_ne!(lines(&w), before, "it shows what the yes would mean now");
+    assert_eq!(w.bound("d").as_deref(), Some("move_up"));
+    w.say_yes();
+    w.until("the module", |w| w.bound("d").as_deref() != Some("move_up"));
+}
+
+#[test]
+fn a_request_is_measured_before_it_is_read() {
+    let mut w = Window::open("keys-limits");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let long = "x".repeat(200_000);
+    let e = w.refused(&mut agent, bind(&[(&long, Some("move_down"))]));
+    assert!(e.message.contains("48 bytes"), "{}", e.message);
+    assert!(e.message.len() < 400);
+    let e = w.refused(&mut agent, bind(&[("C-y", Some(&long))]));
+    assert!(e.message.contains("bytes") && e.message.len() < 400);
+
+    // Removals count too, or the list would have no end.
+    let many: Vec<String> = (0..200)
+        .map(|i| format!("F12 F{} {:03}", i % 9 + 1, i))
+        .collect();
+    let give_back: Vec<_> = many.iter().map(|k| (k.as_str(), None)).collect();
+    let e = w.refused(&mut agent, bind(&give_back));
+    assert_eq!(e.code, LiveErrorCode::Limit);
+
+    // Neither does a request that waits grow without end.
+    let wants = |from: usize| -> Vec<(&str, Option<&str>)> {
+        let keys = many[from..from + 100].iter();
+        keys.map(|k| (k.as_str(), Some("toggle_zen_mode")))
+            .collect()
+    };
+    let mut first = wants(0);
+    first.push(("d", Some("toggle_zen_mode")));
+    assert_eq!(w.binds(&mut agent, &first).keys_waiting.len(), 101);
+    let e = w.refused(&mut agent, bind(&wants(100)));
+    assert_eq!(e.code, LiveErrorCode::Limit);
+    assert_eq!(w.status(&mut agent).keys_waiting.len(), 101);
+    // Giving back what it never had leaves nothing behind.
+    let status = w.binds(&mut agent, &[("C-y", None), ("d", None)]);
+    assert!(status.keys_waiting.is_empty(), "{status:?}");
+    assert_eq!(status.keys.len(), 100);
+}
+
+#[test]
+fn a_kept_module_takes_its_answers_along() {
+    let mut w = Window::open("keys-keep-module");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let source = binder(r#""C-y": "mark""#);
+    w.module(&mut agent, put("binder", &source, None, LivePlace::Right));
+    // The session takes the key of its own module, which needs a yes.
+    w.binds(&mut agent, &[("C-y", Some("toggle_zen_mode"))]);
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.bound("C-y").as_deref(), Some("toggle_zen_mode"));
+    w.press(LiveCmd::Keep {
+        module: Some("live_binder".into()),
+    });
+    w.approve("binder");
+    w.frame();
+    assert_eq!(w.bound("C-y").as_deref(), Some("toggle_zen_mode"));
+    assert!(w.status(&mut agent).keys_waiting.is_empty());
+}
+
+#[test]
+fn an_agent_learns_which_key_of_its_module_is_off() {
+    let mut w = Window::open("keys-module-told");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let source = binder(r#""C-y": "mark""#);
+    let module = w.module(&mut agent, put("binder", &source, None, LivePlace::Right));
+    assert!(module.diagnostics.is_empty(), "{:?}", module.diagnostics);
+    write_config(&mut w, r#""C-y": "move_up""#);
+    let base = module.generation;
+    let look = LiveRequest::Look {
+        name: Some("binder".into()),
+    };
+    let module = w.module(&mut agent, look);
+    assert_eq!(module.generation, base);
+    let told = module
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("`C-y` runs"));
+    assert!(told, "{:?}", module.diagnostics);
+}
+
+#[test]
+fn a_new_loss_asks_about_the_whole_key_again() {
+    let mut w = Window::open("keys-whole");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let source = binder(r#""C-y": "mark""#);
+    w.module(&mut agent, put("binder", &source, None, LivePlace::Right));
+    write_config(&mut w, r#""C-y a": "move_up""#);
+    w.say_no();
+    w.frame();
+    write_config(&mut w, r#""C-y a": "move_up", "C-y b": "move_down""#);
+    w.c.live.denied_at = None;
+    w.enter();
+    assert_eq!(lines(&w).len(), 2, "{:?}", lines(&w));
+    w.say_yes();
+    w.frame();
+    assert_eq!(
+        w.bound("C-y").as_deref(),
+        Some("plugin_command:live_binder:mark")
+    );
+}

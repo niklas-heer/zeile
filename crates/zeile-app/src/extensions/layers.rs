@@ -6,7 +6,7 @@
 //! up with half of what a plugin meant.
 use std::collections::{BTreeMap, BTreeSet};
 
-use zeile_core::{CommandId, KeyLayer, Keymap, KeymapPreset, Severity, parse_binding};
+use zeile_core::{CommandId, Displaced, KeyLayer, Keymap, KeymapError, KeymapPreset, Severity};
 use zeile_protocol::{Extensions, key_reach};
 
 use crate::advice::AdviceTable;
@@ -18,6 +18,25 @@ pub(crate) struct Layers {
     seen: Option<Seen>,
     /// Why keys or advice of a plugin or session are not in force, by its name.
     refused: BTreeMap<String, String>,
+    /// Live modules with keys that are not in force, because the person has not agreed to
+    /// what those take away.
+    held: BTreeMap<String, Vec<Displaced>>,
+}
+
+/// What came of laying keys on each other, besides the keymap.
+#[derive(Default)]
+struct Laid {
+    refused: BTreeMap<String, String>,
+    held: BTreeMap<String, Vec<Displaced>>,
+}
+
+/// Which plugins lie in a keymap.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Among<'a> {
+    /// These count as absent.
+    without: &'a [&'a str],
+    /// Only what lies beneath this one.
+    below: Option<&'a str>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -30,6 +49,10 @@ struct Seen {
 impl Layers {
     pub(crate) fn refusal(&self, owner: &str) -> Option<&str> {
         self.refused.get(owner).map(String::as_str)
+    }
+
+    pub(crate) const fn held(&self) -> &BTreeMap<String, Vec<Displaced>> {
+        &self.held
     }
 }
 
@@ -69,11 +92,12 @@ impl Controller {
     /// Studio writes the default bindings out with every other field), leave entries equal
     /// to the defaults to the keymap home, so Doom keeps `SPC f f` and Neovim keeps its
     /// own leader tree after a setting is changed.
-    fn keybinding_overrides(&self) -> BTreeMap<String, String> {
+    fn keybinding_overrides(
+        &self,
+        keybindings: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
         let user = self.config.has_user_config() && !self.config_studio.generated;
-        self.config
-            .config()
-            .keybindings
+        keybindings
             .iter()
             .filter(|(k, v)| user || self.default_bindings.get(*k) != Some(*v))
             .map(|(k, v)| (k.clone(), Self::binding_target(v)))
@@ -83,6 +107,15 @@ impl Controller {
     /// The keymap of home `preset` with the person's own bindings, before any layer, and what
     /// is wrong with those.
     fn own_keymap(&self, preset: KeymapPreset) -> (Keymap, Result<usize, Vec<Problem>>) {
+        self.keymap_with(preset, &self.config.config().keybindings)
+    }
+
+    /// As [`Self::own_keymap`], if the config had these `keybindings`.
+    pub(crate) fn keymap_with(
+        &self,
+        preset: KeymapPreset,
+        keybindings: &BTreeMap<String, String>,
+    ) -> (Keymap, Result<usize, Vec<Problem>>) {
         let mut km = Keymap::for_preset(preset);
         let mut problems = Vec::new();
         // The plugin group lives in Morrow. Keep the rest of each home intact
@@ -102,7 +135,7 @@ impl Controller {
                 problems.push((Severity::Error, text));
             }
         }
-        let applied = km.apply_config(&self.keybinding_overrides());
+        let applied = km.apply_config(&self.keybinding_overrides(keybindings));
         if let Err(errors) = &applied {
             let first = errors.first().map(|e| format!("{e:?}")).unwrap_or_default();
             let text = format!("config: {} keybinding error(s): {first}", errors.len());
@@ -115,18 +148,15 @@ impl Controller {
         (km, applied)
     }
 
-    /// The keymap with every plugin's keys, and `live` ones on top. What a layer may not have
-    /// goes to `refused`, under the name of its owner. Plugin `without` counts as absent.
-    fn layered_keymap(
-        &self,
-        mut km: Keymap,
-        without: Option<&str>,
-        live: &[(String, BTreeMap<String, String>)],
-        refused: &mut BTreeMap<String, String>,
-    ) -> Keymap {
+    /// Lays the keys of plugins on `km`. A live module gets only those that take away nothing
+    /// or what the person agreed to.
+    fn lay_plugins(&self, mut km: Keymap, among: Among<'_>, laid: &mut Laid) -> Keymap {
         let preset = km.preset();
         for name in self.plugin_layer_order() {
-            if without == Some(name.as_str()) {
+            if among.below == Some(name.as_str()) {
+                break;
+            }
+            if among.without.contains(&name.as_str()) {
                 continue;
             }
             let Some(spec) = self.extension(&name).filter(|spec| !spec.keys.is_empty()) else {
@@ -134,20 +164,57 @@ impl Controller {
             };
             let owner = self.layer_owner(&name);
             let layer = plugin_layer(&owner, &name, spec, preset);
-            if let Err(e) = layer.and_then(|layer| km.apply_layer(&layer)) {
+            let result = layer.and_then(|mut layer| {
+                if !self.is_live(&name) {
+                    return km.apply_layer(&layer).map(|_| ());
+                }
+                let beneath = km.clone();
+                let mut lost = km.apply_layer(&layer)?;
+                lost.retain(|lost| !self.agreed_to(&name, lost));
+                if !lost.is_empty() {
+                    layer
+                        .keys
+                        .retain(|k| !lost.iter().any(|l| l.is_about(k.mode, &k.keys, preset)));
+                    km = beneath;
+                    km.apply_layer(&layer)?;
+                    laid.held.insert(name.clone(), lost);
+                }
+                Ok(())
+            });
+            if let Err(e) = result {
                 let why = format!("Its keys are off. {}: {}.", e.input, e.message);
-                refused.insert(name, why);
+                laid.refused.insert(name, why);
             }
         }
+        km
+    }
+
+    /// Lays the keys of live sessions on `km`, in order. All of them are in force already or
+    /// about to be.
+    pub(crate) fn lay_sessions(
+        mut km: Keymap,
+        live: &[(String, BTreeMap<String, String>)],
+        mut refused: impl FnMut(&str, KeymapError),
+    ) -> Keymap {
+        let preset = km.preset();
         for (owner, keys) in live {
             // Checked when the session sent it. Something beneath may have changed since.
             let layer = KeyLayer::parse(owner, keys, preset, live_binding);
             if let Err(e) = layer.and_then(|layer| km.apply_layer(&layer)) {
-                let why = format!("Its live keys are off. {}: {}.", e.input, e.message);
-                refused.insert(owner.clone(), why);
+                refused(owner, e);
             }
         }
         km
+    }
+
+    /// `own` with the keys of all plugins, and `live` ones on top.
+    pub(crate) fn keymap_over(
+        &self,
+        own: Keymap,
+        live: &[(String, BTreeMap<String, String>)],
+    ) -> Keymap {
+        let km = self.lay_plugins(own, Among::default(), &mut Laid::default());
+        Self::lay_sessions(km, live, |_, _| {})
     }
 
     /// What keys mean with only `live` of the sessions' layers.
@@ -156,42 +223,58 @@ impl Controller {
         live: &[(String, BTreeMap<String, String>)],
         preset: KeymapPreset,
     ) -> Keymap {
-        self.layered_keymap(self.own_keymap(preset).0, None, live, &mut BTreeMap::new())
+        self.keymap_over(self.own_keymap(preset).0, live)
     }
 
-    /// Those of `keys` that do nothing without live module `name`, which may have them without
-    /// a question. As reaches, the way a declaration of the module counts.
-    pub(crate) fn free_keys(
+    /// Everything the keys of `spec` take away once plugin `name` has them: what lies beneath
+    /// the plugin, and what works now. `without` are plugins that go when it comes.
+    pub(crate) fn lost_to_plugin(
         &self,
         name: &str,
-        keys: &BTreeMap<String, String>,
-    ) -> BTreeSet<String> {
-        if keys.is_empty() {
-            return BTreeSet::new();
+        spec: &Extensions,
+        without: &[&str],
+    ) -> Result<Vec<Displaced>, KeymapError> {
+        if spec.keys.is_empty() {
+            return Ok(Vec::new());
         }
         let preset = self.ws.keymap().preset();
-        let layers = self.live_key_layers();
+        // The same words as when it is put in force, or the answer would be about others.
+        let layer = plugin_layer(&self.layer_owner(name), name, spec, preset)?;
         let own = self.own_keymap(preset).0;
-        let mut km = self.layered_keymap(own, Some(name), &layers, &mut BTreeMap::new());
-        let layer = KeyLayer::parse(name, keys, preset, |value| {
-            live_binding(value).or_else(|| {
-                let command = CommandId::PluginCommand {
-                    plugin: name.to_owned(),
-                    action: value.to_owned(),
-                };
-                Some((command, None))
-            })
-        });
-        let Ok(lost) = layer.and_then(|layer| km.apply_layer(&layer)) else {
+        let absent: Vec<&str> = without.iter().copied().chain([name]).collect();
+        let below = Among {
+            without,
+            below: Some(name),
+        };
+        let all = Among {
+            without: &absent,
+            below: None,
+        };
+        let nothing = &mut Laid::default();
+        let mut lost = self
+            .lay_plugins(own.clone(), below, nothing)
+            .apply_layer(&layer)?;
+        let km = self.lay_plugins(own, all, nothing);
+        let mut km = Self::lay_sessions(km, &self.live_key_layers(), |_, _| {});
+        for more in km.apply_layer(&layer)? {
+            if !lost.contains(&more) {
+                lost.push(more);
+            }
+        }
+        Ok(lost)
+    }
+
+    /// Keys of `spec` that do nothing without live module `name`, which may have them without
+    /// a question. As reaches, the way a declaration of the module counts.
+    pub(crate) fn free_keys(&self, name: &str, spec: &Extensions) -> BTreeSet<String> {
+        let Ok(lost) = self.lost_to_plugin(name, spec, &[]) else {
             return BTreeSet::new();
         };
-        let taken = |key: &str| {
-            parse_binding(key, preset).is_ok_and(|(mode, keys)| {
-                let key = preset.format_keys(&keys);
-                lost.iter().any(|l| l.mode == mode && l.key == key)
-            })
-        };
-        let free = keys.keys().filter(|key| !taken(key));
+        let preset = self.ws.keymap().preset();
+        let free = spec
+            .keys
+            .keys()
+            .filter(|key| !lost.iter().any(|lost| lost.is_of(key, preset)));
         free.map(|key| key_reach(key)).collect()
     }
 
@@ -254,14 +337,6 @@ impl Controller {
 
     fn build_layers(&mut self, preset: KeymapPreset, tell: bool) {
         let suspended = self.suspended();
-        let seen = Seen {
-            plugins: self
-                .layered_plugins()
-                .map(|(name, at)| (name.to_owned(), at))
-                .collect(),
-            live: self.live_keys_rev(),
-            suspended,
-        };
         let (mut km, own) = self.own_keymap(preset);
         match own {
             Ok(n) => self.keymap_overrides = n,
@@ -273,15 +348,20 @@ impl Controller {
             Err(_) => {}
         }
         let mut advice = AdviceTable::default();
-        let mut refused = BTreeMap::new();
+        let mut laid = Laid::default();
         if !suspended {
-            km = self.layered_keymap(km, None, &self.live_key_layers(), &mut refused);
+            km = self.lay_plugins(km, Among::default(), &mut laid);
+            self.hold_new_losses(&km);
+            km = Self::lay_sessions(km, &self.live_key_layers(), |owner, e| {
+                let why = format!("Its live keys are off. {}: {}.", e.input, e.message);
+                laid.refused.insert(owner.to_owned(), why);
+            });
             for name in self.plugin_layer_order() {
                 let Some(spec) = self.extension(&name).filter(|e| !e.advice.is_empty()) else {
                     continue;
                 };
                 if let Err(e) = advice.add(&name, &spec.advice) {
-                    let why = refused.entry(name).or_default();
+                    let why = laid.refused.entry(name).or_default();
                     if !why.is_empty() {
                         why.push(' ');
                     }
@@ -289,15 +369,24 @@ impl Controller {
                 }
             }
         }
-        for (name, why) in &refused {
+        for (name, why) in &laid.refused {
             if self.extensions.layers.refused.get(name) != Some(why) {
                 self.status(Severity::Warning, format!("{name}: {why}"));
                 self.toast("warning", format!("{name} is not fully on"), why);
             }
         }
+        let seen = Seen {
+            plugins: self
+                .layered_plugins()
+                .map(|(name, at)| (name.to_owned(), at))
+                .collect(),
+            live: self.live_keys_rev(),
+            suspended,
+        };
         self.extensions.layers = Layers {
             seen: Some(seen),
-            refused,
+            refused: laid.refused,
+            held: laid.held,
         };
         self.extensions.advice.replace(advice);
         self.ws.set_keymap(km);
@@ -381,7 +470,7 @@ fn plugin_layer(
     name: &str,
     spec: &Extensions,
     preset: KeymapPreset,
-) -> Result<KeyLayer, zeile_core::KeymapError> {
+) -> Result<KeyLayer, KeymapError> {
     KeyLayer::parse(owner, &spec.keys, preset, |value| {
         let own = spec.commands.get(value).map(|label| {
             let command = CommandId::PluginCommand {

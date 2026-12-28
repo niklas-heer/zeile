@@ -1135,6 +1135,7 @@ impl Controller {
         let aside = self.note_place(name, before.as_ref());
         self.show_prepared_view(name, seen);
         self.arrange_live_modules();
+        self.settle_layers();
         self.live
             .pulse(LivePulseTarget::Module(name.to_owned()), client);
         module.timing.swap_us += u64::try_from(begun.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1220,6 +1221,13 @@ impl Controller {
         };
         let mut advice = icon_advice(view);
         advice.extend(self.extensions.layers.refusal(name).map(warning));
+        let held = self.extensions.layers.held().get(name);
+        for lost in held.into_iter().flatten() {
+            let what = keys::spoken_loss(lost);
+            advice.push(warning(format!(
+                "Off until the person allows it, because something else has the key: {what}."
+            )));
+        }
         let live = self
             .plugins
             .plugin(name)
@@ -1402,6 +1410,7 @@ impl Controller {
         self.live.saved.remove(name);
         self.extensions.earlier_timers.remove(name);
         self.live.placed.retain(|n| n != name);
+        self.forget_module_keys(name);
         if self.live.paused_panel.as_deref() == Some(name) {
             self.live.paused_panel = None;
         }
@@ -1905,7 +1914,10 @@ impl Controller {
 
     /// The session behind live question `name`.
     fn session_that_asks<'a>(&'a self, name: &'a str) -> Option<&'a str> {
-        keys::session_of(name).or_else(|| Some(&*self.plugins.plugin(name)?.live()?.session))
+        let of = keys::session_of(name).unwrap_or(name);
+        let live = self.plugins.plugin(of).and_then(|p| p.live());
+        live.map(|live| &*live.session)
+            .or_else(|| keys::session_of(name))
     }
 
     /// What the next prompt about a live change asks for.
@@ -2025,8 +2037,8 @@ impl Controller {
             self.bump();
         }
         if let Some(state) = &self.prompt
-            && let Some(session) = keys::session_of(&state.ui.plugin)
-            && self.key_request(session).as_ref() != Some(&state.request)
+            && let Some(of) = keys::session_of(&state.ui.plugin)
+            && self.key_request(of).as_ref() != Some(&state.request)
         {
             self.prompt = None;
             self.bump();

@@ -24,7 +24,7 @@ zeile live bind insert:A-j move_down
 zeile live bind insert:A-j null
 ```
 
-The second line gives the key back. If the key did something before, Zeile asks you first and names both commands.
+The second line gives the key back. If the key did something before, Zeile asks you first and names both commands. It [asks again](live.md#try-a-key) when the key would take away something else later.
 
 The later layer wins: the keymap, `config.mr`, plugins as `config.mr` lists them, live sessions. The key hints and the shortcut guide (`Shift+F1`) show what counts now.
 

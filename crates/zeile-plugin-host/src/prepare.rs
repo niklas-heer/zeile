@@ -18,17 +18,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use zeile_protocol::live::{
     LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule, LivePlace, LiveRule,
     LiveScope, LiveTiming,
 };
 use zeile_protocol::{
-    CapabilityKind, CapabilitySummary, CompiledModule, HostCodec, InMemoryModules, ModuleProvider,
-    PLUGIN_EXPORTS, PluginView, ProtocolError, ROOT_MODULE, ResolvedSource, SHARED_NAMESPACE,
-    SharedModuleDir, StateEnvelope, builtin_plugin_source, capability_of, compile_builtin_plugin,
-    decode_view, resolve_shared, shared_imports,
+    CapabilityKind, CapabilitySummary, CompiledModule, Extensions, HostCodec, InMemoryModules,
+    ModuleProvider, PLUGIN_EXPORTS, PluginView, ProtocolError, ROOT_MODULE, ResolvedSource,
+    SHARED_NAMESPACE, SharedModuleDir, StateEnvelope, builtin_plugin_source, capability_of,
+    compile_builtin_plugin, decode_view, resolve_shared, shared_imports,
 };
 
 use crate::authoring::{AuthoringReport, MessageKind, check_and_compile};
@@ -273,12 +273,10 @@ impl Prepared {
         self
     }
 
-    /// The keys the change binds, as its declaration writes them.
-    pub fn bound_keys(&self) -> &BTreeMap<String, String> {
-        static NONE: BTreeMap<String, String> = BTreeMap::new();
-        self.ready
-            .as_ref()
-            .map_or(&NONE, |ready| &ready.compiled.module.extensions.keys)
+    /// What the change declares. `None` when the source is the one already running.
+    pub fn extensions(&self) -> Option<&Extensions> {
+        let ready = self.ready.as_ref()?;
+        Some(&ready.compiled.module.extensions)
     }
 
     /// As [`PrepareJob::with_free_keys`], once it is known which keys the change binds.
