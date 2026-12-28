@@ -140,6 +140,7 @@ pub(in crate::inspect) fn on_key(s: &mut UiState, k: KeyInput, tx: &mut Tx) -> b
         }
         LogicalKey::Char(c) if !typing => {
             s.inspect.style.search.insert(c.encode_utf8(&mut [0; 4]));
+            tokens::searched(s);
             s.inspect.style.pick.set(0);
             tx.focus(SEARCH, false);
             return true;
@@ -268,7 +269,10 @@ pub(super) fn search_field(s: &UiState, t: &Theme, label: &str, hint: &str, rows
         .max_len(64)
         .no_focus_ring()
         .on_edit(edit_access(|s: &mut UiState| &mut s.inspect.style.search))
-        .on_input_change(|s: &mut UiState, tx: &mut Tx| go_to(s, 0, tx));
+        .on_input_change(|s: &mut UiState, tx: &mut Tx| {
+            tokens::searched(s);
+            go_to(s, 0, tx);
+        });
     row()
         .w_full()
         .h(28.0)

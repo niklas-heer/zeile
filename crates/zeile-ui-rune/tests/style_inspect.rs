@@ -377,10 +377,7 @@ fn a_pause_locks_the_values_and_a_prompt_takes_the_preview_down() {
     assert!(!shown(&rt, "inspect-style-paused"));
 
     drag_height(&mut rt, 40.0);
-    assert!(matches!(
-        edits(&rt).last(),
-        Some(StyleEdit::Preview(Some(_)))
-    ));
+    assert_eq!(edits(&rt).last(), Some(&preview("brand", "#ff8800")));
     host_mut(&mut rt).set_capability_prompt(Some(CapabilityPrompt::default()));
     settle(&mut rt);
     assert!(!shown(&rt, "inspect-shield"));
@@ -1026,4 +1023,24 @@ fn a_new_search_lets_go_of_the_open_colour() {
     type_in(&mut rt, "#ff8800");
     press(&mut rt, Key::Enter);
     assert_eq!(edits(&rt).last(), Some(&token("other", "#ff8800")));
+}
+
+#[test]
+fn a_search_that_hides_the_open_colour_closes_it_with_its_preview() {
+    let mut rt = colours_with(&[("brand", "#123456")]);
+    type_in(&mut rt, "#123456");
+    press(&mut rt, Key::Enter);
+    clear_field(&mut rt);
+    type_in(&mut rt, "#ff8800");
+    assert_eq!(edits(&rt).last(), Some(&preview("brand", "#ff8800")));
+    let search = at(&rt, "inspect-style-search");
+    click(&mut rt, search);
+    clear_field(&mut rt);
+    type_in(&mut rt, "accent");
+    assert_eq!(edits(&rt).last(), Some(&StyleEdit::Preview(None)));
+    // The first search again finds the colour, but does not open it.
+    clear_field(&mut rt);
+    type_in(&mut rt, "#123456");
+    assert!(shown(&rt, "inspect-style-colour-brand"));
+    assert!(!shown(&rt, "inspect-style-field"));
 }

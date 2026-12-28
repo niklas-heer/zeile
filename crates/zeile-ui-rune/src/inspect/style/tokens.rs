@@ -9,7 +9,7 @@ use zeile_protocol::{Rgba, StyleSheet, THEME_BASE_TOKENS, THEME_TOKENS, TokenTab
 
 use super::{
     FIELD, Slot, change, clear_button, color_editor, colours, keep_and_undo, list, owner_words,
-    paused, paused_note, small, source_line, swatch, toggle_editor,
+    paused, paused_note, small, source_line, swatch, take_back, toggle_editor,
 };
 use crate::state::UiState;
 use crate::theme::Theme;
@@ -82,14 +82,13 @@ pub(super) fn rows(s: &UiState) -> Vec<Line> {
     {
         names.push(open.clone());
     }
-    // One found by its value stays while that value changes under the same search.
-    let same = *s.inspect.style.found_by.borrow() == *s.inspect.style.search.text;
     let known = names.iter().any(|known| **known == *name);
     let colours = colours(s);
     names.retain(|known| {
         let value = colours.get(known).map(|c| c.to_string());
         known.contains(name)
-            || (same && open.as_ref() == Some(known))
+            // One found by its value stays while its editor changes that value.
+            || open.as_ref() == Some(known)
             || value.is_some_and(|value| value.contains(name))
     });
     let mut rows: Vec<Line> = names.into_iter().map(Line::Token).collect();
@@ -105,6 +104,21 @@ pub(super) fn rows(s: &UiState) -> Vec<Line> {
         rows.push(Line::New(Rc::from(name)));
     }
     rows
+}
+
+/// Closes the open colour when what the field says now does not find it.
+pub(super) fn searched(s: &mut UiState) {
+    let Some(open) = s.inspect.style.open.take() else {
+        return;
+    };
+    let found = rows(s)
+        .iter()
+        .any(|line| matches!((line, &open), (Line::Token(a), Slot::Token(b)) if a == b));
+    if found {
+        s.inspect.style.open.replace(Some(open));
+    } else {
+        take_back(s);
+    }
 }
 
 /// Opens the editor of the colour in line `i`, or closes it.
