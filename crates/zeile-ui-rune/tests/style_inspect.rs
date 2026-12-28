@@ -417,3 +417,14 @@ fn the_keyboard_reaches_every_part_of_it() {
         matches!(host(&rt).commands().last(), Some(UiCommand::InspectElement { target, .. }) if target == "toolbar")
     );
 }
+
+#[test]
+fn shift_may_still_be_held_for_s() {
+    let mut rt = styling();
+    choose_status(&mut rt);
+    press(&mut rt, Key::Text("S".into()));
+    assert!(!shown(&rt, "inspect-style-card") && shown(&rt, "inspect-shield"));
+    press(&mut rt, Key::Text("S".into()));
+    choose_status(&mut rt);
+    assert_eq!(text_of(&rt), RUST);
+}

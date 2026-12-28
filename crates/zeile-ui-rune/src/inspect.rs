@@ -227,7 +227,8 @@ pub(crate) fn on_keys(s: &mut UiState, keys: &[KeyInput], tx: &mut Tx) -> Option
                 pick_highlighted(s);
                 return Some(true);
             }
-            LogicalKey::Char('s') if !k.ctrl && !k.super_key && can_style(s) => {
+            // Shift is often still down from the chord that turned the mode on.
+            LogicalKey::Char('s' | 'S') if !k.ctrl && !k.super_key && can_style(s) => {
                 style::switch(s, !styling);
                 return Some(true);
             }
