@@ -6,8 +6,10 @@
 //! moment the text moves on.
 use std::collections::BTreeMap;
 
-use zeile_core::{BufferId, LineIdx, Revision};
-use zeile_display::{DiagSeverity, DisplayFace, InlineDiagnostic, IslandKind, PluginProjection};
+use zeile_core::{BufferId, LineIdx, Revision, TreeSitterEdit};
+use zeile_display::{
+    DiagSeverity, DisplayFace, InlineDiagnostic, IslandKind, PluginProjection, follow_diagnostics,
+};
 use zeile_plugin_host::LoadedPlugin;
 use zeile_protocol::{
     CompletionItem, Extensions, Language, LanguageTools, MAX_COMPLETIONS, SourceView, SymbolInfo,
@@ -278,6 +280,15 @@ impl Controller {
         }
     }
 
+    /// The plugin diagnostics on screen moved with the text of `buffer`. Their copy here has to
+    /// say where they are now, or they could not be taken away.
+    pub(crate) fn follow_plugin_diagnostics(&mut self, buffer: BufferId, edits: &[TreeSitterEdit]) {
+        let tools = &mut self.extensions.tools;
+        if tools.buffer == Some(buffer) {
+            follow_diagnostics(&mut tools.diagnostics, edits);
+        }
+    }
+
     /// Add the current plugin diagnostics for `buffer` to its inline diagnostics. Call
     /// after anything that replaces those wholesale, such as a language server publish.
     pub(crate) fn merge_plugin_diagnostics(&mut self, buffer: BufferId) {
@@ -525,6 +536,27 @@ mod tests {
         // A language server publish keeps the plugin's findings.
         c.set_diagnostics(dir.join("trip.pack"), Vec::new());
         assert_eq!(diagnostics(&c).len(), 2);
+        // They move with the text, and the plugin's next answer takes the place of these.
+        c.goto(0, 0);
+        for key in "Ox".chars().map(KeyInput::char) {
+            c.handle_key(key);
+        }
+        c.handle_key(KeyInput::new(LogicalKey::Escape));
+        c.sync();
+        assert_eq!(
+            diagnostics(&c).iter().map(|d| d.0).collect::<Vec<_>>(),
+            [4, 8]
+        );
+        c.poll_extensions();
+        let lines = |c: &Controller| diagnostics(c).iter().map(|d| d.0).collect::<Vec<_>>();
+        assert!(
+            [4, 8]
+                .iter()
+                .all(|line| lines(&c).iter().filter(|l| *l == line).count() == 1)
+        );
+        c.handle_key(KeyInput::char('u'));
+        c.poll_extensions();
+        assert_eq!(lines(&c), [3, 7]);
 
         let names = |c: &Controller| {
             c.buffer_symbols(id)

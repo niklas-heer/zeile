@@ -6,15 +6,23 @@ use std::collections::BTreeMap;
 use zeile_core::{TreeSitterEdit, TreeSitterPoint};
 
 use crate::projection::BufferDecorations;
+use crate::scene::InlineDiagnostic;
 
-/// With more edits at once, waiting for the workers is cheaper.
-const MAX_EDITS: usize = 64;
+/// Each of these moves every line below it. With more of them at once, it is cheaper to drop
+/// what is below the first and to wait for the workers.
+const MAX_LINE_EDITS: usize = 256;
+
+/// The diagnostics of a buffer, by line.
+pub type Diagnostics = BTreeMap<usize, Vec<InlineDiagnostic>>;
 
 impl BufferDecorations {
     /// Moves colours, change marks and diagnostics along with `edits`, which were applied one
     /// after the other.
     pub fn follow(&mut self, edits: &[TreeSitterEdit]) {
-        if edits.len() > MAX_EDITS {
+        follow_diagnostics(&mut self.diagnostics_by_line, edits);
+        if let Some(row) = first_of_too_many(edits) {
+            self.syntax_runs_by_line.split_off(&row);
+            self.gutter_by_line.split_off(&row);
             return;
         }
         for edit in edits {
@@ -24,19 +32,38 @@ impl BufferDecorations {
                 |run| (run.0, run.1),
                 |run, start, end| (start, end, run.2),
             );
-            move_spans(
-                &mut self.diagnostics_by_line,
-                edit,
-                |d| (d.start, d.end),
-                |d, start, end| {
-                    let mut moved = d.clone();
-                    (moved.start, moved.end) = (start, end);
-                    moved
-                },
-            );
             move_marks(&mut self.gutter_by_line, edit);
         }
     }
+}
+
+/// Moves `lines` as [`BufferDecorations::follow`] does, for whoever keeps a copy of some.
+pub fn follow_diagnostics(lines: &mut Diagnostics, edits: &[TreeSitterEdit]) {
+    if let Some(row) = first_of_too_many(edits) {
+        lines.split_off(&row);
+        return;
+    }
+    for edit in edits {
+        move_spans(
+            lines,
+            edit,
+            |d| (d.start, d.end),
+            |d, start, end| {
+                let mut moved = d.clone();
+                (moved.start, moved.end) = (start, end);
+                moved
+            },
+        );
+    }
+}
+
+/// The first line that `edits` touch, when there are too many to follow.
+fn first_of_too_many(edits: &[TreeSitterEdit]) -> Option<usize> {
+    let lines = |e: &&TreeSitterEdit| e.old_end_position.row != e.new_end_position.row;
+    if edits.iter().filter(lines).count() <= MAX_LINE_EDITS {
+        return None;
+    }
+    edits.iter().map(|e| e.start_position.row).min()
 }
 
 const fn at(row: usize, column: usize) -> TreeSitterPoint {
@@ -71,6 +98,19 @@ fn move_spans<T>(
         for item in &spans {
             let (start, end) = span(item);
             let (start, end) = (at(row, start), at(row, end));
+            if start == end {
+                // It marks a place between two letters.
+                let place = if before(start, first) {
+                    start
+                } else if before(start, old_end) {
+                    first
+                } else {
+                    after(start, edit)
+                };
+                let moved = with(item, place.column, place.column);
+                lines.entry(place.row).or_default().push(moved);
+                continue;
+            }
             let from = if before(start, first) {
                 start
             } else if before(start, old_end) {
@@ -145,7 +185,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::scene::{DisplayFace, GutterMark};
+    use crate::scene::{DiagSeverity, DisplayFace, GutterMark};
 
     /// Every word of `text` as a run, so that the text under a run can be checked.
     fn words(text: &str) -> BufferDecorations {
@@ -228,6 +268,46 @@ mod tests {
     fn a_line_break_splits_a_colour() {
         let (_, covered) = edited("one twothree four", 7..7, "\n  ");
         assert_eq!(covered, ["one", "two", "  three", "four"]);
+    }
+
+    #[test]
+    fn many_cursors_leave_no_colour_in_a_wrong_place() {
+        let text = "a é\n".repeat(300);
+        for (new, below) in [("💡", true), ("\n", false)] {
+            let mut doc = document(&text);
+            let mut deco = words(&text);
+            let starts = (0..300).map(|line| ByteOffset(line * 5));
+            let edits = starts.map(|at| Edit::new(at, at, new)).collect();
+            let caret = SelectionSet::single(ByteOffset(0));
+            let changes = ChangeSet::new(edits).expect("apart");
+            doc.apply_transaction(&Transaction::new(changes), &caret)
+                .expect("fits");
+            deco.follow(&doc.take_syntax_edits());
+            let covered = covered(&deco, &doc.text().to_string());
+            assert_eq!(!covered.is_empty(), below, "{new:?}");
+            assert!(covered.iter().all(|word| word == "a" || word == "é"));
+        }
+    }
+
+    #[test]
+    fn a_problem_between_two_letters_stays_there() {
+        let mut deco = BufferDecorations::default();
+        let problem = |at| InlineDiagnostic {
+            start: at,
+            end: at,
+            severity: DiagSeverity::Error,
+            message: "expected `;`".into(),
+        };
+        deco.diagnostics_by_line.insert(0, vec![problem(1)]);
+        let mut doc = document("abc");
+        let insert = |at, new: &str| Edit::new(ByteOffset(at), ByteOffset(at), new);
+        apply(&mut doc, &mut deco, insert(3, "é"));
+        assert_eq!(deco.diagnostics_by_line[&0], [problem(1)]);
+        apply(&mut doc, &mut deco, insert(0, "\nx"));
+        assert_eq!(deco.diagnostics_by_line[&1], [problem(2)]);
+        let line = Edit::new(ByteOffset(1), ByteOffset(5), "");
+        apply(&mut doc, &mut deco, line);
+        assert_eq!(deco.diagnostics_by_line[&1], [problem(0)]);
     }
 
     #[test]

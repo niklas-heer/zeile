@@ -1396,6 +1396,7 @@ impl Controller {
             if let Some(deco) = self.decorations.get_mut(&id) {
                 deco.follow(&edits);
             }
+            self.follow_plugin_diagnostics(id, &edits);
             self.hub.syntax_edit(id, revision, edits, &text);
         }
         if changed || reopened {

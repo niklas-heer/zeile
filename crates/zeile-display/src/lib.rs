@@ -33,6 +33,7 @@ mod runs;
 pub mod scene;
 pub mod themes;
 
+pub use decorations::follow_diagnostics;
 pub use diff::{WordDiffChange, WordDiffKind, gutter_marks, word_diff_changes, word_diff_line};
 pub use heights::{HeightIndex, ScrollAnchor};
 pub use links::{
