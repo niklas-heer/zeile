@@ -312,7 +312,12 @@ fn an_endless_line_ends_the_connection() {
     let reply = raw.hear();
     assert_eq!((reply["id"].as_u64(), code(&reply)), (Some(0), "invalid"));
     assert!(raw.hung_up());
-    assert!(flood.join().unwrap() < MAX_LIVE_LINE_BYTES * 2);
+    let sent = flood.join().unwrap();
+    // Until the socket is closed for good, macOS takes what still arrives after the hang-up
+    // and throws it away. The amount says nothing there.
+    if !cfg!(target_os = "macos") {
+        assert!(sent < MAX_LIVE_LINE_BYTES * 2);
+    }
     assert!(matches!(editor.event(), LiveEvent::Closed(c) if c == conn));
 }
 
