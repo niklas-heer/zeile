@@ -599,3 +599,141 @@ fn swatches_show_the_colours_after_every_layer() {
     let near = |a: f32, b: f32| (a - b).abs() < 0.01;
     assert!(near(shown.r, orange.r) && near(shown.g, orange.g) && near(shown.b, orange.b));
 }
+
+/// Types `text` one letter at a time.
+fn type_in(rt: &mut Runtime<UiState>, text: &str) {
+    for c in text.chars() {
+        press(rt, Key::Text(c.to_string()));
+    }
+}
+
+#[test]
+fn a_part_that_is_not_on_screen_is_found_by_name_and_restyled() {
+    let mut rt = styling();
+    press(&mut rt, Key::Text("/".into()));
+    assert!(shown(&rt, "inspect-style-list-0"), "the list is open");
+    type_in(&mut rt, "completion.row");
+    assert!(shown(&rt, "inspect-style-list-0") && !shown(&rt, "inspect-style-list-1"));
+    press(&mut rt, Key::Enter);
+    assert_eq!(words(&rt, "inspect-style-part"), "completion.row");
+    assert!(shown(&rt, "inspect-style-sample"), "nothing else shows it");
+    assert!(
+        !shown(&rt, "inspect-style-pin"),
+        "there is nothing to outline"
+    );
+    let state = at(&rt, "inspect-style-state-selected");
+    click(&mut rt, state);
+    let more = at(&rt, "inspect-style-more-radius");
+    click(&mut rt, more);
+    assert_eq!(
+        sets(&rt),
+        [rule("completion.row", "selected", &[(Prop::Radius, "5")])]
+    );
+    // And up to the part it starts from, in the same state.
+    let up = at(&rt, "inspect-style-start");
+    click(&mut rt, up);
+    assert_eq!(words(&rt, "inspect-style-part"), "popup.row");
+    let more = at(&rt, "inspect-style-more-radius");
+    click(&mut rt, more);
+    assert_eq!(sets(&rt)[1].part, "popup.row");
+    assert_eq!(sets(&rt)[1].state, "selected");
+    assert_eq!(text_of(&rt), RUST, "nothing was typed into the file");
+}
+
+#[test]
+fn the_list_is_walked_with_the_arrows_and_finds_a_state() {
+    let mut rt = styling();
+    press(&mut rt, Key::Text("/".into()));
+    type_in(&mut rt, "button:");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Up);
+    press(&mut rt, Key::Enter);
+    assert_eq!(words(&rt, "inspect-style-part"), "button");
+    let bold = |rt: &Runtime<UiState>, state: &str| {
+        let key = format!("inspect-style-state-{state}");
+        let mut all = rt.elements().into_iter();
+        all.find(|e| e.key.as_deref() == Some(&*key))
+            .map(|e| e.fill)
+    };
+    assert_ne!(bold(&rt, "pressed"), bold(&rt, "always"));
+    assert_eq!(bold(&rt, "hover"), bold(&rt, "always"));
+
+    // Back to the list, which starts at that part, and out of it one step at a time.
+    let list = at(&rt, "inspect-style-page-parts");
+    click(&mut rt, list);
+    let about = "inspect-style-about";
+    assert!(
+        words(&rt, about).starts_with("A button."),
+        "{}",
+        words(&rt, about)
+    );
+    press(&mut rt, Key::Down);
+    assert!(words(&rt, about).starts_with("A text field."));
+    press(&mut rt, Key::Escape);
+    assert_eq!(words(&rt, "inspect-style-part"), "button");
+    press(&mut rt, Key::Escape);
+    assert!(!shown(&rt, "inspect-style-card") && shown(&rt, "inspect-shield"));
+}
+
+#[test]
+fn the_list_outlines_what_is_on_screen_and_takes_a_click() {
+    let mut rt = styling();
+    let all = at(&rt, "inspect-all-parts");
+    click(&mut rt, all);
+    type_in(&mut rt, "status");
+    assert_eq!(rect(&rt, "inspect-highlight"), rect(&rt, "status-bar"));
+    // Who restyles a part stands beside it.
+    let mut all = rt.elements().into_iter();
+    assert!(
+        all.any(|e| e.path.contains("inspect-style-list-0/")
+            && e.text.as_deref() == Some("plugin neon"))
+    );
+    type_in(&mut rt, "zzz");
+    assert!(!shown(&rt, "inspect-highlight") && !shown(&rt, "inspect-style-list-0"));
+    for _ in 0..3 {
+        press(&mut rt, Key::Backspace);
+    }
+    let row = at(&rt, "inspect-style-list-0");
+    click(&mut rt, row);
+    assert_eq!(words(&rt, "inspect-style-part"), "status");
+    assert_eq!(rect(&rt, "inspect-style-pin"), rect(&rt, "status-bar"));
+    assert!(!shown(&rt, "inspect-style-sample"), "it is on screen");
+    assert_eq!(words(&rt, "inspect-style-from-height"), "plugin neon");
+}
+
+#[test]
+fn every_page_fits_a_small_window() {
+    let mut rt = zeile_ui_rune::build_app(Box::new(editor()), LaunchSpec::default())
+        .headless_runtime((900.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+    chord(&mut rt);
+    press(&mut rt, Key::Text("s".into()));
+    let fits = |rt: &Runtime<UiState>, key: &str| {
+        let [x, y, w, h] = rect(rt, key);
+        assert!(
+            x >= 0.0 && y >= 0.0 && x + w <= 900.0 && y + h <= 600.0,
+            "{key}"
+        );
+    };
+    fits(&rt, "inspect-banner");
+    press(&mut rt, Key::Text("/".into()));
+    fits(&rt, "inspect-style-card");
+    let (card, about) = (
+        rect(&rt, "inspect-style-card"),
+        rect(&rt, "inspect-style-about"),
+    );
+    assert!(about[1] + about[3] <= card[1] + card[3]);
+    // The last row scrolls into sight.
+    for _ in 0..12 {
+        press(&mut rt, Key::PageDown);
+    }
+    let last = rt.elements().into_iter().rfind(|e| e.role == "option");
+    let (row, list) = (last.unwrap().rect, rect(&rt, "inspect-style-list"));
+    assert!(row[1] >= list[1] && row[1] + row[3] <= list[1] + list[3] + 0.5);
+    type_in(&mut rt, "palette:");
+    press(&mut rt, Key::Enter);
+    fits(&rt, "inspect-style-card");
+    fits(&rt, "inspect-style-actions");
+}

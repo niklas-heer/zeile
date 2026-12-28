@@ -215,8 +215,9 @@ pub(crate) fn on_keys(s: &mut UiState, keys: &[KeyInput], tx: &mut Tx) -> Option
                 }
                 return Some(true);
             }
+            _ if styling && style::on_key(s, *k, tx) => return Some(true),
             _ if in_card => return Some(false),
-            LogicalKey::Tab if s.inspect.style.pinned() => {
+            LogicalKey::Tab if s.inspect.style.open() => {
                 tx.focus(style::CARD, true);
                 return Some(true);
             }
@@ -230,6 +231,10 @@ pub(crate) fn on_keys(s: &mut UiState, keys: &[KeyInput], tx: &mut Tx) -> Option
             // Shift is often still down from the chord that turned the mode on.
             LogicalKey::Char('s' | 'S') if !k.ctrl && !k.super_key && can_style(s) => {
                 style::switch(s, !styling);
+                return Some(true);
+            }
+            LogicalKey::Char('/') if styling && !k.ctrl && !k.super_key => {
+                style::show_parts(s, tx);
                 return Some(true);
             }
             _ if k.ctrl || k.super_key => continue,
@@ -413,7 +418,7 @@ fn tag(t: &Theme, hit: &Hit, (win_w, win_h): (f32, f32)) -> El {
 fn banner(s: &UiState, t: &Theme) -> El {
     let styling = s.inspect.style.on();
     let hint = if styling {
-        "Click a part · Tab to step · Enter to choose · Esc to close"
+        "Click a part, or Tab and Enter · Esc to close"
     } else {
         "Inspect · click an element · Tab to step · Enter to inspect · Esc to cancel"
     };
@@ -432,6 +437,23 @@ fn banner(s: &UiState, t: &Theme) -> El {
                 text(name)
                     .font(TextStyle::new(11.0, 650.0))
                     .color(if on { t.on_accent } else { t.muted })
+                    .nowrap(),
+            )
+    };
+    let page = |name, key, help, open: fn(&mut UiState, &mut Tx)| {
+        crate::live::pressable(el().key(key), t)
+            .h(20.0)
+            .px(8.0)
+            .radius(10.0)
+            .center()
+            .fill(t.raised)
+            .label(name)
+            .help(help)
+            .on_press(open)
+            .child(
+                text(name)
+                    .font(TextStyle::new(11.0, 650.0))
+                    .color(t.text)
                     .nowrap(),
             )
     };
@@ -458,6 +480,16 @@ fn banner(s: &UiState, t: &Theme) -> El {
                         .color(t.text)
                         .nowrap(),
                 )
+                .children(styling.then(|| {
+                    page(
+                        "All parts",
+                        "inspect-all-parts",
+                        "Find a part by name (/)",
+                        |s, tx| {
+                            style::show_parts(s, tx);
+                        },
+                    )
+                }))
                 .children(can_style(s).then(|| {
                     row()
                         .gap(2.0)

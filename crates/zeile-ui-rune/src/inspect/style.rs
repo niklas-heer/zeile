@@ -5,6 +5,11 @@
 //! comes from, with the values it covers struck through. What the person changes goes to their
 //! own layer above all sessions: moving a control only previews, letting go makes one change
 //! in the timeline, and Escape takes the preview back.
+//!
+//! The card has another page with every part ([`list`]), for what nobody can point at.
+
+mod list;
+mod sample;
 
 use std::cell::{Cell, RefCell};
 
@@ -27,6 +32,8 @@ use crate::parts::{PartMark, Spot, face_part, part_of_key, spots};
 use crate::state::UiState;
 use crate::style::{Colours, paint};
 use crate::theme::{Theme, from_hsl, to_hsl};
+
+pub(super) use list::on_key;
 
 /// The card with the values. Its key starts like everything inspect mode draws.
 pub(super) const CARD: &str = "inspect-style-card";
@@ -81,9 +88,23 @@ impl Pinned {
     }
 }
 
+/// What the card shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Page {
+    /// The values of the chosen part.
+    #[default]
+    Part,
+    /// Every part there is.
+    Parts,
+}
+
 #[derive(Default)]
 pub(crate) struct StyleView {
     on: Cell<bool>,
+    page: Cell<Page>,
+    /// What filters the list, and the row the arrow keys are on.
+    search: TextEdit,
+    pick: Cell<usize>,
     /// The parts under the pointer, innermost first.
     hover: RefCell<Vec<Spot>>,
     pinned: RefCell<Option<Pinned>>,
@@ -114,6 +135,7 @@ impl StyleView {
         self.hover.borrow_mut().clear();
         self.pinned.replace(None);
         self.open.set(None);
+        self.page.set(Page::Part);
     }
 
     /// The keyboard moved the highlight, or the pointer left.
@@ -121,8 +143,9 @@ impl StyleView {
         self.hover.borrow_mut().clear();
     }
 
-    pub(super) fn pinned(&self) -> bool {
-        self.pinned.borrow().is_some()
+    /// Whether the card is on screen.
+    pub(super) fn open(&self) -> bool {
+        self.pinned.borrow().is_some() || self.page.get() != Page::Part
     }
 }
 
@@ -132,6 +155,33 @@ pub(super) fn switch(s: &mut UiState, on: bool) {
     s.inspect.style.close();
     s.inspect.style.on.set(on);
     s.inspect.set_hover(None);
+}
+
+/// Opens the card with every part to choose from.
+pub(super) fn show_parts(s: &mut UiState, tx: &mut Tx) {
+    // The list starts at the part in the card.
+    let at = chosen(s).map_or(0, |(part, _)| list::line_of(part));
+    turn_to(s, Page::Parts, tx);
+    list::go_to(s, at, tx);
+}
+
+fn turn_to(s: &mut UiState, page: Page, tx: &mut Tx) {
+    take_back(s);
+    close_editor(s);
+    let view = &mut s.inspect.style;
+    view.page.set(page);
+    view.search = TextEdit::new("");
+    view.pick.set(0);
+    let first = if page == Page::Part {
+        CARD
+    } else {
+        list::SEARCH
+    };
+    tx.focus_when_shown(first, false);
+}
+
+fn close_editor(s: &UiState) {
+    s.inspect.style.open.set(None);
 }
 
 /// Looks for parts at a point of the window, and shows them or opens the card for them.
@@ -224,7 +274,8 @@ pub(super) fn pin_hovered(s: &mut UiState) {
         return;
     }
     take_back(s);
-    s.inspect.style.open.set(None);
+    close_editor(s);
+    s.inspect.style.page.set(Page::Part);
     s.inspect.style.pinned.replace(Some(Pinned::new(found, 0)));
 }
 
@@ -341,6 +392,9 @@ fn finished(style: &PartStyle, prop: Prop) -> Option<String> {
 #[allow(clippy::cast_possible_truncation)]
 fn resting(prop: Prop, rect: [f32; 4]) -> i64 {
     let start = match prop {
+        // A part that is not on screen has no size to start from.
+        Prop::Width if rect[2] <= 0.0 => 320,
+        Prop::Height if rect[3] <= 0.0 => 28,
         Prop::Width => rect[2].round() as i64,
         Prop::Height => rect[3].round() as i64,
         Prop::Size => 13,
@@ -485,7 +539,7 @@ fn is_color(s: &UiState, value: &str) -> bool {
 /// Runs with the app's poll: previews what is typed, and drops a preview that nobody can see
 /// or take back any more, as when a permission prompt ended the mode.
 pub(crate) fn poll(s: &mut UiState) -> bool {
-    if !s.inspect.active() || !s.inspect.style.pinned() {
+    if !s.inspect.active() || !s.inspect.style.open() {
         return take_back(s);
     }
     let Some(prop) = s.inspect.style.open.get() else {
@@ -517,52 +571,155 @@ fn submit(s: &mut UiState) {
     }
 }
 
-/// `Escape`, one step at a time: the preview, the open colour, the card. `false` when there
-/// is nothing left to close.
+/// `Escape`, one step at a time: the preview, the open colour, the list, the card. `false`
+/// when there is nothing left to close.
 pub(super) fn escape(s: &mut UiState, tx: &mut Tx) -> bool {
     if take_back(s) {
         fill_field(s);
     } else if s.inspect.style.open.take().is_none() {
-        if !s.inspect.style.pinned() {
+        let view = &s.inspect.style;
+        if !view.open() {
             return false;
         }
-        s.inspect.style.close();
-        tx.blur();
+        if view.page.get() != Page::Part && chosen(s).is_some() {
+            turn_to(s, Page::Part, tx);
+        } else {
+            view.close();
+            tx.blur();
+        }
     }
     true
 }
 
-/// The rectangle of the part in the card, where it is drawn now.
-fn pinned_rect(spot: &Spot, cx: &Cx<UiState>) -> [f32; 4] {
+/// The rectangle of the part in the card, where it is drawn now. `None` for one that is not
+/// on screen, as far as anybody knows.
+fn pinned_rect(s: &UiState, spot: &Spot, cx: &Cx<UiState>) -> Option<[f32; 4]> {
     let now = spot.key.as_ref().and_then(|key| cx.window_layout(key));
-    now.unwrap_or(spot.rect)
+    now.or_else(|| (spot.rect[2] > 0.0).then_some(spot.rect))
+        .or_else(|| list::place(s, cx, spot.mark.part))
 }
 
 /// The outline of the chosen part and its card.
-pub(super) fn draw(s: &UiState, root: El, cx: &Cx<UiState>) -> El {
-    let pinned = s.inspect.style.pinned.borrow();
-    let Some(pinned) = &*pinned else {
+pub(super) fn draw(s: &UiState, mut root: El, cx: &Cx<UiState>) -> El {
+    let view = &s.inspect.style;
+    if !view.open() {
         return root;
-    };
+    }
     // Its own look must not depend on what is being restyled.
     let t = s.plain_theme();
-    let rect = pinned_rect(&pinned.spots[pinned.at], cx);
-    let [x, y, w, h] = rect;
-    let outline = el()
-        .key("inspect-style-pin")
-        .absolute(x, y)
-        .size(w.max(1.0), h.max(1.0))
-        .radius(3.0)
-        .border(1.5, t.accent);
-    root.child(outline)
-        .child(card(s, &t, pinned, rect, cx.window_size()))
+    let pinned = view.pinned.borrow();
+    let held = pinned.as_ref();
+    let rect = held.and_then(|p| pinned_rect(s, &p.spots[p.at], cx));
+    if let Some([x, y, w, h]) = rect {
+        let outline = el()
+            .key("inspect-style-pin")
+            .absolute(x, y)
+            .size(w.max(1.0), h.max(1.0))
+            .radius(3.0)
+            .border(1.5, t.accent);
+        root = root.child(outline);
+    }
+    if view.page.get() == Page::Parts
+        && let Some(part) = list::pointed_at(s)
+        && let Some(rect) = list::place(s, cx, part)
+    {
+        let hit = Hit {
+            target: part.id().to_owned(),
+            node: String::new(),
+            rect,
+        };
+        root = root.child(super::highlight(&t, &hit));
+    }
+    root.child(card(s, &t, held, rect, cx.window_size()))
 }
 
 fn small(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
 }
 
-fn card(s: &UiState, t: &Theme, pinned: &Pinned, rect: [f32; 4], window: (f32, f32)) -> El {
+fn card(
+    s: &UiState,
+    t: &Theme,
+    pinned: Option<&Pinned>,
+    rect: Option<[f32; 4]>,
+    window: (f32, f32),
+) -> El {
+    // Beside the part rather than over it.
+    let right = rect.is_none_or(|r| r[0] + r[2] / 2.0 < window.0 / 2.0);
+    let left = if right {
+        (window.0 - CARD_W - 12.0).max(0.0)
+    } else {
+        12.0
+    };
+    let page = s.inspect.style.page.get();
+    let (label, content) = match pinned {
+        Some(pinned) if page == Page::Part => (
+            format!("Style of {}", pinned.part().id()),
+            values(s, t, pinned, rect),
+        ),
+        _ => ("Every part".to_owned(), list::page(s, t)),
+    };
+    col()
+        .key(CARD)
+        .absolute(left, 48.0)
+        .w(CARD_W)
+        .max_h((window.1 - 48.0 - 84.0).max(120.0))
+        .padding(12.0)
+        .gap(9.0)
+        .radius(12.0)
+        .fill(t.float)
+        .border(1.0, t.hairline_strong)
+        .shadow(18.0, 44.0, t.shadow)
+        .cursor(Cursor::Default)
+        .focusable(true)
+        .no_focus_ring()
+        .label(label)
+        // A press beside a control is for the card, not for the editor under it.
+        .on_background_press(|_: &mut UiState| {})
+        .child(pages(t, page, pinned.is_some()))
+        .children(content)
+}
+
+/// The pages of the card, and the way out of it.
+fn pages(t: &Theme, page: Page, pinned: bool) -> El {
+    row()
+        .key("inspect-style-pages")
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .shrink_by(0.0)
+        .children(pinned.then(|| {
+            let key = "inspect-style-page-part".to_owned();
+            chip(t, key, "This part", page == Page::Part, |s, tx| {
+                turn_to(s, Page::Part, tx);
+            })
+        }))
+        .child(chip(
+            t,
+            "inspect-style-page-parts".to_owned(),
+            "All parts",
+            page == Page::Parts,
+            show_parts,
+        ))
+        .child(el().grow(1.0))
+        .child(
+            pressable(el().key("inspect-style-close"), t)
+                .size(20.0, 20.0)
+                .radius(6.0)
+                .center()
+                .shrink_by(0.0)
+                .hover_fill(t.raised)
+                .label("Close")
+                .on_press(|s: &mut UiState| {
+                    take_back(s);
+                    s.inspect.style.close();
+                })
+                .child(icons::glyph("x", 12.0, t.muted)),
+        )
+}
+
+/// The page of one part: what it is, its states, and every value.
+fn values(s: &UiState, t: &Theme, pinned: &Pinned, rect: Option<[f32; 4]>) -> Vec<El> {
     let part = pinned.part();
     let layers = s.host.style().layers;
     let theme = s.theme();
@@ -587,78 +744,42 @@ fn card(s: &UiState, t: &Theme, pinned: &Pinned, rect: [f32; 4], window: (f32, f
                 sources: &sources,
                 own: own.get(*prop).is_some(),
                 at: (part, pinned.state),
-                rect,
+                rect: rect.unwrap_or_default(),
                 locked,
             },
         ));
     }
-    // Beside the part rather than over it.
-    let left = if rect[0] + rect[2] / 2.0 < window.0 / 2.0 {
-        (window.0 - CARD_W - 12.0).max(0.0)
-    } else {
-        12.0
-    };
-    col()
-        .key(CARD)
-        .absolute(left, 48.0)
-        .w(CARD_W)
-        .max_h((window.1 - 48.0 - 84.0).max(120.0))
-        .padding(12.0)
-        .gap(9.0)
-        .radius(12.0)
-        .fill(t.float)
-        .border(1.0, t.hairline_strong)
-        .shadow(18.0, 44.0, t.shadow)
-        .cursor(Cursor::Default)
-        .focusable(true)
-        .no_focus_ring()
-        .label(format!("Style of {}", part.id()))
-        // A press beside a control is for the card, not for the editor under it.
-        .on_background_press(|_: &mut UiState| {})
-        .child(heading(t, part))
-        .children((pinned.spots.len() > 1).then(|| around(t, pinned)))
-        .children((!part.states().is_empty()).then(|| states(t, pinned)))
-        .children(locked.then(|| paused_note(t)))
-        .child(values)
-        .child(actions(s, t, &own, locked))
+    // What the window shows needs no sample.
+    let seen = rect.is_some() && pinned.spots[pinned.at].mark.state == pinned.state;
+    let start = part.parent();
+    let start = start.filter(|p| pinned.spots.iter().all(|spot| spot.mark.part != *p));
+    let mut content = vec![heading(t, part)];
+    content.extend((pinned.spots.len() > 1 || start.is_some()).then(|| around(t, pinned, start)));
+    content.extend((!part.states().is_empty()).then(|| states(t, pinned)));
+    content.extend((!seen).then(|| sample::draw(s, t, part, pinned.state)));
+    content.extend(locked.then(|| paused_note(t)));
+    content.push(values);
+    content.push(actions(s, t, &own, locked));
+    content
 }
 
 fn heading(t: &Theme, part: Part) -> El {
-    row()
+    col()
         .key("inspect-style-head")
         .w_full()
-        .gap(8.0)
-        .items_start()
+        .gap(2.0)
+        .shrink_by(0.0)
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(part.id())
-                        .key("inspect-style-part")
-                        .font(small(13.0, 700.0).mono())
-                        .color(t.text),
-                )
-                .child(
-                    text(part.doc())
-                        .font(small(11.5, 450.0))
-                        .color(t.muted)
-                        .wrap(),
-                ),
+            text(part.id())
+                .key("inspect-style-part")
+                .font(small(13.0, 700.0).mono())
+                .color(t.text),
         )
         .child(
-            pressable(el().key("inspect-style-close"), t)
-                .size(22.0, 22.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(t.raised)
-                .label("Close")
-                .on_press(|s: &mut UiState| {
-                    take_back(s);
-                    s.inspect.style.close();
-                })
-                .child(icons::glyph("x", 12.0, t.muted)),
+            text(part.doc())
+                .font(small(11.5, 450.0))
+                .color(t.muted)
+                .wrap(),
         )
 }
 
@@ -667,7 +788,7 @@ fn chip(
     key: String,
     label: &str,
     on: bool,
-    press: impl Fn(&mut UiState) + 'static,
+    press: impl Fn(&mut UiState, &mut Tx) + 'static,
 ) -> El {
     motion::quick(
         pressable(el().key(key), t)
@@ -689,8 +810,9 @@ fn chip(
     )
 }
 
-/// The parts around the one that was pointed at, to go up to one of them.
-fn around(t: &Theme, pinned: &Pinned) -> El {
+/// The parts around the one that was pointed at, to go up to one of them, and the part that
+/// its look starts from.
+fn around(t: &Theme, pinned: &Pinned, start: Option<Part>) -> El {
     let chips = pinned.spots.iter().enumerate().map(|(i, spot)| {
         let id = spot.mark.part.id();
         chip(
@@ -698,7 +820,7 @@ fn around(t: &Theme, pinned: &Pinned) -> El {
             format!("inspect-style-at-{i}"),
             id,
             i == pinned.at,
-            move |s| {
+            move |s, _| {
                 take_back(s);
                 s.inspect.style.open.set(None);
                 let mut pinned = s.inspect.style.pinned.borrow_mut();
@@ -712,8 +834,32 @@ fn around(t: &Theme, pinned: &Pinned) -> El {
         .key("inspect-style-around")
         .w_full()
         .gap(4.0)
+        .center_y()
         .flex_wrap()
+        .shrink_by(0.0)
         .children(chips)
+        .children(start.into_iter().flat_map(|part| {
+            let words = text("starts from")
+                .font(small(11.0, 450.0))
+                .color(t.muted)
+                .px(2.0);
+            let key = "inspect-style-start".to_owned();
+            let up = chip(t, key, part.id(), false, move |s, _| {
+                take_back(s);
+                close_editor(s);
+                let mut pinned = s.inspect.style.pinned.borrow_mut();
+                if let Some(mut held) = pinned.take() {
+                    let state = held.state.filter(|state| part.states().contains(state));
+                    held.spots.push(list::unseen(part));
+                    let at = held.spots.len() - 1;
+                    *pinned = Some(Pinned {
+                        state,
+                        ..Pinned::new(held.spots, at)
+                    });
+                }
+            });
+            [words, up]
+        }))
 }
 
 fn states(t: &Theme, pinned: &Pinned) -> El {
@@ -721,7 +867,7 @@ fn states(t: &Theme, pinned: &Pinned) -> El {
     let chips = all.map(|state| {
         let name = state.map_or("always", PartState::id);
         let key = format!("inspect-style-state-{name}");
-        chip(t, key, name, state == pinned.state, move |s| {
+        chip(t, key, name, state == pinned.state, move |s, _| {
             take_back(s);
             if let Some(pinned) = &mut *s.inspect.style.pinned.borrow_mut() {
                 pinned.state = state;
@@ -734,6 +880,7 @@ fn states(t: &Theme, pinned: &Pinned) -> El {
         .w_full()
         .gap(4.0)
         .flex_wrap()
+        .shrink_by(0.0)
         .children(chips)
 }
 
@@ -857,7 +1004,16 @@ fn from_words(
     source: &Found,
     (part, state): (Part, Option<PartState>),
 ) -> String {
-    let who = match owner {
+    let who = owner_words(s, owner);
+    if (source.part, source.state) == (part, state) {
+        return who;
+    }
+    let state = source.state.map(|s| format!(":{}", s.id()));
+    format!("{who} · {}{}", source.part.id(), state.unwrap_or_default())
+}
+
+fn owner_words(s: &UiState, owner: &StyleOwner) -> String {
+    match owner {
         StyleOwner::Theme(name) => format!("theme {name}"),
         StyleOwner::Config => "config.mr".to_owned(),
         StyleOwner::Plugin(name) => format!("plugin {name}"),
@@ -868,12 +1024,7 @@ fn from_words(
             let client = clients.find(|c| c.session == *id);
             client.map_or_else(|| "a live session".to_owned(), |c| c.name.clone())
         }
-    };
-    if (source.part, source.state) == (part, state) {
-        return who;
     }
-    let state = source.state.map(|s| format!(":{}", s.id()));
-    format!("{who} · {}{}", source.part.id(), state.unwrap_or_default())
 }
 
 fn value_text(t: &Theme, now: Option<&str>) -> El {
@@ -992,7 +1143,7 @@ fn choices(
     let chips = all.into_iter().map(|(value, name)| {
         let key = format!("inspect-style-pick-{}-{value}", prop.id());
         let on = p.now.as_deref() == Some(value);
-        chip(t, key, name, on, move |s| {
+        chip(t, key, name, on, move |s, _| {
             if !locked {
                 change(s, prop, Some(value), true);
             }
@@ -1277,6 +1428,7 @@ fn actions(s: &UiState, t: &Theme, own: &StyleRule, locked: bool) -> El {
         .key("inspect-style-actions")
         .w_full()
         .gap(6.0)
+        .shrink_by(0.0)
         .child(button(
             t,
             "inspect-style-keep",
