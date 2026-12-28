@@ -36,9 +36,12 @@ pub enum OpenDialog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasteRequest {
     pub command: CommandId,
-    /// Tells it from every other request of the host, which counts from 1. `0` when a later
-    /// paste overtook it.
+    /// Tells it from every other request of the host, which counts from 1.
     pub id: u64,
+    /// The key that asked for it belongs to a plugin or a live session.
+    pub by_others: bool,
+    /// A later paste began before this one was answered.
+    pub overtaken: bool,
 }
 
 impl PasteRequest {
@@ -46,7 +49,10 @@ impl PasteRequest {
     /// nothing else that waited for it happens.
     #[must_use]
     pub fn overtaken(self) -> Self {
-        Self { id: 0, ..self }
+        Self {
+            overtaken: true,
+            ..self
+        }
     }
 }
 

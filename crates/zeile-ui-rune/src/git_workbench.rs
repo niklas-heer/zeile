@@ -1221,6 +1221,7 @@ fn list_row(t: &Theme, g: &GitWorkbenchView, i: usize, h: f32) -> El {
         _ => Color::TRANSPARENT,
     };
     let look = row_look(t, g, i);
+    let swells = look.swells();
     let mut r = row()
         .key(row_key(tab, i))
         .w_full()
@@ -1232,7 +1233,10 @@ fn list_row(t: &Theme, g: &GitWorkbenchView, i: usize, h: f32) -> El {
         .fill(fill)
         .hover_fill(if sel { fill } else { t.raised })
         .wear(&look)
-        .on_hover_change(move |s: &mut UiState, on: bool, _tx: &mut Tx| {
+        .on_hover_change(move |s: &mut UiState, on: bool, tx: &mut Tx| {
+            if swells {
+                crate::swell::changed(s, &row_key(tab, i), on, tx);
+            }
             if on {
                 s.git_hover = Some((tab, i));
             } else if s.git_hover == Some((tab, i)) {

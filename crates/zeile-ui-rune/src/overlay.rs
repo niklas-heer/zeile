@@ -19,7 +19,7 @@ use crate::metrics::{Bars, PREVIEW_MIN_WINDOW_W, THEME_SHEET_W};
 use crate::motion;
 use crate::pane::caret_key;
 use crate::parts::{PartTag as _, part_of_key};
-use crate::popup::{Ink, Popup, document, drawn, field_ink, field_look, match_spans, page};
+use crate::popup::{Ink, Popup, document, drawn, field_ink, field_look, matched, page};
 use crate::state::UiState;
 use crate::style::{Dress, Wear};
 use crate::theme::{Theme, ThemePalette, lin};
@@ -287,12 +287,17 @@ fn picker(
             .row_look(t, Part::PaletteRow, sel)
             .child(ink.icon(icons::glyph(icon_name, 14.0, tone), tone))
             .child(
-                ink.label(
-                    text(r.label.clone()),
-                    TextStyle::new(13.0, if sel { 600.0 } else { 450.0 }),
-                    t.text,
+                matched(
+                    ink.label(
+                        text(r.label.clone()),
+                        TextStyle::new(13.0, if sel { 600.0 } else { 450.0 }),
+                        t.text,
+                    ),
+                    t,
+                    &r.label,
+                    &r.matched,
+                    sel,
                 )
-                .spans(match_spans(t, &r.label, &r.matched, sel))
                 .shrink_by(0.0)
                 .nowrap(),
             )
@@ -907,16 +912,20 @@ fn theme_row(t: &Theme, r: &ThemeRow, i: usize, sel: bool) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        Ink::row(t, Part::Palette, Part::PaletteRow, sel, 12.5)
-                            .label(
+                        matched(
+                            Ink::row(t, Part::Palette, Part::PaletteRow, sel, 12.5).label(
                                 text(r.name.clone()),
                                 TextStyle::new(12.5, if sel { 650.0 } else { 550.0 }),
                                 t.text,
-                            )
-                            .spans(match_spans(t, &r.name, &r.matched, sel))
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
+                            ),
+                            t,
+                            &r.name,
+                            &r.matched,
+                            sel,
+                        )
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
                     )
                     .child(dots)
                     .children(r.active.then(|| icons::glyph("check", 13.0, t.success))),
@@ -1898,6 +1907,7 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme, window: (f32, f32)) -> El {
         let ink = Ink::row(t, Part::WhichKey, Part::WhichKeyRow, false, 12.0);
         grid = grid.child(
             row()
+                .key(format!("whichkey-row-{key}"))
                 .gap(8.0)
                 .center_y()
                 .row_look(t, Part::WhichKeyRow, false)

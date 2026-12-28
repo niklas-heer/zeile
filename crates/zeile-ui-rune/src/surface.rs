@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use rune::tok::TextStyle;
 use rune::{Color, El, PointerPress, Tx, col, el, row, text};
 use zeile_core::{BufferKind, PaneId};
-use zeile_protocol::{Face, Part, PopupItem, UiNode};
+use zeile_protocol::{Face, Part, PartState, PopupItem, UiNode};
 
 use crate::host::{SurfaceItem, UiCommand};
 use crate::icons;
@@ -583,7 +583,11 @@ fn menu_size(t: &Theme, rows: usize) -> (f32, f32) {
     let (card, line) = (t.part(Part::ContextMenu), t.part(Part::ContextMenuRow));
     let or = |set: Option<u16>, built: f32| set.map_or(built, f32::from);
     let gaps = rows.saturating_sub(1) as f32 * or(card.gap, 0.0);
-    let lines = rows as f32 * or(line.height, MENU_ROW_H);
+    // One row at a time grows under the pointer.
+    let tall = or(line.height, MENU_ROW_H);
+    let hover = t.part_in(Part::ContextMenuRow, PartState::Hover);
+    let grown = (or(hover.height, tall) - tall).max(0.0);
+    let lines = rows as f32 * tall + grown;
     (
         or(card.width, MENU_W),
         lines + gaps + or(card.pad_y, MENU_PAD) * 2.0,

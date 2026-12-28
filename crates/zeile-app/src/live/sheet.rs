@@ -38,6 +38,19 @@ enum Key {
     Rule(String, String, Prop),
 }
 
+impl Key {
+    /// Says it with `value` in the words of the command line.
+    fn words(&self, value: &str) -> String {
+        match self {
+            Self::Token(name) => format!("${name} {value}"),
+            Self::Rule(part, state, prop) if state.is_empty() => {
+                format!("{part} {}={value}", prop.id())
+            }
+            Self::Rule(part, state, prop) => format!("{part}:{state} {}={value}", prop.id()),
+        }
+    }
+}
+
 /// Every value of a sheet, the later one where two rules set the same.
 fn values(sheet: &StyleSheet) -> BTreeMap<Key, String> {
     let mut all = BTreeMap::new();
@@ -260,6 +273,46 @@ impl Controller {
                 ..Before::default()
             },
         });
+    }
+
+    /// The person takes something out of the `style` of `config.mr` in the inspector. It is
+    /// written the way Keep writes, so a file they wrote themselves stays as it is.
+    pub(super) fn unset_config_style(&mut self, patch: &StyleSheet) {
+        if self.live.paused {
+            let how = "Live changes are paused. Resume them to change config.mr.";
+            self.status(Severity::Info, how);
+            return;
+        }
+        let mut next = self.config.config().clone();
+        next.style.patch(patch);
+        let (before, after) = (values(&self.config.config().style), values(&next.style));
+        let gone: Vec<String> = before
+            .iter()
+            .filter(|(key, _)| !after.contains_key(key))
+            .map(|(key, value)| key.words(value))
+            .collect();
+        if gone.is_empty() {
+            self.status(Severity::Info, "config.mr does not set that");
+            return;
+        }
+        let gone = gone.join(", ");
+        if let Err(e) = self.config_style_can_be(&next.style) {
+            let why = format!("Something still uses it: {e}. Change that first.");
+            self.toast("warning", format!("{gone} stays in config.mr"), &why);
+            return;
+        }
+        if self.config_is_handwritten() {
+            let title = "Zeile does not edit a config.mr you wrote yourself";
+            self.toast_config_lines(title, &format!("Remove this from its `style`: {gone}"));
+            return;
+        }
+        if !self.commit_config(&next) {
+            return;
+        }
+        // What lies over it in a live session or by the person's hand stays.
+        self.note_config_sheet();
+        self.refresh_styles();
+        self.toast("success", "Removed from config.mr", &gone);
     }
 
     /// The person's own later choice wins here too: what they changed in the `style` of

@@ -9,7 +9,7 @@ use std::cell::Cell;
 
 use rune::{El, Picked};
 use zeile_core::Mode;
-use zeile_display::DisplayFace;
+use zeile_display::{DiagSeverity, DisplayFace, GutterMark};
 use zeile_protocol::{NodeKind, Part, PartState};
 
 thread_local! {
@@ -41,6 +41,30 @@ impl PartTag for El {
             Some(part) => self.data(PartMark { part, state }),
             None => self,
         }
+    }
+}
+
+/// The letters of a label that a part of their own colours, as byte ranges of the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LetterMark {
+    pub mark: PartMark,
+    pub ranges: Vec<(usize, usize)>,
+}
+
+pub(crate) trait LetterTag {
+    /// Tags the letters `ranges` of a label as `part` while the Style view is on.
+    fn letter_tag(self, part: Part, state: Option<PartState>, ranges: &[(usize, usize)]) -> Self;
+}
+
+impl LetterTag for El {
+    fn letter_tag(self, part: Part, state: Option<PartState>, ranges: &[(usize, usize)]) -> Self {
+        if ranges.is_empty() || !WANTED.get() {
+            return self;
+        }
+        self.data(LetterMark {
+            mark: PartMark { part, state },
+            ranges: ranges.to_vec(),
+        })
     }
 }
 
@@ -133,6 +157,26 @@ fn numbered(key: &str) -> Option<Part> {
     .into_iter()
     .find(|(start, _)| key.strip_prefix(start).is_some_and(numbers))
     .map(|(_, part)| part)
+}
+
+/// The part whose text colour a problem of this severity has.
+pub(crate) const fn severity_part(severity: DiagSeverity) -> Part {
+    match severity {
+        DiagSeverity::Error => Part::Error,
+        DiagSeverity::Warning => Part::Warning,
+        DiagSeverity::Info => Part::Info,
+        DiagSeverity::Hint => Part::Hint,
+    }
+}
+
+/// The part that colours the mark of a changed line.
+pub(crate) const fn change_part(mark: GutterMark) -> Option<Part> {
+    match mark {
+        GutterMark::None => None,
+        GutterMark::Added => Some(Part::DiffAdded),
+        GutterMark::Modified => Some(Part::DiffChanged),
+        GutterMark::Deleted => Some(Part::DiffRemoved),
+    }
 }
 
 /// The state of parts that look different in each mode.

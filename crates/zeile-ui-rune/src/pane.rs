@@ -204,6 +204,7 @@ fn tab(
     } else {
         el().size(close_sz, close_sz)
     };
+    let swells = look.swells();
     let mut e = row()
         .key(format!("tab-{}-{}", pane_id.0, buffer.0))
         .part_tag(Part::Tab, tab.active.then_some(PartState::Selected))
@@ -218,7 +219,11 @@ fn tab(
         .border_sides([0.0, 1.0, 0.0, 0.0], t.hairline)
         .wear(&look)
         .label(tab.title.clone())
-        .on_hover_change(move |s: &mut UiState, on: bool, _tx: &mut Tx| {
+        .on_hover_change(move |s: &mut UiState, on: bool, tx: &mut Tx| {
+            if swells {
+                let key = format!("tab-{}-{}", pane_id.0, buffer.0);
+                crate::swell::changed(s, &key, on, tx);
+            }
             if on {
                 s.hover_tab = Some((pane_id, buffer));
             } else if s.hover_tab == Some((pane_id, buffer)) {
@@ -1281,6 +1286,7 @@ fn code_row(
         let tone = t.severity_color(d.severity);
         r = r.child(
             row()
+                .part_tag(crate::parts::severity_part(d.severity), None)
                 .ml(18.0)
                 .mr(8.0)
                 .px(7.0)
@@ -1343,6 +1349,7 @@ fn gutter(
             .h((line_h - 6.0).max(2.0))
             .radius(1.5)
             .fill(t.gutter_color(spec.gutter).unwrap_or(Color::TRANSPARENT))
+            .part_tag(crate::parts::change_part(spec.gutter), None)
     };
     let num_size = gs.size.unwrap_or(m.font);
     let number = text(line_number(spec, relative, caret_line))
@@ -1373,11 +1380,14 @@ fn gutter(
     {
         crate::surface::gutter_mark(t, item, FOLD_W, line_h)
     } else if let Some(d) = spec.diagnostics.first() {
-        el().size(FOLD_W, line_h).center().child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(t.severity_color(d.severity)),
-        )
+        el().size(FOLD_W, line_h)
+            .center()
+            .part_tag(crate::parts::severity_part(d.severity), None)
+            .child(
+                el().size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(t.severity_color(d.severity)),
+            )
     } else {
         el().size(FOLD_W, line_h)
     };

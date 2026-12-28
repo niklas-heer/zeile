@@ -87,6 +87,8 @@ It makes no difference how the command was started: by a key, from the palette, 
 
 A paste may wait for the text from another app. If you edit the text meanwhile, your edit stays its own undo step. An `After` action then runs when the text arrives. It does not run if its plugin was changed, reloaded or switched off meanwhile, or if you pasted again.
 
+If a key of a plugin or a live session started the paste, `Ctrl+Alt+Escape` drops it. The text does not arrive, also after you bring the plugins back. A paste you started with your own key still arrives.
+
 Your action has 2 ms. If it fails or takes longer, Zeile drops what it changed and runs the built-in command, so a key press always does something. The same happens if one of its changes is not possible, such as an edit outside the text or a file that does not exist. Then Zeile makes none of them. After three failures within five seconds, Zeile switches the overrides of that plugin off and tells you. They come back when its code changes.
 
 ## Draw a popup
@@ -127,5 +129,7 @@ These commands, and the keys that run them, always do what Zeile says: save, und
 Nothing can step in when you press `Escape`. No plugin or live session can bind this key. If `Escape` runs a command that a plugin changed, you get the built-in command.
 
 `Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) suspends the keys, overrides, popups and styles of all plugins and live sessions. It works in every window and at any time. Press it again to bring them back.
+
+While plugins are off, nothing they show gets your keys. A plugin that fills the window moves beside your text, and its buffer is like any other text you can read. If a plugin stands in for a built-in tool, such as the file picker, the built-in one opens. The second press puts everything back.
 
 It also ends a [plugin mode](editing-layers.md), a [typing filter](workshop.md) and a half-typed key sequence. These do not come back with the second press. Start them again if you still want them.

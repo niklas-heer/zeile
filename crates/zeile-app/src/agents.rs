@@ -1029,6 +1029,7 @@ impl Controller {
             Some(KeyTrie::Leaf(KeyAction::Command(cmd)))
                 if cmd.is_host_command() || matches!(cmd, CommandId::Quit) =>
             {
+                self.others_key = self.ws.keymap().bound_by_others(self.ws.mode(), key);
                 self.run_command(cmd);
                 true
             }

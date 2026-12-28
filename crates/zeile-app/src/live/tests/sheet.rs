@@ -528,3 +528,82 @@ fn what_keep_leaves_out_names_colours_and_parts_too() {
     let look = w.c.changed_look();
     assert_eq!(look.as_deref(), Some("$accent, status, toolbar"));
 }
+
+fn unset(tokens: &[&str], rules: &[StyleRule]) -> LiveCmd {
+    LiveCmd::Unset(Box::new(StyleSheet {
+        tokens: tokens
+            .iter()
+            .map(|name| ((*name).to_owned(), String::new()))
+            .collect(),
+        rules: rules.to_vec(),
+    }))
+}
+
+#[test]
+fn the_person_takes_values_of_their_own_config_back() {
+    let mut w = Window::open("live-sheet-unset");
+    for (name, value) in [("quiet", "#808080"), ("accent", "#ff8800")] {
+        w.press(edit(StyleEdit::SetToken {
+            name: name.into(),
+            value: value.into(),
+        }));
+    }
+    for set in [
+        rule("status", "", "gap=4 height=30"),
+        rule("editor.caret", "insert", "width=3"),
+        rule("syntax.comment", "", "fg=$quiet"),
+    ] {
+        w.press(edit(StyleEdit::Set(set)));
+    }
+    w.press(keep_look());
+    assert_eq!(w.layers().len(), 1);
+    w.press(edit(StyleEdit::Set(rule("status", "", "height=50"))));
+
+    // One property. What the person has on screen over it stays.
+    let height = rule_from("status", "", [("height", "null".to_owned())]).unwrap();
+    w.press(unset(&[], &[height]));
+    w.frame();
+    let text = w.config_text();
+    assert!(text.contains("gap: 4") && !text.contains("height: 30"));
+    assert_eq!(w.top(), ["status height=50"]);
+    let toast = w.c.toasts().last().unwrap();
+    assert_eq!(toast.title, "Removed from config.mr");
+    assert_eq!(toast.detail, "status height=30");
+    // One rule.
+    w.press(unset(&[], &[rule("editor.caret", "insert", "")]));
+    assert!(!w.config_text().contains("editor.caret"));
+
+    // A colour goes when nothing uses it any more. One of the theme always can.
+    let before = w.config_text();
+    w.press(unset(&["quiet"], &[]));
+    assert_eq!(w.config_text(), before);
+    let toast = w.c.toasts().last().unwrap();
+    assert!(toast.detail.contains("syntax.comment"), "{}", toast.detail);
+    w.press(unset(&["accent"], &[rule("syntax.comment", "", "")]));
+    w.press(unset(&["quiet"], &[]));
+    let text = w.config_text();
+    assert!(!text.contains("quiet") && !text.contains("#ff8800"));
+    assert_eq!(
+        w.layers()[0],
+        (StyleOwner::Config, vec!["status gap=4".to_owned()])
+    );
+}
+
+#[test]
+fn values_of_a_handwritten_config_are_only_named() {
+    let mut w = Window::open("live-sheet-unset-hand");
+    let config = w.dir.join("config/config.mr");
+    let hand = "// mine\nimport editor\npub pure fn config() -> editor.EditorConfig {\n    \
+                editor.EditorConfig(style: editor.StyleSheet(rules: [\n        \
+                editor.StyleRule(part: \"status\", height: 30),\n    ]))\n}\n";
+    std::fs::write(&config, hand).unwrap();
+    w.c.config_file_changed();
+    w.frame();
+    assert_eq!(w.top(), ["status height=30"]);
+    w.press(unset(&[], &[rule("status", "", "")]));
+    assert_eq!(w.config_text(), hand);
+    assert_eq!(w.top(), ["status height=30"]);
+    let toast = w.c.toasts().last().unwrap();
+    assert!(toast.detail.contains("status height=30"));
+    assert_eq!(toast.action_cmd, "edit_config");
+}

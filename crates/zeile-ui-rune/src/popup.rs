@@ -17,7 +17,7 @@ use zeile_protocol::{
 use crate::chrome::{keycap, keycaps};
 use crate::host::{PickerRow, UiCommand};
 use crate::motion;
-use crate::parts::PartTag;
+use crate::parts::{LetterTag, PartTag};
 use crate::state::UiState;
 use crate::style::{Dress, paint};
 use crate::theme::Theme;
@@ -51,12 +51,18 @@ impl Popup for El {
         {
             return self;
         }
+        // The chosen row looks the same under the pointer.
+        let (this, rest) = if selected {
+            (self, *rest)
+        } else {
+            crate::swell::swollen(self, rest, hover)
+        };
         // A height is the least a row takes: larger text and borders make it grow.
         let free = PartStyle {
             height: None,
-            ..*rest
+            ..rest
         };
-        let mut row = self.dress(&free);
+        let mut row = this.dress(&free);
         if let Some(height) = rest.height {
             row = row.min_h(f32::from(height));
         }
@@ -64,7 +70,6 @@ impl Popup for El {
             row = row.border_layout();
         }
         if selected {
-            // The chosen row looks the same under the pointer.
             if let Some(bg) = rest.bg {
                 row = row.hover_fill(paint(bg));
             }
@@ -75,7 +80,7 @@ impl Popup for El {
             row = row.press_fill(paint(bg));
         }
         if let Some(border) = changed(base.border, pressed.border) {
-            row = room_for_border(row, rest, pressed).press_border(paint(border));
+            row = room_for_border(row, &rest, pressed).press_border(paint(border));
         }
         if let Some(fg) = changed(base.fg, pressed.fg) {
             row = row.press_color(paint(fg));
@@ -223,7 +228,10 @@ impl Ink {
         );
         let whole =
             (*style != PartStyle::PLAIN).then(|| face(Span::new(0, content.len()), style, color));
-        let e = text(content).font(self.scaled(font)).color(color);
+        let e = text(content)
+            .font(self.scaled(font))
+            .color(color)
+            .part_tag(Part::PopupDetail, selected.then_some(PartState::Selected));
         match whole {
             Some(span) => e.spans(vec![span]),
             None => e,
@@ -238,13 +246,21 @@ pub(crate) fn row_ink(t: &Theme, selected: bool) -> Option<Color> {
     row.bg.and(row.fg).map(paint)
 }
 
-/// The letters `ranges` of `label` in a palette row that match what was typed: `popup.match`.
-pub(crate) fn match_spans(
+/// `label` with the letters that match what was typed: `popup.match`.
+pub(crate) fn matched(
+    e: El,
     t: &Theme,
     label: &str,
     ranges: &[(usize, usize)],
     selected: bool,
-) -> Vec<Span> {
+) -> El {
+    let state = selected.then_some(PartState::Selected);
+    e.spans(match_spans(t, label, ranges, selected))
+        .letter_tag(Part::PopupMatch, state, ranges)
+}
+
+/// The letters `ranges` of `label` in a palette row that match what was typed: `popup.match`.
+fn match_spans(t: &Theme, label: &str, ranges: &[(usize, usize)], selected: bool) -> Vec<Span> {
     let style = t.part_when(Part::PopupMatch, PartState::Selected, selected);
     let ink = row_ink(t, selected).unwrap_or(t.accent);
     ranges

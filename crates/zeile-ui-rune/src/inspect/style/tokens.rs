@@ -8,9 +8,11 @@ use rune::{El, Tx, col, row, text};
 use zeile_protocol::{Rgba, StyleSheet, THEME_BASE_TOKENS, THEME_TOKENS, TokenTable};
 
 use super::{
-    FIELD, Slot, change, clear_button, color_editor, colours, keep_and_undo, list, owner_words,
-    paused, paused_note, small, source_line, swatch, take_back, toggle_editor,
+    FIELD, Gone, Slot, change, clear_button, color_editor, colours, keep_and_undo, list,
+    owner_words, paused, paused_note, remove_link, small, source_line, swatch, take_back,
+    toggle_editor,
 };
+use crate::host::StyleOwner;
 use crate::state::UiState;
 use crate::theme::Theme;
 
@@ -167,6 +169,12 @@ fn sources(s: &UiState, name: &str) -> Vec<(String, String)> {
     found
 }
 
+/// Whether `config.mr` gives the colour `name` a value.
+fn in_config(s: &UiState, name: &str) -> bool {
+    let mut layers = s.host.style().layers.iter();
+    layers.any(|l| l.owner == StyleOwner::Config && l.sheet.tokens.contains_key(name))
+}
+
 /// The page with every named colour.
 pub(super) fn page(s: &UiState, t: &Theme) -> Vec<El> {
     let rows = rows(s);
@@ -236,6 +244,17 @@ pub(super) fn page(s: &UiState, t: &Theme) -> Vec<El> {
             .child(line)
             .children(covered)
             .children(open.then(|| color_editor(s, t, &slot, color).px(7.0).pb(8.0)))
+            .children((open && in_config(s, name) && !locked).then(|| {
+                let gone = StyleSheet {
+                    tokens: [(name.to_string(), String::new())].into(),
+                    ..StyleSheet::default()
+                };
+                let label = "Remove from config.mr";
+                row()
+                    .px(3.0)
+                    .pb(8.0)
+                    .child(remove_link(t, &format!("${name}"), label, Gone(gone)))
+            }))
     });
     let hint = if rows.is_empty() {
         "No colour has that name or value."

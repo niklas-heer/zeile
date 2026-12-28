@@ -36,6 +36,8 @@ Keyboard stepping moves between whole regions: an open picker, the toolbar, each
 
 Press `S` in inspect mode, or click **Style** in the hint at the bottom. Now a click opens a card for the part under the pointer: the status line, a tab, the caret, a keyword in the text.
 
+You can also point at parts that are only text or a mark on it: a word of your code in its syntax colour, the selection, a bracket pair, an underlined error and its message, a line number, the mark of a changed line. In a popup these are the letters that match what you typed, and the quiet text beside a row. If several parts lie on one letter, the card opens for the one in front. Click a name at the top of the card for the others.
+
 The card lists everything you can change about that part. Under each value stands where it comes from: the theme, `config.mr`, a plugin, a live session, or you. Values that it covers are crossed out. "Built in" means that nobody changed it.
 
 - Click one of the names at the top to go from a part to the one around it, for example from the mode name to the whole status line.
@@ -44,12 +46,13 @@ The card lists everything you can change about that part. Under each value stand
 - Click a colour to type one (`#ff8800`, `$accent`, `$accent/40`), to take a named one, or to mix one with the sliders for hue, saturation, lightness and opacity. The arrow keys move a slider too.
 - Some parts start from another part. A completion row starts from `popup.row`, for example. Click the name after "starts from" to change all of them at once.
 - The `x` beside a value takes back what you set.
+- **Remove** beside `config.mr` takes that value out of your config. **Remove this rule from config.mr** takes out everything your config says about the part in this state.
 
 You see each change at once. While you drag or type it is a preview, and `Escape` takes it back. When you let go or press `Enter`, it becomes one change that you can undo. `Escape` always goes back one step: from the preview to the open colour, the list, the card and out of inspect mode.
 
 ### Find a part by name
 
-You cannot click a closed popup, or a row that the pointer has already left. Press `/`, or click **All parts**, and type a name or a word that describes the part.
+You cannot click a closed popup, a row that the pointer has already left, or a colour that is not in the window right now, such as `syntax.macro` in a file without macros. Press `/`, or click **All parts**, and type a name or a word that describes the part.
 
 - `Down`, `Up`, `Page Down` and `Page Up` move through the list. `Enter` or a click opens the card for that part.
 - Type a colon to find a state. `button:` lists all states of a button, and `button:h` finds `button:hover`.
@@ -65,6 +68,11 @@ The theme and most rules use colours by name, such as `$accent`. Press `C`, or c
 - Each row says who set the colour: the theme, `config.mr`, a plugin, a live session, or you. "Derived" means that Zeile works it out from the other colours of the theme. Values that are covered are crossed out.
 - To make a colour of your own, type a new name and choose **New colour**. You can then use it in every part.
 - The `x` takes back what you set.
+- If `config.mr` sets the colour, click it and choose **Remove from config.mr** to take it out. Zeile refuses while something still uses a colour you named yourself.
+
+### Remove something from config.mr
+
+The **Remove** buttons change the file at once, and **Undo** does not bring the value back. A message names what was removed, so that you can set it again. If you write `config.mr` by hand, Zeile leaves it alone and says what to delete.
 
 ### Keep or take back your changes
 

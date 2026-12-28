@@ -155,7 +155,7 @@ pub(crate) fn is_way_out(ev: &KeyEvent) -> bool {
 /// The way out. It comes before every other key handler of every window, whatever is open
 /// and whether or not there are live sessions. The second press brings everything back, so a
 /// key that is held counts once.
-pub(crate) fn way_out(s: &mut UiState, ev: &KeyEvent, tx: &Tx) -> bool {
+pub(crate) fn way_out(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !is_way_out(ev) {
         return false;
     }
@@ -163,6 +163,11 @@ pub(crate) fn way_out(s: &mut UiState, ev: &KeyEvent, tx: &Tx) -> bool {
         s.live.card = None;
         grant::refuse(s);
         ask::stop_pointing(s);
+        // The next key is for the editor, also when a field of a plugin had the keyboard.
+        s.surface_menu = None;
+        if crate::plugin_has_focus(s, tx) {
+            tx.blur();
+        }
         s.host.command(UiCommand::PauseOverrides);
     }
     true

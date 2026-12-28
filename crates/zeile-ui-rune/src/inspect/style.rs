@@ -23,7 +23,8 @@ use rune::{
 };
 use zeile_core::PaneId;
 use zeile_protocol::{
-    Part, PartState, PartStyle, Prop, Rgba, Shape, StyleRule, THEME_TOKENS, rule_literal,
+    Part, PartState, PartStyle, Prop, Rgba, Shape, StyleRule, StyleSheet, THEME_TOKENS,
+    rule_literal,
 };
 
 use super::Hit;
@@ -31,7 +32,7 @@ use crate::host::{StyleLayer, StyleOwner, UiCommand};
 use crate::icons;
 use crate::live::{LiveCmd, StyleEdit, pressable};
 use crate::motion;
-use crate::parts::{PartMark, Spot, face_part, part_of_key, spots};
+use crate::parts::{LetterMark, PartMark, Spot, part_of_key, spots};
 use crate::state::UiState;
 use crate::style::{Colours, paint};
 use crate::theme::{Theme, from_hsl, to_hsl};
@@ -227,15 +228,18 @@ pub(super) fn point(x: f32, y: f32, choose: bool, tx: &mut Tx) {
     tx.elements_at(x, y, move |s: &mut UiState, stack, tx: &mut Tx| {
         let (found, row) = parts_at(&stack);
         let Some((pane, char_w)) = row.map(|pane| (pane, s.metrics().char_w)) else {
-            return settle(s, found, choose);
+            return match letters_at(&stack) {
+                Some((within, letters)) => letter(x, y, within, letters, found, choose, tx),
+                None => settle(s, found, choose),
+            };
         };
         // The letter under the pointer, not the gap nearest to it.
         let x = x - char_w / 2.0;
         let within = crate::pane::scroll_key(pane);
         tx.text_at_in(within, x, y, false, move |s: &mut UiState, hit, _| {
             let mut found = found;
-            let faced = hit.and_then(|hit| crate::pointer::face_at(s, pane, &hit));
-            if let Some(face) = faced {
+            let letter = hit.and_then(|hit| crate::pointer::parts_of_letter(s, pane, &hit));
+            if let Some(letter) = letter {
                 let rich = !s.pane_meta(pane).fixed_height;
                 let base = if rich { Part::Prose } else { Part::Text };
                 // The caret and the guides lie in the text and stay in front of it.
@@ -244,20 +248,64 @@ pub(super) fn point(x: f32, y: f32, choose: bool, tx: &mut Tx) {
                     .position(|spot| !in_text(spot.mark.part))
                     .unwrap_or(found.len());
                 let rect = found.get(at).map_or([0.0; 4], |spot| spot.rect);
-                for part in [Some(base), face_part(face)].into_iter().flatten() {
-                    found.insert(
-                        at,
-                        Spot {
-                            mark: PartMark { part, state: None },
-                            key: None,
-                            rect,
-                        },
-                    );
+                let base = PartMark {
+                    part: base,
+                    state: None,
+                };
+                for mark in std::iter::once(base).chain(letter) {
+                    let key = None;
+                    found.insert(at, Spot { mark, key, rect });
                 }
             }
             settle(s, found, choose);
         });
     });
+}
+
+/// The topmost label with letters of a part of their own, and the key of what holds it.
+fn letters_at(stack: &[Picked]) -> Option<(String, LetterMark)> {
+    let shown = || stack.iter().filter(|p| !super::own(p));
+    let top = shown().next()?;
+    let letters = top.data::<LetterMark>()?;
+    let holds = |p: &&Picked| super::within(top.path(), p.path());
+    let key = shown().filter(holds).find_map(Picked::key)?;
+    Some((key.to_owned(), letters.clone()))
+}
+
+/// Adds the part of the letter at a point of the label in `within`, if it has one.
+fn letter(
+    x: f32,
+    y: f32,
+    within: String,
+    letters: LetterMark,
+    mut found: Vec<Spot>,
+    choose: bool,
+    tx: &mut Tx,
+) {
+    // About half a letter of a list, so the letter under the pointer is found and not the gap
+    // nearest to it.
+    const HALF: f32 = 3.0;
+    tx.text_at_in(
+        within,
+        x - HALF,
+        y,
+        false,
+        move |s: &mut UiState, hit, _| {
+            let hit = hit.filter(|hit| {
+                let on = |&(start, end): &(usize, usize)| (start..end).contains(&hit.offset());
+                letters.ranges.iter().any(on)
+            });
+            if let Some(hit) = hit {
+                let spot = Spot {
+                    mark: letters.mark,
+                    key: None,
+                    rect: hit.rect(),
+                };
+                found.insert(0, spot);
+            }
+            settle(s, found, choose);
+        },
+    );
 }
 
 /// Parts drawn between the letters rather than around them.
@@ -865,6 +913,20 @@ fn values(s: &UiState, t: &Theme, pinned: &Pinned, rect: Option<[f32; 4]>) -> Ve
     content.extend((!seen).then(|| sample::draw(s, t, part, pinned.state)));
     content.extend(locked.then(|| paused_note(t)));
     content.push(values);
+    let at = (part, pinned.state);
+    let named = pinned.state.map_or("", PartState::id);
+    let set = layers
+        .iter()
+        .filter(|l| l.owner == StyleOwner::Config)
+        .flat_map(|l| &l.sheet.rules)
+        .any(|r| r.part == part.id() && r.state == named);
+    content.extend((set && !locked).then(|| {
+        let label = "Remove this rule from config.mr";
+        row()
+            .w_full()
+            .shrink_by(0.0)
+            .child(remove_link(t, "rule", label, empty_rule(at).into()))
+    }));
     content.push(actions(s, t, &own, locked));
     content
 }
@@ -1067,15 +1129,30 @@ fn property(s: &UiState, t: &Theme, p: &Property) -> El {
         } else {
             el().size(18.0, 18.0).shrink_by(0.0)
         });
+    // Several rules for the same place go together, so one button is enough.
+    let mut offered = p.locked;
     let sources = p.sources.iter().enumerate().map(|(i, source)| {
         let owner = &s.host.style().layers[source.layer].owner;
         let from = from_words(s, owner, source, p.at);
-        if i == 0 {
-            source_line(t, format!("inspect-style-from-{id}"), None, &from).pl(96.0)
+        let line = if i == 0 {
+            source_line(t, format!("inspect-style-from-{id}"), None, &from)
         } else {
             let key = format!("inspect-style-over-{id}-{}", i - 1);
-            source_line(t, key, Some(&source.value), &from).pl(96.0)
+            source_line(t, key, Some(&source.value), &from)
+        };
+        let here = *owner == StyleOwner::Config && (source.part, source.state) == p.at;
+        if !here || std::mem::replace(&mut offered, true) {
+            return line.pl(96.0);
         }
+        let mut rule = empty_rule(p.at);
+        rule.clear.push(id.to_owned());
+        row()
+            .w_full()
+            .pl(96.0)
+            .gap(6.0)
+            .center_y()
+            .child(line.min_w(0.0))
+            .child(remove_link(t, id, "Remove", rule.into()))
     });
     let slot = Slot::Prop(prop);
     let open = s.inspect.style.open.borrow().as_ref() == Some(&slot);
@@ -1105,6 +1182,53 @@ fn clear_button(t: &Theme, id: &str, slot: Slot) -> El {
             fill_field(s);
         })
         .child(icons::glyph("x", 10.0, t.muted))
+}
+
+fn empty_rule((part, state): (Part, Option<PartState>)) -> StyleRule {
+    StyleRule {
+        part: part.id().to_owned(),
+        state: state.map_or("", PartState::id).to_owned(),
+        ..StyleRule::default()
+    }
+}
+
+/// What a button takes out of `config.mr`.
+struct Gone(StyleSheet);
+
+impl From<StyleRule> for Gone {
+    fn from(rule: StyleRule) -> Self {
+        Self(StyleSheet {
+            rules: vec![rule],
+            ..StyleSheet::default()
+        })
+    }
+}
+
+/// Takes `gone` out of the person's `config.mr`. Unlike the `x` beside a value it is about
+/// the file, so it says so in words.
+fn remove_link(t: &Theme, id: &str, label: &'static str, Gone(gone): Gone) -> El {
+    let help = "Take this out of your config.mr. The file changes at once.";
+    pressable(el().key(format!("inspect-style-unset-{id}")), t)
+        .h(15.0)
+        .px(4.0)
+        .radius(4.0)
+        .center()
+        .shrink_by(0.0)
+        .hover_fill(t.raised)
+        .label(format!("Remove {id} from config.mr"))
+        .help(help)
+        .on_press(move |s: &mut UiState| {
+            take_back(s);
+            let gone = Box::new(gone.clone());
+            s.host.command(UiCommand::Live(LiveCmd::Unset(gone)));
+            fill_field(s);
+        })
+        .child(
+            text(label)
+                .font(small(10.5, 600.0))
+                .color(t.accent)
+                .nowrap(),
+        )
 }
 
 /// Who a value is from, or a `covered` value, struck through, with who it is from.
@@ -1651,12 +1775,7 @@ fn actions(s: &UiState, t: &Theme, own: &StyleRule, locked: bool) -> El {
             |s, _| {
                 take_back(s);
                 if let Some((part, state)) = chosen(s) {
-                    let none = StyleRule {
-                        part: part.id().to_owned(),
-                        state: state.map_or("", PartState::id).to_owned(),
-                        ..StyleRule::default()
-                    };
-                    send(s, StyleEdit::Set(none));
+                    send(s, StyleEdit::Set(empty_rule((part, state))));
                     fill_field(s);
                 }
             },

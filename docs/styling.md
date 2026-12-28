@@ -64,6 +64,21 @@ If you name a part, a state or a property that does not exist, Zeile refuses the
 - Bars, headers and rows of buttons grow with what they hold. If the buttons no longer fit side by side, they use more lines.
 - The columns of key hints grow with their text. Set `width` on `which_key.row` if you want them wider or narrower.
 
+### Sizes under the pointer
+
+A `hover` rule can make a button, a tab, a row or a text field larger while the pointer is on it:
+
+```morrow
+editor.StyleRule(part: "button", state: "hover", height: 34, pad_x: 14)
+```
+
+- You can set `height`, `width`, `pad_x`, `gap` and `border_width`, as far as the part has them. `size`, `weight` and `italic` stay as they are at rest, so the text does not move under the pointer.
+- A part only grows. A smaller value than at rest changes nothing, because the part would slip away from the pointer.
+- The toolbar, the tab strip and the status line keep room for the larger size all the time, so the text below them never jumps. In a panel or a list, what comes after the part moves.
+- If a button grows so much that it has to move to the next line, away from the pointer, it goes back and stays small until you point at it again.
+- The chosen row of a list, the rows in a long list of Agent Studio and the line between two splits keep their size.
+- A `pressed` rule changes colours, the border colour and the radius. A size in it does nothing, so your click always lands on what you pressed.
+
 ## Colours
 
 Write a colour as `#RRGGBB`, or `#RRGGBBAA` with its opacity. `$accent` is a colour of the active theme, and `$accent/40` is the same colour at 40 % opacity. Rules with `$` names fit any theme.
@@ -73,7 +88,7 @@ Under `tokens` you can do two things:
 - Give a theme colour another value. `"accent": "#ff8800"` recolours everything that uses the accent.
 - Name a colour of your own and use it in several rules.
 
-You can do both in the inspector as well. **Keep** writes the colours to `tokens` in `config.mr`.
+You can do both in the inspector as well. **Keep** writes the colours to `tokens` in `config.mr`. The inspector can also [remove](inspect.md#remove-something-from-configmr) a colour, a rule or one property from there.
 
 ## Which rule wins
 

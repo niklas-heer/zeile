@@ -592,3 +592,18 @@ fn a_panel_that_moves_keeps_the_keyboard() {
         before = now;
     }
 }
+
+#[test]
+fn the_way_out_takes_the_keyboard_from_a_control_of_a_plugin() {
+    let mut rt = runtime(SidebarSide::Right);
+    press(&mut rt, Key::Function(6));
+    assert!(focused(&rt).is_some());
+    let all = Mods {
+        ctrl: true,
+        alt: true,
+        ..Mods::default()
+    };
+    key(&mut rt, Key::Escape, all);
+    settle(&mut rt);
+    assert_eq!(focused(&rt), None);
+}

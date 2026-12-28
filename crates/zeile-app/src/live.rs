@@ -1773,7 +1773,7 @@ impl Controller {
     pub(crate) fn live_command(&mut self, cmd: LiveCmd) {
         // What the person restyles themselves needs no live session.
         let own = match &cmd {
-            LiveCmd::Style(_) => true,
+            LiveCmd::Style(_) | LiveCmd::Unset(_) => true,
             LiveCmd::Keep { module } => module.as_deref() == Some(""),
             _ => false,
         };
@@ -1808,6 +1808,7 @@ impl Controller {
             LiveCmd::Resume if self.suspended() => self.end_suspension(true),
             LiveCmd::Resume => self.resume_live(),
             LiveCmd::Style(edit) => self.edit_style(*edit),
+            LiveCmd::Unset(patch) => self.unset_config_style(&patch),
             LiveCmd::Review { module } => self.review_permission(&module),
             LiveCmd::EnterPrompt => self.enter_prompt(),
             LiveCmd::PutAside => self.put_prompt_aside(),

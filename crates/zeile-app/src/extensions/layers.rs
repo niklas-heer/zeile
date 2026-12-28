@@ -409,6 +409,12 @@ impl Controller {
         self.suspension.is_some()
     }
 
+    /// Whether what `plugin` shows gets no keys, because the person switched plugins off.
+    /// Zeile's own panels go on.
+    pub(crate) fn takes_no_keys(&self, plugin: &str) -> bool {
+        self.suspended() && self.plugins.plugin(plugin).is_some_and(|p| !p.builtin)
+    }
+
     /// `Ctrl+Alt+Escape`: off with everything others changed, and back again.
     pub(crate) fn toggle_suspension(&mut self) {
         if let Some(suspension) = self.suspension {
@@ -420,10 +426,12 @@ impl Controller {
         // Whatever is open may be drawn or filled by one of them.
         self.close_overlay();
         self.drop_plugin_typing();
+        self.stopped_pastes = self.pastes;
         if paused_live {
             self.pause_live();
         }
         self.settle_layers();
+        self.show_panel_again();
         self.settle_suspension(
             SUSPENDED,
             &format!(
@@ -441,6 +449,7 @@ impl Controller {
             self.resume_live();
         }
         self.settle_layers();
+        self.show_panel_again();
         self.settle_suspension(RESUMED, &format!("{WAY_OUT} switches them off again."));
     }
 
