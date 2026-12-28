@@ -125,6 +125,9 @@ fn toast_card(t: &Theme, i: usize, toast: &UiToast) -> El {
 
 /// A readable button label for a toast's command: `open_wrapped` -> `Open wrapped`.
 fn action_label(cmd: &str) -> String {
+    if cmd == "live keep look" {
+        return "Keep the look".to_owned();
+    }
     let last = cmd.rsplit([':', '.']).next().unwrap_or(cmd);
     let words = last.replace(['_', '-'], " ");
     let mut chars = words.trim().chars();
@@ -140,6 +143,7 @@ mod tests {
     fn action_labels_read_as_words() {
         assert_eq!(super::action_label("open_wrapped"), "Open wrapped");
         assert_eq!(super::action_label("editor:reload-config"), "Reload config");
+        assert_eq!(super::action_label("live keep look"), "Keep the look");
         assert_eq!(super::action_label(""), "Open");
     }
 }

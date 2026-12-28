@@ -551,6 +551,26 @@ impl Controller {
         }
     }
 
+    /// Which parts of the look sessions changed, such as `sidebar width`, for a sentence.
+    pub(super) fn changed_look(&self) -> Option<String> {
+        let style = self.live_style();
+        let mut names = style.keys().map(|id| {
+            let name = id.rsplit('.').next().unwrap_or(id);
+            name.replace('_', " ")
+        });
+        let first: Vec<String> = names.by_ref().take(3).collect();
+        let more = names.count();
+        if first.is_empty() {
+            return None;
+        }
+        let first = first.join(", ");
+        Some(if more == 0 {
+            first
+        } else {
+            format!("{first} and {more} more")
+        })
+    }
+
     /// Writes the overrides into the person's config, because the person said so. One they
     /// wrote themselves stays as it is, and they learn what to add.
     pub(super) fn keep_live_style(&mut self) {

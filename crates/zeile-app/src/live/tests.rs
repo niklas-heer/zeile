@@ -2126,6 +2126,41 @@ fn keep_asks_for_permissions_and_a_no_leaves_no_file() {
 }
 
 #[test]
+fn keep_says_what_it_leaves_out_and_offers_to_keep_the_look() {
+    let mut w = Window::open("live-keep-both");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("Wide", 1), None, LivePlace::Right),
+    );
+    w.style(&mut agent, json!({"layout.sidebar_width": 560}))
+        .unwrap();
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    let ask = w.c.capability_prompt().unwrap().ask.clone().unwrap();
+    assert!(
+        ask.detail.contains("new look (sidebar width)"),
+        "{}",
+        ask.detail
+    );
+    w.say_yes();
+    w.frame();
+    assert!(w.docked("tally"));
+    assert_ne!(w.c.config.config().layout.sidebar_width, 560);
+    let told = w.c.toasts().last().unwrap().clone();
+    assert_eq!(told.detail, "You kept tally, but not the sidebar width.");
+    w.c.toast_action(&told.action_cmd);
+    assert_eq!(w.c.config.config().layout.sidebar_width, 560);
+    assert!(w.ui().changes.is_empty());
+    assert_eq!(w.c.toasts().last().unwrap().title, "Kept the look");
+    let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
+    assert!(
+        config.contains("560") && config.contains("tally"),
+        "{config}"
+    );
+}
+
+#[test]
 fn keep_writes_a_style_and_respects_a_handwritten_config() {
     let mut w = Window::open("live-keep-style");
     let mut agent = w.granted("Agent", LiveScope::Interface);
