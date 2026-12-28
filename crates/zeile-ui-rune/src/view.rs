@@ -271,7 +271,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     {
         root = root.child(menu);
     }
-    let lift = crate::live::toast_lift(s, cx, crate::toast::width(&t) + 16.0);
+    let lift = crate::live::toast_lift(s, cx, crate::toast::width(s, &t) + 16.0);
     let news = crate::live::news(s, &t, cx, &chrome.layout);
     if let Some(toasts) = toast_stack(s, &t, lift, news) {
         root = root.child(toasts);

@@ -463,11 +463,9 @@ fn act(s: &mut UiState, scope: String, action: Action) {
         ("context_menu", None) => s.surface_menu = None,
         ("toasts", Some(_)) => {
             let toast = s.host.toasts().get(first);
-            if let Some(cmd) = toast
-                .map(|n| n.action_cmd.clone())
-                .filter(|c| !c.is_empty())
-            {
-                s.host.command(UiCommand::ToastAction(cmd));
+            if toast.is_some_and(|n| !n.action_cmd.is_empty()) {
+                let id = s.host.toast_button(first).id;
+                s.host.command(UiCommand::ToastAction(id));
             }
         }
         ("toasts", None) => s.host.command(UiCommand::DismissToast(first)),

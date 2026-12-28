@@ -287,7 +287,11 @@ fn every_way_to_run_a_command_is_advised_once() {
     check(&mut e, "a button");
     e.c.command(UiCommand::RunCommand(CommandId::ToggleZenMode));
     check(&mut e, "a menu");
-    e.c.command(UiCommand::ToastAction("toggle_zen_mode".into()));
+    e.c.push_toast(zeile_protocol::UiToast {
+        action_cmd: "toggle_zen_mode".into(),
+        ..Default::default()
+    });
+    crate::tests::press_last_toast(&mut e.c);
     check(&mut e, "a toast");
     e.c.open_command_palette();
     e.keys("toggle zen");

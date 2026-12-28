@@ -1372,6 +1372,27 @@ impl CommandId {
         )
     }
 
+    /// Whether this throws away work that is saved nowhere, and asks nothing first.
+    #[must_use]
+    pub const fn can_lose_work(&self) -> bool {
+        matches!(self, Self::CloseBufferForce)
+    }
+
+    /// Whether this works on the text in front, so that it does something else once another
+    /// text is there.
+    #[must_use]
+    pub fn is_about_text(&self) -> bool {
+        self.category() == "Editing"
+            || matches!(
+                self,
+                Self::Save
+                    | Self::CloseBuffer
+                    | Self::CloseBufferForce
+                    | Self::FormatBuffer
+                    | Self::RenameSymbol
+            )
+    }
+
     /// The command-palette group: `"Navigation"`, `"Editing"`, `"Search"`,
     /// `"View"`, `"Window"`, `"LSP"`, `"Theme"`, `"Keymap"`, `"Plugin"`,
     /// `"Debug"`, or `"File"`.

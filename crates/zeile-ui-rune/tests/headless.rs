@@ -1255,7 +1255,7 @@ fn toasts_stack_bottom_right_and_dismiss() {
     rt.click("toast-1-action");
     rt.frame(1.0 / 60.0);
     assert!(
-        host_cmds(&rt).contains(&UiCommand::ToastAction("plugin.git_status".into())),
+        host_cmds(&rt).contains(&UiCommand::ToastAction(1)),
         "{:?}",
         host_cmds(&rt)
     );

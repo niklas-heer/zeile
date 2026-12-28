@@ -128,7 +128,7 @@ fn toast() -> UiToast {
         severity: "info".into(),
         title: "Saved".into(),
         detail: "all of it".into(),
-        action_cmd: "open_it".into(),
+        action_cmd: "open_settings".into(),
     }
 }
 
@@ -254,8 +254,64 @@ fn a_pick_in_the_menu_and_on_a_notice_runs_their_action() {
     let mut rt = drawn_by_plugin("toasts");
     rt.click("@popup:0:toasts:row0");
     rt.click("toast-0-close");
-    let run = UiCommand::ToastAction("open_it".into());
+    let run = UiCommand::ToastAction(0);
     assert_eq!(host(&rt).commands(), [run, UiCommand::DismissToast(0)]);
+}
+
+/// A notice whose button can lose work, as the editor sends it.
+fn discard_toast() -> UiToast {
+    UiToast {
+        severity: "warning".into(),
+        title: "notes.md has unsaved changes".into(),
+        detail: "Save it first, or close it and lose them.".into(),
+        action_cmd: "close_buffer_force".into(),
+    }
+}
+
+/// Neither a plugin nor a style has a say in a notice whose button can lose work.
+#[test]
+fn a_notice_that_can_lose_work_is_always_the_editors() {
+    let card = |host: &mut SimpleHost| {
+        host.set_toasts(vec![discard_toast(), toast()]);
+    };
+    let mut plain = editor();
+    card(&mut plain);
+    let plain = runtime(plain);
+    let mut host = editor();
+    host.set_popup("toasts", Box::new(draw));
+    let hide = |part: &str| StyleRule {
+        fg: "#00000000".into(),
+        bg: "#ff0000".into(),
+        width: 40,
+        size: 8,
+        ..rule(part, "")
+    };
+    styled(
+        &mut host,
+        vec![hide("toast"), hide("popup"), hide("popup.detail")],
+    );
+    card(&mut host);
+    let rt = runtime(host);
+    assert!(shows(&rt, "drawn toasts"), "the other one is the plugin's");
+    let asked = host_data(&rt, "toasts");
+    assert!(asked.iter().all(|d| d.title == "Saved"), "{asked:?}");
+    for said in [discard_toast().title, discard_toast().detail] {
+        let (now, before) = (text(&rt, &said), text(&plain, &said));
+        assert_eq!(now.text_color, before.text_color, "{said}");
+        assert_eq!(now.rect[2..], before.rect[2..], "{said}");
+    }
+    let (now, before) = (el(&rt, "toast-0"), el(&plain, "toast-0"));
+    assert_eq!(now.rect[2..], before.rect[2..]);
+    assert!(close(now.fill, before.fill));
+    let button = el(&rt, "toast-0-action").rect;
+    assert!(button[0] >= 0.0 && button[0] + button[2] <= SIZE.0);
+}
+
+/// What plugins were asked to draw for `surface`.
+fn host_data(rt: &Runtime<UiState>, surface: &str) -> Vec<PopupData> {
+    let mut all = host(rt).popup_data();
+    all.retain(|d| d.surface == surface);
+    all
 }
 
 #[test]
