@@ -402,15 +402,15 @@ pub(crate) fn document(
 /// Keeps the chosen row in sight. A plugin's rows may be taller than the native ones, so the
 /// page can be longer than the card.
 pub(crate) fn follow_row(s: &mut UiState, tx: &mut Tx) {
-    // The frame after this poll draws the row, so look once more when it has. That second look
-    // asks for no third one, and a still window stays still.
-    s.popup_look = !s.popup_look
-        && s.host.overlay().is_some()
-        && ["completion", "command_palette"]
-            .iter()
-            .any(|surface| s.host.draws_popup(surface));
-    if s.popup_look {
-        tx.wake_after(std::time::Duration::ZERO);
+    // The frame after this poll draws the row, so look once more when it has. Only a change
+    // asks for that, and a still window stays still.
+    let version = s.host.version();
+    if s.popup_look != version {
+        s.popup_look = version;
+        let drawn = |surface: &&str| s.host.draws_popup(surface);
+        if s.host.overlay().is_some() && ["completion", "command_palette"].iter().any(drawn) {
+            tx.wake_after(std::time::Duration::ZERO);
+        }
     }
     let row = s.popup_row.borrow();
     if *row != s.followed_popup_row {

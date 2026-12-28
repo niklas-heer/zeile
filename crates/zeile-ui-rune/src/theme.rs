@@ -1553,6 +1553,21 @@ impl Theme {
         }
     }
 
+    /// Puts `color` behind everything in a pane. A rule for the text area itself stays on top.
+    pub(crate) fn set_canvas(&mut self, color: Color) {
+        self.bg = color;
+        if self.part_in(Part::Editor, PartState::Focused).bg.is_none() {
+            self.editor_bg_focused = color;
+        }
+        if self.part_in(Part::Editor, PartState::Inactive).bg.is_none() {
+            self.editor_bg_inactive = color;
+            let line = self.part_in(Part::CurrentLine, PartState::Inactive);
+            if line.bg.is_none() {
+                self.current_line_styles[0].bg = color;
+            }
+        }
+    }
+
     /// Base code foreground for a focused or inactive pane.
     #[inline]
     pub(crate) const fn editor_fg(&self, focused: bool) -> Color {

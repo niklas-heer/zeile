@@ -286,6 +286,25 @@ fn the_chosen_row_stays_in_sight_when_rows_are_tall() {
 }
 
 #[test]
+fn every_one_of_several_quick_keys_asks_for_a_look_at_the_new_row() {
+    let mut host = editor();
+    host.set_popup("completion", Box::new(draw));
+    host.set_overlay(Some(completion(40, 26)));
+    let mut rt = runtime(host);
+    let soon = |rt: &Runtime<UiState>| {
+        let wake = rt.next_wake();
+        wake.is_some_and(|at| at < std::time::Duration::from_millis(5))
+    };
+    assert!(!soon(&rt), "a still window stays still");
+    for selected in [30, 35, 39] {
+        let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+        host.set_overlay(Some(completion(40, selected)));
+        rt.frame(1.0 / 60.0);
+        assert!(soon(&rt), "row {selected}");
+    }
+}
+
+#[test]
 fn dismiss_closes_each_popup() {
     for surface in ["completion", "command_palette", "hover", "prompt"] {
         let mut short = editor();

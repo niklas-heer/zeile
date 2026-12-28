@@ -196,8 +196,8 @@ pub struct UiState {
     /// The chosen row of the popup a plugin drew this frame, and the one last scrolled to.
     pub(crate) popup_row: RefCell<Option<String>>,
     pub(crate) followed_popup_row: Option<String>,
-    /// Whether the last poll asked for one more, to see the row the frame drew.
-    pub(crate) popup_look: bool,
+    /// The version of the host after which a poll last looked for that row.
+    pub(crate) popup_look: u64,
     pub(crate) studio_ui: crate::agent_studio::StudioUi,
     pub(crate) surface_menu: Option<crate::surface::SurfaceMenu>,
     /// Inspect mode: the hover highlight and the keyboard's region cursor.
@@ -268,7 +268,7 @@ impl UiState {
             surface_menu: None,
             popup_row: RefCell::default(),
             followed_popup_row: None,
-            popup_look: false,
+            popup_look: 0,
             inspect: Default::default(),
             guide: Default::default(),
             clipboard: Default::default(),

@@ -566,7 +566,7 @@ pub(crate) fn pane_style(t: &Theme, focused: bool) -> &PartStyle {
 fn pane_theme<'a>(t: &'a Theme, style: &PartStyle) -> Cow<'a, Theme> {
     let mut own = Cow::Borrowed(t);
     if let Some(color) = style.bg {
-        own.to_mut().bg = paint(color);
+        own.to_mut().set_canvas(paint(color));
     }
     own
 }

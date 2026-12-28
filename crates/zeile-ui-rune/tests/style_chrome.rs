@@ -116,6 +116,19 @@ fn texts(rt: &Runtime<UiState>, key: &str) -> Vec<ElementInfo> {
         .collect()
 }
 
+/// The colour that shows behind `key`: the nearest one around it.
+fn behind(rt: &Runtime<UiState>, key: &str) -> Option<Color> {
+    let all = rt.elements();
+    let mut at = all.iter().position(|e| e.key.as_deref() == Some(key));
+    std::iter::from_fn(|| {
+        let e = &all[at?];
+        at = e.parent;
+        Some(e.effective_fill)
+    })
+    .flatten()
+    .next()
+}
+
 fn hex(rgb: u32) -> Color {
     let channel = |shift: u32| {
         let s = ((rgb >> shift) & 0xff) as f32 / 255.0;
@@ -409,6 +422,23 @@ fn a_bar_grows_with_text_that_is_too_large_for_it() {
 }
 
 #[test]
+fn the_background_of_a_pane_shows_behind_its_code() {
+    let fill = |rules: Vec<StyleRule>, row: usize| {
+        let (ws, pane, _) = workspace(1);
+        let rt = styled(SimpleHost::new(ws), rules);
+        behind(&rt, &format!("row-txt-{}-{row}", pane.0))
+    };
+    let painted = || bg("pane", "#203040");
+    assert_color(fill(vec![painted()], 3), 0x0020_3040, "a line of the pane");
+    let text = bg("editor", "#402030");
+    assert_color(
+        fill(vec![painted(), text], 3),
+        0x0040_2030,
+        "the text area wins",
+    );
+}
+
+#[test]
 fn panes_with_a_frame_and_a_wide_divider_keep_their_text_in_place() {
     let (mut ws, first, _) = workspace(1);
     let _ = ws.execute_command(CommandId::SplitVertical);
@@ -440,17 +470,7 @@ fn panes_with_a_frame_and_a_wide_divider_keep_their_text_in_place() {
     };
     assert_color(border(active), 0x00ff_8800, "the frame with the keyboard");
     assert_color(border(first), 0x0044_4444, "the frame without it");
-    let all = rt.elements();
-    let mut at = all
-        .iter()
-        .position(|e| e.key.as_deref() == Some(&format!("row-txt-{}-5", first.0)));
-    let fill = std::iter::from_fn(|| {
-        let e = &all[at?];
-        at = e.parent;
-        Some(e.effective_fill)
-    })
-    .flatten()
-    .next();
+    let fill = behind(&rt, &format!("row-txt-{}-5", first.0));
     assert_color(fill, 0x0010_1418, "the pane's background behind its text");
     click_lands_on_its_line(&mut rt, 5);
 }
