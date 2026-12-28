@@ -482,8 +482,17 @@ pub fn git_text(g: &GitWorkbenchView, text: &str) -> Option<UiCommand> {
 
 // ----- The canvas --------------------------------------------------------------------------
 
-/// The workbench, filling the body of a window `window_w` points wide.
-pub(crate) fn git_workbench(s: &UiState, t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
+/// The least height of a window that shows the keys below the workbench.
+const KEYBAR_MIN_H: f32 = 320.0;
+
+/// The workbench, filling the body of a `window`.
+pub(crate) fn git_workbench(
+    s: &UiState,
+    t: &Theme,
+    g: &GitWorkbenchView,
+    window: (f32, f32),
+) -> El {
+    let (window_w, window_h) = window;
     let m = s.metrics();
     let mut root = col()
         .key("git-workbench")
@@ -514,7 +523,7 @@ pub(crate) fn git_workbench(s: &UiState, t: &Theme, g: &GitWorkbenchView, window
                     diff_pane(t, m, g)
                 }),
         )
-        .child(keybar(t, g));
+        .children((window_h >= KEYBAR_MIN_H).then(|| keybar(t, g)));
     if g.show_help {
         root = root.child(help_sheet(t, g));
     }
@@ -630,7 +639,8 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
     // branch keeps its name.
     let layout = TopStripLayout::for_width(window_w, g.busy.is_some());
     let extra = strip_extra(t, g);
-    let layout = if extra > 0.0 && window_w.is_finite() && window_w > 0.0 {
+    let grown = extra > 0.0;
+    let layout = if grown && window_w.is_finite() && window_w > 0.0 {
         TopStripLayout::for_width((window_w - extra).max(1.0), g.busy.is_some())
     } else {
         layout
@@ -704,7 +714,10 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
         tabs = tabs.child(tab_segment(t, g, tab, layout.compact_tabs));
     }
     let mut right = row().key("git-actions").gap(3.0).center_y().justify_end();
-    if layout.stacked {
+    if grown && layout.stacked {
+        // Buttons a rule makes larger go on in the next line of a narrow window.
+        right = right.shrink_by(1.0).min_w(0.0).flex_wrap();
+    } else if layout.stacked {
         right = right.shrink_by(0.0);
     } else {
         // Grow equally with `git-head` to center `git-tabs` on wide windows while keeping
@@ -779,25 +792,23 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
             },
         ));
     if layout.stacked {
+        let primary = row()
+            .key("git-top-primary")
+            .w_full()
+            .min_h(STACKED_PRIMARY_H)
+            .py(3.0)
+            .shrink_by(0.0)
+            .px(layout.pad_x)
+            .gap(layout.section_gap)
+            .center_y();
+        let primary = if grown { primary.flex_wrap() } else { primary };
         col()
             .key("git-top")
             .w_full()
             .shrink_by(0.0)
             .fill(t.chrome)
             .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-            .child(
-                row()
-                    .key("git-top-primary")
-                    .w_full()
-                    .min_h(STACKED_PRIMARY_H)
-                    .py(3.0)
-                    .shrink_by(0.0)
-                    .px(layout.pad_x)
-                    .gap(layout.section_gap)
-                    .center_y()
-                    .child(left)
-                    .child(right),
-            )
+            .child(primary.child(left).child(right))
             .child(
                 row()
                     .key("git-top-tabs")
@@ -1069,6 +1080,20 @@ fn list_pane(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El {
     } else {
         list_header(t, g)
     };
+    // Buttons a rule makes larger wrap in the heading. Where that leaves no room for a row,
+    // the heading gives way.
+    let least = if t.look(Part::Button, None).is_plain() {
+        0.0
+    } else {
+        40.0
+    };
+    let header = if least > 0.0 {
+        header.min_h(0.0).shrink_by(1.0).clip_y()
+    } else {
+        header
+    };
+    let chosen = g.list_len().checked_sub(1);
+    let chosen = chosen.map(|last| row_key(g.tab, g.selected_index.min(last)));
     col()
         .key("git-list")
         .grow(35.0)
@@ -1082,8 +1107,15 @@ fn list_pane(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El {
                 .key(LIST_SCROLL)
                 .w_full()
                 .grow(1.0)
-                .min_h(0.0)
+                .min_h(least)
                 .scroll(ScrollSpec::default())
+                // A bar above that grows takes room from the list.
+                .on_layout_tx(move |_: &mut UiState, _, tx: &mut Tx| {
+                    if let Some(row) = &chosen {
+                        tx.scroll_into_view_in(LIST_SCROLL, row.clone());
+                    }
+                    tx.live_only();
+                })
                 .child(body.w_full().pt(2.0).pb(10.0)),
         )
 }

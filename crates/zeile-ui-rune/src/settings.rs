@@ -448,11 +448,12 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
                 ),
         );
     let right = row().key("settings-actions").grow(1.0);
-    let right = if t.look(Part::Button, None).is_plain() {
-        right.w(0.0).min_w(0.0)
+    let grown = t.look(Part::Button, None).wider(8, 12.0, 9.0, 1, 7.0) > 0.0;
+    let right = if grown {
+        // Wide buttons take the room of the name, then a line below.
+        right.min_w(0.0).shrink_by(1.0).flex_wrap()
     } else {
-        // Large buttons take the room of the name and the search box.
-        right.shrink_by(0.0)
+        right.w(0.0).min_w(0.0)
     };
     let right = right.gap(6.0).center_y().justify_end();
     #[cfg(target_os = "macos")]
@@ -496,17 +497,18 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
             false,
             settings(SettingsCmd::Close),
         ));
-    row()
+    let bar = row()
         .key("settings-top")
         .w_full()
-        // Large buttons make the bar taller.
+        // Tall buttons make the bar taller.
         .min_h(TOP_H)
         .py(4.0)
         .shrink_by(0.0)
         .px(16.0)
         .gap(14.0)
-        .center_y()
-        .fill(t.chrome)
+        .center_y();
+    let bar = if grown { bar.flex_wrap() } else { bar };
+    bar.fill(t.chrome)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .child(left)
         .child(search_box(t, v))

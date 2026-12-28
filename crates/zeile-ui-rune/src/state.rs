@@ -190,7 +190,7 @@ pub struct UiState {
     /// The Git Workbench row under the pointer (its quick actions show).
     pub(crate) git_hover: Option<(GitWorkbenchTab, usize)>,
     /// The Git Workbench selection last scrolled into view: tab, row, and hunk.
-    pub(crate) followed_git: Cell<Option<(GitWorkbenchTab, usize, usize)>>,
+    pub(crate) followed_git: Cell<Option<(GitWorkbenchTab, usize, usize, u64)>>,
     /// The Config Studio setting last scrolled into view.
     pub(crate) followed_setting: RefCell<Option<String>>,
     /// The Config Studio's `config.mr` footer card is expanded.

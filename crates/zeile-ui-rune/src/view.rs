@@ -132,7 +132,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             cx.window_size(),
         ))
     } else if let Some(g) = s.host.git_workbench() {
-        Some(git_workbench(s, &t, g, cx.window_size().0))
+        Some(git_workbench(s, &t, g, cx.window_size()))
     } else {
         s.host
             .settings_view()
