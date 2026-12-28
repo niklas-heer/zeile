@@ -1,0 +1,7 @@
+name = "calm_popups"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/calm_popups.mr"
+description = "Quieter completion list and key hints, drawn by a plugin"
+author = "Niklas Heer"
+repository = "https://github.com/niklas-heer/zeile"

@@ -51,8 +51,8 @@ use zeile_protocol::live::{
 };
 use zeile_protocol::{
     Action, CapabilityKind, CapabilitySummary, CompiledModule, Extensions, HostCodec,
-    InMemoryModules, PluginView, REPLACEABLE_SURFACES, StateEnvelope, capability_of,
-    imported_modules,
+    InMemoryModules, POPUP_SURFACES, PluginView, REPLACEABLE_SURFACES, StateEnvelope,
+    capability_of, imported_modules,
 };
 
 use crate::bridge::{
@@ -63,6 +63,7 @@ use crate::outline::{clip, outline_view};
 use crate::playground::{
     EXPORT, MAX_PLAYGROUND_EXPRESSION_BYTES, compile_expression, first_line, playground_limits,
 };
+use crate::popup;
 use crate::prepare::{
     Approval, Basis, Compiled, JobKind, JobSource, LiveTarget, PrepareError, PrepareJob, Prepared,
     Ready, Start, compiled_shared_modules, is_free_key, live_asks, not_for_session, reported_state,
@@ -370,13 +371,19 @@ impl LoadedPlugin {
     }
 
     /// What the state and the saved data may come from and the session may not read. Editing
-    /// text is not reading: such a call only answers whether it worked.
+    /// text is not reading: such a call only answers whether it worked. Neither is drawing a
+    /// popup, which leaves nothing behind.
     fn unread(&self) -> CapabilitySummary {
         let Some(live) = self.live() else {
             return CapabilitySummary::default();
         };
         let edits = |name: &String| {
-            capability_of(name).is_some_and(|c| c.kind == CapabilityKind::EditBuffer)
+            capability_of(name).is_some_and(|c| {
+                matches!(
+                    c.kind,
+                    CapabilityKind::EditBuffer | CapabilityKind::ReplaceInputChrome
+                )
+            })
         };
         let read = live.knows.iter().filter(|name| !edits(name));
         live_asks(
@@ -619,17 +626,16 @@ fn plugin_name(name: &str) -> Result<String, LiveError> {
 }
 
 fn check_place(place: &LivePlace) -> Result<(), LiveError> {
+    let known = [REPLACEABLE_SURFACES, POPUP_SURFACES].concat();
     match place {
-        LivePlace::Replace(surface) if !REPLACEABLE_SURFACES.contains(&surface.as_str()) => {
-            Err(error(
-                LiveErrorCode::NotFound,
-                format!(
-                    "`{}` is not a part of the window a module can replace; use one of: {}",
-                    clip(surface, 80).escape_debug(),
-                    REPLACEABLE_SURFACES.join(", ")
-                ),
-            ))
-        }
+        LivePlace::Replace(surface) if !known.contains(&surface.as_str()) => Err(error(
+            LiveErrorCode::NotFound,
+            format!(
+                "`{}` is not a part of the window a module can replace; use one of: {}",
+                clip(surface, 80).escape_debug(),
+                known.join(", ")
+            ),
+        )),
         _ => Ok(()),
     }
 }
@@ -754,6 +760,7 @@ impl PluginSupervisor {
             by_person: false,
             unread: read_more,
             over,
+            place: None,
         };
         Ok(self.live_job_from(name, target, JobSource::Text(source), reset, snapshot))
     }
@@ -786,6 +793,7 @@ impl PluginSupervisor {
             by_person: true,
             unread: CapabilitySummary::default(),
             over: None,
+            place: Some(Box::new(live.place.clone())),
         };
         let name = plugin.name.clone();
         Ok(self.live_job_from(name, target, JobSource::Text(source), false, snapshot))
@@ -937,6 +945,7 @@ impl PluginSupervisor {
             by_person: false,
             unread: CapabilitySummary::default(),
             over: None,
+            place: Some(Box::new(waiting.place.clone())),
         };
         let source = JobSource::Ready(Box::new(Ready {
             compiled: compiled.clone(),
@@ -959,7 +968,7 @@ impl PluginSupervisor {
     /// nothing changed, and [`LiveCommit::Again`] means it needs one more round.
     pub fn commit_live(
         &mut self,
-        prepared: Prepared,
+        mut prepared: Prepared,
         place: Option<LivePlace>,
         note: String,
     ) -> Result<LiveCommit, LiveError> {
@@ -1027,6 +1036,21 @@ impl PluginSupervisor {
             }
         }
 
+        // Where it goes decides whether it asks, whatever the job was told.
+        let current = self.plugins.get(&name);
+        let waiting = current.and_then(|p| p.pending.as_ref()?.live.as_ref());
+        let goes = place
+            .clone()
+            .or_else(|| waiting.filter(|_| target.approved).map(|w| w.place.clone()))
+            .or_else(|| Some(current?.live()?.place.clone()))
+            .unwrap_or_default();
+        if let Some(ready) = &mut prepared.ready {
+            popup::declare(&mut ready.compiled, &goes)
+                .map_err(|why| error(LiveErrorCode::Invalid, why))?;
+        }
+        let Some(ready) = &prepared.ready else {
+            return Err(error(LiveErrorCode::Invalid, "Nothing was prepared."));
+        };
         let mut approval = self.live_grant(&name, target.scope);
         let job_free_keys = match &prepared.job.approval {
             Approval::Live { free_keys, .. } => free_keys.clone(),

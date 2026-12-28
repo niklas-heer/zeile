@@ -36,6 +36,7 @@ use crate::bridge::{HostSnapshot, PluginBrokerPolicy, WriteAccess};
 use crate::capabilities::{ApprovedPlugin, CapabilityLockfile, source_sha256};
 use crate::kept::KeptFile;
 use crate::outline::{clip, outline_view};
+use crate::popup;
 use crate::runner::{ExecutionSession, LoggedRun, PluginLimits};
 
 /// Diagnostics one reply carries, and the longest message among them. A reply is a single
@@ -170,6 +171,8 @@ pub(crate) struct LiveTarget {
     pub(crate) unread: CapabilitySummary,
     /// The kept plugin the module will stand in for. Set while the module runs nothing.
     pub(crate) over: Option<KeptFile>,
+    /// Where the module goes, as far as known: some places need the person's yes.
+    pub(crate) place: Option<Box<LivePlace>>,
 }
 
 /// A plugin change to compile, check, start and render. Built by the supervisor, run by
@@ -197,6 +200,15 @@ impl PrepareJob {
 
     pub const fn is_live(&self) -> bool {
         matches!(self.kind, JobKind::Live(_))
+    }
+
+    /// Say where a live module will go, so that a dry run tells what the place asks for.
+    #[must_use]
+    pub fn placed(mut self, place: LivePlace) -> Self {
+        if let JobKind::Live(target) = &mut self.kind {
+            target.place = Some(Box::new(place));
+        }
+        self
     }
 
     /// Render the first `view` against `snapshot`; a view that fails then fails the whole
@@ -590,6 +602,15 @@ fn run_job(mut job: PrepareJob) -> Result<Prepared, Box<Failure>> {
         },
     };
     ready.kept = kept;
+    if let JobKind::Live(LiveTarget {
+        place: Some(place), ..
+    }) = &job.kind
+    {
+        popup::declare(&mut ready.compiled, place).map_err(|message| {
+            let failure = Failure::new(Stage::Compile, LiveErrorCode::Invalid, message);
+            Box::new(failure.of_compiled(&ready.compiled))
+        })?;
+    }
     if let JobKind::Live(target) = &job.kind
         && !ready
             .compiled
@@ -709,6 +730,11 @@ fn compile_job(job: &PrepareJob, source: JobSource) -> Result<Option<Ready>, Box
             .map(String::as_str)
             .collect();
         let message = format!("plugin calls unknown host functions: {}", names.join(", "));
+        return Err(Box::new(
+            Failure::new(Stage::Compile, LiveErrorCode::Compile, message).of_compiled(&compiled),
+        ));
+    }
+    if let Err(message) = popup::check_export(&compiled.module.program) {
         return Err(Box::new(
             Failure::new(Stage::Compile, LiveErrorCode::Compile, message).of_compiled(&compiled),
         ));
