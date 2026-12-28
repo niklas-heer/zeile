@@ -235,18 +235,14 @@ fn picker(
         .flatten();
     let mut list = col().w(list_w).min_w(0.0).gap(1.0);
     if let Some(doc) = &doc {
-        let chosen = p.rows.get(p.selected);
-        list = list
-            .gap(6.0)
-            .children(chosen.map(|r| crate::popup::chosen_command(&s.plain_theme(), p.selected, r)))
-            .child(document(
-                s,
-                t,
-                "command_palette",
-                rows.start,
-                doc,
-                (window.1 - 230.0).min(VISIBLE_ROWS as f32 * 31.0),
-            ));
+        list = list.child(document(
+            s,
+            t,
+            "command_palette",
+            rows.start,
+            doc,
+            (window.1 - 230.0).min(VISIBLE_ROWS as f32 * 31.0),
+        ));
     } else if p.rows.is_empty() {
         list = list.child(row().w_full().py(18.0).justify_center().child(
             Ink::card(t, Part::Palette, 13.0).label(
@@ -314,12 +310,25 @@ fn picker(
     let mut card = panel_card(t, "picker-card", list_w + beside + edges)
         .card_look(t, Part::Palette, motion::MORPH)
         .child(header);
+    // Whatever a rule or a plugin does to the card, the name of what Enter runs is above it
+    // and not in it.
+    let named = doc.is_some().then(|| p.rows.get(p.selected)).flatten();
+    let named = named.map(|r| {
+        crate::popup::chosen_command(&s.plain_theme(), p.selected, r)
+            .w(640.0_f32.min(window.0 - 24.0))
+            .shrink_by(0.0)
+    });
+    let top = if named.is_some() { 48.0 } else { 84.0 };
     let body = row().w_full().gap(PREVIEW_GAP).items_start().child(list);
     card = card.child(match preview {
         Some(pv) => body.child(preview_pane(t, pv, features)),
         None => body,
     });
-    scrim(t, "overlay-picker", true).pt(84.0).child(card)
+    scrim(t, "overlay-picker", true)
+        .gap(8.0)
+        .pt(top)
+        .children(named)
+        .child(card)
 }
 
 /// The OpenType features of code text ([`crate::metrics::code_font_features`]).

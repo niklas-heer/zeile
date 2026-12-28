@@ -542,3 +542,42 @@ fn a_question_of_the_editor_is_never_restyled() {
     assert!(close(restyled.fill, plain.fill));
     assert_eq!(restyled.rect, plain.rect);
 }
+
+/// Every size a rule may ask for leaves the name of the chosen command where it is.
+#[test]
+fn no_size_moves_what_enter_runs() {
+    let place = |rules: Vec<StyleRule>| {
+        let sheet = StyleSheet {
+            rules: rules.clone(),
+            ..Default::default()
+        };
+        sheet.validate().unwrap();
+        let mut host = editor();
+        host.set_popup("command_palette", Box::new(draw));
+        styled(&mut host, rules);
+        let rt = open("command_palette", host);
+        let row = el(&rt, "picker-row-20");
+        let input = el(&rt, "picker-card").rect;
+        assert!(
+            row.rect[1] + row.rect[3] <= input[1],
+            "{:?} {input:?}",
+            row.rect
+        );
+        row.rect
+    };
+    let plain = place(Vec::new());
+    assert!(plain[1] >= 0.0 && plain[1] + plain[3] <= SIZE.1);
+    let tall = StyleRule {
+        height: 1200,
+        ..rule("palette.input", "focused")
+    };
+    let card = StyleRule {
+        width: 1200,
+        pad_x: 64,
+        pad_y: 64,
+        opacity: 30,
+        ..rule("palette", "")
+    };
+    assert_eq!(place(vec![tall]), plain);
+    assert_eq!(place(vec![card]), plain);
+}

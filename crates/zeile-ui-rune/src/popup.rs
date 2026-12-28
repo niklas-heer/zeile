@@ -14,7 +14,7 @@ use zeile_protocol::{
     PopupItem, Rgba, UiDocument,
 };
 
-use crate::chrome::keycaps;
+use crate::chrome::{keycap, keycaps};
 use crate::host::{PickerRow, UiCommand};
 use crate::motion;
 use crate::state::UiState;
@@ -463,7 +463,8 @@ fn act(s: &mut UiState, scope: String, action: Action) {
 }
 
 /// The real name and shortcut of the chosen command, above a palette a plugin draws. What
-/// Enter runs is never up to the plugin to say, so `t` has to be the theme without styles.
+/// Enter runs is never up to the plugin to say, so `t` has to be the theme without styles, and
+/// it stands outside the card, where no size of anything can move it.
 pub(crate) fn chosen_command(t: &Theme, index: usize, r: &PickerRow) -> El {
     let line = row()
         .key(format!("picker-row-{index}"))
@@ -477,7 +478,7 @@ pub(crate) fn chosen_command(t: &Theme, index: usize, r: &PickerRow) -> El {
         .role("option")
         .a11y_selected(true)
         .on_press(move |s: &mut UiState| s.host.command(UiCommand::OverlayPick(index)))
-        .child(crate::icons::glyph("chevron-right", 12.0, t.accent))
+        .child(keycap(t, "enter"))
         .child(
             text(r.label.clone())
                 .font(TextStyle::new(12.5, 600.0))
