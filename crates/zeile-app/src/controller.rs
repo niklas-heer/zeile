@@ -4445,10 +4445,12 @@ mod plugin_refresh_tests {
         });
         b.change(
             "a file saved in the background",
-            &["workspace_json"],
+            &["workspace_json", "list_dir"],
             s,
             |b| {
                 b.keys(":w\n");
+                // The save made a new file, and the watcher says so.
+                b.c.files_changed();
             },
         );
 
