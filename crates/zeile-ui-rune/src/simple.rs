@@ -3,6 +3,7 @@
 //! smallest correct host.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, CommandId, CommandOutcome, ImePreedit, KeyInput, LineIdx,
@@ -171,6 +172,14 @@ impl SimpleHost {
         if let LiveCmd::Style(edit) = cmd {
             self.edit_style(edit);
         }
+        if let LiveCmd::Unset(patch) = cmd {
+            for layer in &mut self.style {
+                if layer.owner == StyleOwner::Config {
+                    Arc::make_mut(&mut layer.sheet).patch(patch);
+                }
+            }
+            self.style_rev += 1;
+        }
         let Some(live) = &mut self.live else {
             return;
         };
@@ -219,6 +228,7 @@ impl SimpleHost {
             | LiveCmd::Answer { .. }
             | LiveCmd::Eval(_)
             | LiveCmd::Style(_)
+            | LiveCmd::Unset(_)
             | LiveCmd::FindAgents
             | LiveCmd::Review { .. }
             | LiveCmd::Edit { .. } => {}

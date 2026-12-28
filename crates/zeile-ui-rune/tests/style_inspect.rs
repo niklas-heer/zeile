@@ -1030,3 +1030,67 @@ fn a_new_search_lets_go_of_the_open_colour() {
     press(&mut rt, Key::Enter);
     assert_eq!(edits(&rt).last(), Some(&token("other", "#ff8800")));
 }
+
+/// What the card took out of `config.mr`.
+fn unset(rt: &Runtime<UiState>) -> Vec<StyleSheet> {
+    let commands = host(rt).commands().iter();
+    commands
+        .filter_map(|c| match c {
+            UiCommand::Live(LiveCmd::Unset(patch)) => Some((**patch).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn values_of_the_config_can_be_removed_and_the_button_says_from_where() {
+    let mut rt = styling();
+    choose_status(&mut rt);
+    let label = |rt: &Runtime<UiState>, key: &str| {
+        let mut all = rt.elements().into_iter();
+        let e = all.find(|e| e.key.as_deref() == Some(key));
+        e.and_then(|e| e.label).unwrap_or_default()
+    };
+    // A value that a plugin covers is still one of the config.
+    for prop in ["bg", "height"] {
+        let key = format!("inspect-style-unset-{prop}");
+        assert_eq!(label(&rt, &key), format!("Remove {prop} from config.mr"));
+    }
+    assert!(!shown(&rt, "inspect-style-unset-fg"));
+    let remove = at(&rt, "inspect-style-unset-bg");
+    click(&mut rt, remove);
+    let mut bg = rule("status", "", &[]);
+    bg.clear.push("bg".into());
+    assert_eq!(unset(&rt)[0].rules, [bg]);
+    assert_eq!(words(&rt, "inspect-style-from-bg"), "");
+    let remove = at(&rt, "inspect-style-unset-rule");
+    click(&mut rt, remove);
+    assert_eq!(unset(&rt)[1].rules, [rule("status", "", &[])]);
+    assert!(!shown(&rt, "inspect-style-unset-rule"), "nothing is left");
+    assert!(sets(&rt).is_empty(), "nothing of the person's own changed");
+
+    let mut rt = colours_with(&[("brand", "#123456")]);
+    type_in(&mut rt, "accent");
+    press(&mut rt, Key::Enter);
+    assert!(!shown(&rt, "inspect-style-unset-$accent"));
+    press(&mut rt, Key::Escape);
+    clear_field(&mut rt);
+    type_in(&mut rt, "brand");
+    press(&mut rt, Key::Enter);
+    let remove = at(&rt, "inspect-style-unset-$brand");
+    click(&mut rt, remove);
+    let gone = [("brand".to_owned(), String::new())].into();
+    assert_eq!(unset(&rt)[0].tokens, gone);
+}
+
+#[test]
+fn a_pause_locks_the_config_too() {
+    let mut rt = styling();
+    host_mut(&mut rt).set_live(Some(LiveUi {
+        paused: true,
+        ..LiveUi::default()
+    }));
+    choose_status(&mut rt);
+    assert!(!shown(&rt, "inspect-style-unset-bg"));
+    assert!(!shown(&rt, "inspect-style-unset-rule"));
+}

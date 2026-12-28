@@ -44,6 +44,7 @@ The card lists everything you can change about that part. Under each value stand
 - Click a colour to type one (`#ff8800`, `$accent`, `$accent/40`), to take a named one, or to mix one with the sliders for hue, saturation, lightness and opacity. The arrow keys move a slider too.
 - Some parts start from another part. A completion row starts from `popup.row`, for example. Click the name after "starts from" to change all of them at once.
 - The `x` beside a value takes back what you set.
+- **Remove** beside `config.mr` takes that value out of your config. **Remove this rule from config.mr** takes out everything your config says about the part in this state.
 
 You see each change at once. While you drag or type it is a preview, and `Escape` takes it back. When you let go or press `Enter`, it becomes one change that you can undo. `Escape` always goes back one step: from the preview to the open colour, the list, the card and out of inspect mode.
 
@@ -65,6 +66,11 @@ The theme and most rules use colours by name, such as `$accent`. Press `C`, or c
 - Each row says who set the colour: the theme, `config.mr`, a plugin, a live session, or you. "Derived" means that Zeile works it out from the other colours of the theme. Values that are covered are crossed out.
 - To make a colour of your own, type a new name and choose **New colour**. You can then use it in every part.
 - The `x` takes back what you set.
+- If `config.mr` sets the colour, click it and choose **Remove from config.mr** to take it out. Zeile refuses while something still uses a colour you named yourself.
+
+### Remove something from config.mr
+
+The **Remove** buttons change the file at once, and **Undo** does not bring the value back. A message names what was removed, so that you can set it again. If you write `config.mr` by hand, Zeile leaves it alone and says what to delete.
 
 ### Keep or take back your changes
 

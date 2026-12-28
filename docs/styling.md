@@ -73,7 +73,7 @@ Under `tokens` you can do two things:
 - Give a theme colour another value. `"accent": "#ff8800"` recolours everything that uses the accent.
 - Name a colour of your own and use it in several rules.
 
-You can do both in the inspector as well. **Keep** writes the colours to `tokens` in `config.mr`.
+You can do both in the inspector as well. **Keep** writes the colours to `tokens` in `config.mr`. The inspector can also [remove](inspect.md#remove-something-from-configmr) a colour, a rule or one property from there.
 
 ## Which rule wins
 

@@ -355,6 +355,9 @@ pub enum LiveCmd {
     Resume,
     /// The person restyles a part themselves. Also works where live sessions are not on offer.
     Style(Box<StyleEdit>),
+    /// Take values out of the `style` of `config.mr`, as [`StyleSheet::patch`] reads it: an
+    /// empty colour, a rule without properties, or the properties a rule clears.
+    Unset(Box<StyleSheet>),
     /// Show the question about this module now.
     Review {
         module: String,

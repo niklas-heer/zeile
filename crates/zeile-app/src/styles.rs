@@ -263,6 +263,29 @@ impl Controller {
         }
     }
 
+    /// Whether `sheet` can take the place of the `style` in `config.mr`: no layer may lose a
+    /// colour it uses.
+    pub(crate) fn config_style_can_be(&self, sheet: &StyleSheet) -> Result<(), StyleError> {
+        let sources = self.style_sources();
+        let now: Vec<&StyleSheet> = sources.iter().map(|s| s.sheet).collect();
+        let known: Vec<String> = unknown_colours(&now)
+            .iter()
+            .map(|(_, e)| e.to_string())
+            .collect();
+        let next = sources.iter().map(|s| match s.owner {
+            StyleOwner::Config => sheet,
+            _ => s.sheet,
+        });
+        let lost = unknown_colours(&next.collect::<Vec<_>>());
+        match lost
+            .into_iter()
+            .find(|(_, e)| !known.contains(&e.to_string()))
+        {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     /// Checks `sheet` as the layer of `owner`, which may be new and then lies on top.
     pub(crate) fn check_style(
         &self,
