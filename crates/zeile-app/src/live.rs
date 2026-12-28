@@ -1684,6 +1684,7 @@ impl Controller {
             return;
         }
         self.live.paused = true;
+        self.live.personal.preview = None;
         self.live.paused_panel = self
             .sidebar_plugin
             .clone()

@@ -22,7 +22,7 @@ use crate::styles::{sheet_words, target_words};
 pub(super) struct Personal {
     sheet: StyleSheet,
     /// The same with the value they are trying out.
-    preview: Option<StyleSheet>,
+    pub(super) preview: Option<StyleSheet>,
 }
 
 impl Personal {
@@ -209,16 +209,15 @@ impl Controller {
 
     /// The person restyles a part or a named colour in the inspector.
     pub(super) fn edit_style(&mut self, edit: StyleEdit) {
-        if self.live.paused {
-            if !matches!(edit, StyleEdit::Preview(None)) {
-                let how = "Live changes are paused. Resume them to restyle something.";
-                self.status(Severity::Info, how);
-            }
-            return;
-        }
+        // Also during a pause, or it would be back with everything else after it.
         if edit == StyleEdit::Preview(None) {
             self.live.personal.preview = None;
             self.refresh_styles();
+            return;
+        }
+        if self.live.paused {
+            let how = "Live changes are paused. Resume them to restyle something.";
+            self.status(Severity::Info, how);
             return;
         }
         let patch = edit.patch();

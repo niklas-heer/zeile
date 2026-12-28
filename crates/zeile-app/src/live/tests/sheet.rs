@@ -489,3 +489,26 @@ fn a_kept_colour_replaces_the_one_in_the_config() {
     }
     assert!(!w.config_text().contains("ff8800"));
 }
+
+/// A look that was only tried out is gone with the pause, and Keep never writes it.
+#[test]
+fn a_preview_does_not_outlive_a_pause() {
+    let mut w = Window::open("live-sheet-preview-pause");
+    let preview = || edit(StyleEdit::Preview(Some(rule("status", "", "fg=#ff8800"))));
+    for cancel in [false, true] {
+        w.press(preview());
+        assert_eq!(w.top(), ["status fg=#ff8800"]);
+        w.press(LiveCmd::Pause);
+        if cancel {
+            w.press(edit(StyleEdit::Preview(None)));
+        }
+        w.press(LiveCmd::Resume);
+        assert!(w.layers().is_empty());
+    }
+    w.press(preview());
+    w.press(LiveCmd::Pause);
+    w.press(LiveCmd::Resume);
+    w.press(edit(StyleEdit::Set(rule("status", "", "height=25"))));
+    w.press(keep_look());
+    assert!(!w.config_text().contains("ff8800"));
+}
