@@ -636,9 +636,11 @@ fn completion(s: &UiState, t: &Theme, c: &CompletionOverlay, cx: &mut Cx<UiState
         })
     });
     if let Some(doc) = doc {
-        let tall = VISIBLE_ROWS as f32 * 27.0;
+        // A plugin's rows may be taller than the native ones. Where the window has less room at
+        // the caret, the card and with it this area give way.
+        let tall = (window.1 * 0.65).max(VISIBLE_ROWS as f32 * 27.0);
         let card = card.child(document(s, t, "completion", shown.start, &doc, tall));
-        return at_caret(s, card, "overlay-completion", cx, 120.0);
+        return at_caret(s, bounded(card), "overlay-completion", cx, 120.0);
     }
     let gap = t.part(Part::Completion).gap.map_or(1.0, f32::from);
     let mut list = rows(gap, Some(format!("completion-row-{}", c.selected)));

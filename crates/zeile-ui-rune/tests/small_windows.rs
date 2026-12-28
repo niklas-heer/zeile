@@ -1,0 +1,162 @@
+//! Headless tests for windows down to 420x400, the smallest a Mac allows, without any style:
+//! cards end inside the window and nothing lies over something else.
+
+use rune::{ElementInfo, Env, Runtime};
+use zeile_core::{KeyInput, Workspace};
+use zeile_protocol::{Action, NodeKind, PopupData, UiDocument, UiNode};
+use zeile_ui_rune::{
+    CompletionOverlay, CompletionRow, EditorHost, LaunchSpec, SimpleHost, UiOverlay, UiState,
+};
+
+type Size = (f32, f32);
+
+const SMALLEST: Size = (420.0, 400.0);
+
+fn host() -> SimpleHost {
+    let mut host = SimpleHost::new(Workspace::with_text(&"let x = 1;\n".repeat(60)));
+    host.set_branch("main", false);
+    host
+}
+
+fn runtime(host: SimpleHost, size: Size) -> Runtime<UiState> {
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime(size, Env::new(true, 2.0));
+    rt.frame(0.0);
+    // The sheet of the next keys waits a moment.
+    rt.frame(1.0);
+    settle(&mut rt);
+    rt
+}
+
+fn settle(rt: &mut Runtime<UiState>) {
+    for _ in 0..4 {
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn resize(rt: &mut Runtime<UiState>, size: Size) {
+    rt.set_viewport(size, 2.0);
+    settle(rt);
+}
+
+fn el(all: &[ElementInfo], key: &str) -> ElementInfo {
+    let mut found = all.iter();
+    found
+        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .unwrap_or_else(|| panic!("{key} is laid out"))
+        .clone()
+}
+
+fn text(all: &[ElementInfo], text: &str) -> ElementInfo {
+    let mut found = all.iter();
+    found
+        .find(|e| e.text.as_deref() == Some(text))
+        .unwrap_or_else(|| panic!("`{text}` is laid out"))
+        .clone()
+}
+
+/// The whole of `e` can be seen.
+#[track_caller]
+fn assert_seen(e: &ElementInfo, size: Size) {
+    let ([x, y, w, h], [vx, vy, vw, vh]) = (e.rect, e.visible);
+    let what = e.key.as_ref().or(e.text.as_ref());
+    assert!(
+        (x - vx).abs() < 0.6 && (y - vy).abs() < 0.6 && w - vw < 0.6 && h - vh < 0.6,
+        "{what:?} {:?} is cut to {:?}",
+        e.rect,
+        e.visible
+    );
+    assert!(
+        x >= -0.6 && y >= -0.6 && x + w <= size.0 + 0.6 && y + h <= size.1 + 0.6,
+        "{what:?} {:?} leaves {size:?}",
+        e.rect
+    );
+}
+
+/// The completion list as `examples/calm_popups` draws it: a row each and a last line.
+fn calm(data: &PopupData) -> Option<UiDocument> {
+    let mut nodes: Vec<UiNode> = data
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let chosen = i64::try_from(i).unwrap() == data.selected;
+            UiNode {
+                active: chosen,
+                action: Some(Action::new("pick")),
+                ..UiNode::list_item(
+                    format!("row{i}"),
+                    &*item.label,
+                    if chosen { &*item.detail } else { "" },
+                )
+            }
+            .with_icon("symbol")
+        })
+        .collect();
+    nodes.push(UiNode {
+        kind: NodeKind::StatLine,
+        ..UiNode::list_item(
+            "place",
+            format!(
+                "{} of {}",
+                data.first as i64 + data.selected + 1,
+                data.total
+            ),
+            "",
+        )
+    });
+    Some(UiDocument {
+        roots: (0..nodes.len()).collect(),
+        nodes,
+        ..UiDocument::default()
+    })
+}
+
+fn completion(selected: usize) -> UiOverlay {
+    UiOverlay::Completion(CompletionOverlay {
+        rows: (0..40)
+            .map(|i| CompletionRow {
+                label: format!("item_{i}"),
+                detail: "fn()".into(),
+                kind: "Function".into(),
+            })
+            .collect(),
+        selected,
+    })
+}
+
+#[test]
+fn a_plugins_completion_list_takes_the_height_the_window_has() {
+    const LARGE: Size = (1280.0, 800.0);
+    let mut host = host();
+    host.set_popup("completion", Box::new(calm));
+    host.set_overlay(Some(completion(15)));
+    let mut rt = runtime(host, LARGE);
+    let all = rt.elements();
+    for i in 9..22 {
+        assert_seen(&text(&all, &format!("item_{i}")), LARGE);
+    }
+    assert_seen(&text(&all, "16 of 40"), LARGE);
+    // Neither a low window nor a caret near its bottom pushes the card out.
+    for size in [LARGE, (900.0, 600.0), (640.0, 480.0), SMALLEST] {
+        for lines in [0, 12, 40] {
+            let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+            host.set_overlay(None);
+            for _ in 0..60 {
+                host.handle_key(KeyInput::char('k'));
+            }
+            for _ in 0..lines {
+                host.handle_key(KeyInput::char('j'));
+            }
+            resize(&mut rt, size);
+            let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+            host.set_overlay(Some(completion(15)));
+            rt.invalidate();
+            settle(&mut rt);
+            let all = rt.elements();
+            assert_seen(&el(&all, "overlay-completion"), size);
+            assert_seen(&text(&all, "item_15"), size);
+        }
+    }
+}

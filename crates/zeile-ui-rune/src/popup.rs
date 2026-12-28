@@ -402,6 +402,8 @@ pub(crate) fn document(
         .w_full()
         .min_w(0.0)
         .max_h(max_h.max(40.0))
+        .min_h(0.0)
+        .shrink_by(1.0)
         .scroll(ScrollSpec::default())
         // Room for the ring around a focused row, which the scroll area would cut.
         .padding(2.0)
