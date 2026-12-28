@@ -60,7 +60,7 @@ const HIGHLIGHT_MARGIN: usize = 60;
 /// Lines highlighted around the cursor before the UI reports a viewport.
 const HIGHLIGHT_DEFAULT: usize = 160;
 /// Seconds between config/plugin file modification checks.
-const HOT_RELOAD_INTERVAL: f64 = 1.0;
+const HOT_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 /// Seconds between session saves.
 const SESSION_INTERVAL: f64 = 5.0;
 /// Diff previews fetched after each git status (bounds the work per refresh).
@@ -374,7 +374,7 @@ pub struct Controller {
     pub(crate) started: Instant,
     pub(crate) view_gates: HashMap<String, ViewGate>,
     mtimes: HashMap<PathBuf, Option<SystemTime>>,
-    last_reload_check: f64,
+    last_reload_check: Instant,
     last_session_save: f64,
     last_session: Option<Session>,
     /// The theme and keymap home picked interactively; saved in the session so they
@@ -569,7 +569,7 @@ impl Controller {
             started: Instant::now(),
             view_gates: HashMap::new(),
             mtimes: HashMap::new(),
-            last_reload_check: 0.0,
+            last_reload_check: Instant::now(),
             last_session_save: 0.0,
             last_session: None,
             chosen_theme: None,
@@ -929,14 +929,7 @@ impl Controller {
         let Some(dir) = self.opts.plugin_dir.clone() else {
             return;
         };
-        for name in self.config.config().plugins.clone() {
-            if self.plugins.plugin(&name).is_some() || self.studio.disabled.contains(&name) {
-                continue;
-            }
-            // A Git install (`plugins/<name>/` with a manifest) or a single `<name>.mr`.
-            let Some(path) = zeile_services::installed_plugin_entry(&dir, &name) else {
-                continue;
-            };
+        for (name, path) in self.missing_plugins(&dir) {
             if let Err(e) = self.plugins.load_from_file(&name, &path) {
                 self.ws
                     .set_status(Severity::Error, format!("plugin {name}: {e}"));
@@ -945,8 +938,25 @@ impl Controller {
         self.next_prompt();
     }
 
+    /// The plugins `config.mr` names that have a file and are not loaded, because the file came
+    /// later, such as from `zeile plugin install`.
+    fn missing_plugins(&self, dir: &Path) -> Vec<(String, PathBuf)> {
+        let names = self.config.config().plugins.iter();
+        names
+            .filter(|name| {
+                self.plugins.plugin(name).is_none() && !self.studio.disabled.contains(*name)
+            })
+            .filter_map(|name| {
+                // A Git install (`plugins/<name>/` with a manifest) or a single `<name>.mr`.
+                let path = zeile_services::installed_plugin_entry(dir, name)?;
+                Some((name.clone(), path))
+            })
+            .collect()
+    }
+
     /// Hot-reloads every plugin (sources unchanged are skipped by the supervisor).
     pub fn reload_plugins(&mut self) {
+        self.load_user_plugins();
         let names: Vec<String> = self
             .plugins
             .list_plugins()
@@ -981,7 +991,11 @@ impl Controller {
     }
 
     fn remember_mtimes(&mut self) {
-        for path in self.watched_files() {
+        let mut files = self.watched_files();
+        if let Some(dir) = &self.opts.plugin_dir {
+            files.extend(self.missing_plugins(dir).into_iter().map(|(_, path)| path));
+        }
+        for path in files {
             let m = mtime(&path);
             self.mtimes.insert(path, m);
         }
@@ -1028,6 +1042,9 @@ impl Controller {
         if config_changed {
             self.config_file_changed();
         }
+        if self.missing_plugin_changed() {
+            self.load_user_plugins();
+        }
         if changed.is_empty() {
             return;
         }
@@ -1045,6 +1062,19 @@ impl Controller {
             .map(|p| p.name)
             .collect();
         self.reload_plugins_named(names);
+    }
+
+    /// Whether a plugin that is not loaded got a new file.
+    fn missing_plugin_changed(&mut self) -> bool {
+        let Some(dir) = &self.opts.plugin_dir else {
+            return false;
+        };
+        let mut changed = false;
+        for (_, path) in self.missing_plugins(dir) {
+            let now = mtime(&path);
+            changed |= self.mtimes.insert(path, now) != Some(now);
+        }
+        changed
     }
 
     /// Shows the next plugin waiting for capability approval.
@@ -3659,9 +3689,18 @@ impl EditorHost for Controller {
     }
 
     fn next_plugin_tick(&self) -> Option<std::time::Instant> {
+        // A window at rest is polled only at these times. The files are checked then too, so
+        // that what another program changes shows without a key press.
+        let files = self.last_reload_check + HOT_RELOAD_INTERVAL;
         self.next_timer_deadline()
             .into_iter()
             .chain(self.next_live_tick())
+            .chain(
+                (!self.offline)
+                    .then(|| self.toasts.next_deadline())
+                    .flatten(),
+            )
+            .chain((!self.offline && self.opts.watch).then_some(files))
             .min()
     }
 
@@ -3710,8 +3749,8 @@ impl EditorHost for Controller {
             self.last_branch_check = now_secs;
             self.refresh_branch();
         }
-        if now_secs - self.last_reload_check >= HOT_RELOAD_INTERVAL {
-            self.last_reload_check = now_secs;
+        if self.last_reload_check.elapsed() >= HOT_RELOAD_INTERVAL {
+            self.last_reload_check = Instant::now();
             self.check_hot_reload();
         }
         if now_secs - self.last_session_save >= SESSION_INTERVAL {
@@ -4648,5 +4687,44 @@ mod plugin_refresh_tests {
         );
         c.check_hot_reload();
         assert_eq!(title(&mut c, "two"), "shared");
+    }
+    #[test]
+    fn a_plugin_starts_once_its_file_is_there_and_works() {
+        let dir = std::fs::canonicalize(test_dir("plugin-first-load")).unwrap();
+        let plugins = dir.join("plugins");
+        std::fs::create_dir(&plugins).unwrap();
+        std::fs::write(
+            dir.join("config.mr"),
+            "import editor\npub pure fn config() -> editor.EditorConfig { editor.EditorConfig(plugins: [\"one\", \"two\"]) }\n",
+        )
+        .unwrap();
+        let good = "import editor\n\
+             pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }\n\
+             pub pure fn update(s: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { s }\n\
+             pub pure fn view(s: editor.StateEnvelope) -> editor.PluginView { editor.PluginView(title: \"x\") }\n";
+        std::fs::write(plugins.join("one.mr"), "broken").unwrap();
+        let mut c = Controller::new(ControllerOptions {
+            config_path: Some(dir.join("config.mr")),
+            plugin_dir: Some(plugins.clone()),
+            ..ControllerOptions::isolated(&dir)
+        });
+        assert!(c.plugins.plugin("two").is_none());
+        c.ws.set_status(Severity::Info, "quiet");
+        c.check_hot_reload();
+        assert_eq!(c.ws.status().unwrap().text, "quiet", "nothing changed");
+
+        std::fs::write(plugins.join("one.mr"), good).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(plugins.join("one.mr"))
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(2))
+            .unwrap();
+        c.check_hot_reload();
+        assert_eq!(c.prompt.as_ref().unwrap().request.name, "one");
+        // One that `config.mr` names before it is installed.
+        std::fs::write(plugins.join("two.mr"), good).unwrap();
+        c.check_hot_reload();
+        assert!(c.plugins.plugin("two").is_some());
     }
 }

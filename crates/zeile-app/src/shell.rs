@@ -95,6 +95,11 @@ impl ToastQueue {
         self.items.len() != before
     }
 
+    /// When the next toast goes.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.deadlines.iter().min().copied()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.items.clear();
         self.deadlines.clear();

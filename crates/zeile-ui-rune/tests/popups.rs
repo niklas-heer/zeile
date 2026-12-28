@@ -699,3 +699,16 @@ fn the_answers_stay_inside_a_small_window() {
         }
     }
 }
+
+#[test]
+fn the_window_wakes_when_the_key_hints_are_due() {
+    // Nothing moves after the key, so the window sleeps until a timer wakes it.
+    let mut rt = runtime(SimpleHost::new(Workspace::with_text("a\nb\n")));
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    let wake = rt.next_wake().expect("a timer");
+    assert!(wake <= std::time::Duration::from_millis(250), "{wake:?}");
+}

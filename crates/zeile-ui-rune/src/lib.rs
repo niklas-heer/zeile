@@ -322,6 +322,11 @@ fn top_row(offset: f32, line_h: f32, row_count: usize) -> usize {
     row.min(row_count.saturating_sub(1))
 }
 
+/// The timers of [`poll`]. A new deadline takes the place of the one before.
+const HOST: rune::WakeKey = rune::WakeKey::new(1);
+const HINTS: rune::WakeKey = rune::WakeKey::new(2);
+const BLINK: rune::WakeKey = rune::WakeKey::new(3);
+
 fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     let switched = s.sync_workspace_epoch();
     for (pane, lines) in s.take_visible() {
@@ -344,7 +349,8 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(250));
     }
     if let Some(deadline) = s.host.next_plugin_tick() {
-        tx.wake_after(deadline.saturating_duration_since(std::time::Instant::now()));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        tx.wake_after_key(HOST, left);
     }
     changed |= s.sync_workspace_epoch();
     changed |= dock::sync_windows(s, changed);
@@ -367,15 +373,22 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     // The focused terminal caret and the following agent's dot blink: repaint on each flip.
     let blinking = s.host.terminal_drawer().is_some_and(|d| d.focused)
         || s.host.agent_follow().is_some_and(|a| a.active);
-    if blinking && state::blink_phase(now) != state::blink_phase(s.now.get()) {
-        changed = true;
+    if blinking {
+        changed |= state::blink_phase(now) != state::blink_phase(s.now.get());
+        // Nothing else may move meanwhile, and a window at rest is not polled.
+        let left = 0.5 - now.rem_euclid(0.5);
+        tx.wake_after_key(BLINK, std::time::Duration::from_secs_f64(left));
     }
     // The which-key sheet waits a beat after a chord starts: repaint once that beat is over.
-    if let Some(since) = s.pending_since.get() {
+    if s.host.workspace().keymap().is_pending() {
         let delay = f64::from(s.host.view_prefs().whichkey_delay_ms) / 1000.0;
-        let due = |t: f64| t - since >= delay;
-        if s.host.workspace().keymap().is_pending() && due(now) && !due(s.now.get()) {
-            changed = true;
+        // The view that follows this poll starts the wait.
+        let since = s.pending_since.get().unwrap_or(now);
+        let left = since + delay - now;
+        if left > 0.0 {
+            tx.wake_after_key(HINTS, std::time::Duration::from_secs_f64(left));
+        } else {
+            changed |= s.now.get() - since < delay;
         }
     }
     s.now.set(now);
