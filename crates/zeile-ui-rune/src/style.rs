@@ -146,20 +146,29 @@ impl Theme {
 
     /// This theme for what sits inside `style`. Neutral text and icons take its text colour.
     /// With a background of its own too, the quiet fills become a tint of that text, so they
-    /// stay readable on it. Colours with a meaning keep it.
+    /// stay readable on it. Colours with a meaning keep it. With only a background, the text
+    /// keeps its colour as far as it can be read there.
     pub(crate) fn inside(&self, style: &PartStyle) -> Cow<'_, Self> {
-        let Some(ink) = style.fg.map(paint) else {
+        let solid = style.bg.filter(|bg| bg.a == u8::MAX).map(paint);
+        if style.fg.is_none() && solid.is_none() {
             return Cow::Borrowed(self);
-        };
-        let mut t = self.clone();
-        (t.text, t.muted, t.text_inactive) = (ink, ink, ink);
-        t.dim = ink.alpha(ink.a * 0.7);
-        if style.bg.is_some() {
-            let tint = |strength: f32| ink.alpha(ink.a * strength);
-            (t.bg, t.surface_alt, t.active_row) = (tint(0.07), tint(0.1), tint(0.1));
-            (t.raised, t.float) = (tint(0.13), tint(0.19));
         }
-        if let Some(bg) = style.bg.filter(|bg| bg.a == u8::MAX).map(paint) {
+        let mut t = self.clone();
+        let ink = style.fg.map_or(self.text, paint);
+        if style.fg.is_some() {
+            (t.text, t.muted, t.text_inactive) = (ink, ink, ink);
+            t.dim = ink.alpha(ink.a * 0.7);
+            if style.bg.is_some() {
+                let tint = |strength: f32| ink.alpha(ink.a * strength);
+                (t.bg, t.surface_alt, t.active_row) = (tint(0.07), tint(0.1), tint(0.1));
+                (t.raised, t.float) = (tint(0.13), tint(0.19));
+            }
+        } else if let Some(bg) = solid {
+            for tone in [&mut t.text, &mut t.muted, &mut t.text_inactive, &mut t.dim] {
+                *tone = legible(*tone, bg, ink);
+            }
+        }
+        if let Some(bg) = solid {
             for tone in [
                 &mut t.success,
                 &mut t.warning,

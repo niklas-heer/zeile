@@ -745,3 +745,13 @@ fn without_layers_and_with_rules_for_other_parts_nothing_moves() {
     settle(&mut rt);
     assert_eq!(plain, drawn(&rt));
 }
+
+#[test]
+fn a_bar_with_only_a_background_keeps_its_text_and_warnings_readable() {
+    let mut ws = Workspace::with_text("abc");
+    ws.set_status(zeile_core::Severity::Warning, "warning");
+    let rt = styled(SimpleHost::new(ws), vec![bg("status", "$warning")]);
+    let warning = element(&rt, "status-message").text_color.unwrap();
+    let fill = element(&rt, "status-bar").fill;
+    assert_ne!(warning.hex(), fill.hex());
+}
