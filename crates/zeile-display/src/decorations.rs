@@ -8,9 +8,10 @@ use zeile_core::{TreeSitterEdit, TreeSitterPoint};
 use crate::projection::BufferDecorations;
 use crate::scene::InlineDiagnostic;
 
-/// Each of these moves every line below it. With more of them at once, it is cheaper to drop
-/// what is below the first and to wait for the workers.
-const MAX_LINE_EDITS: usize = 256;
+/// How many lines may move past the place of an edit before [`follow_lines`] gives up. One
+/// change with any number of cursors passes each line once. Only a long undo that goes up and
+/// down a very large file needs more, and there it is cheaper to wait for the workers.
+const MAX_TRAVEL: usize = 2_000_000;
 
 /// The diagnostics of a buffer, by line.
 pub type Diagnostics = BTreeMap<usize, Vec<InlineDiagnostic>>;
@@ -20,50 +21,81 @@ impl BufferDecorations {
     /// after the other.
     pub fn follow(&mut self, edits: &[TreeSitterEdit]) {
         follow_diagnostics(&mut self.diagnostics_by_line, edits);
-        if let Some(row) = first_of_too_many(edits) {
-            self.syntax_runs_by_line.split_off(&row);
-            self.gutter_by_line.split_off(&row);
-            return;
-        }
-        for edit in edits {
-            move_spans(
-                &mut self.syntax_runs_by_line,
-                edit,
-                |run| (run.0, run.1),
-                |run, start, end| (start, end, run.2),
-            );
-            move_marks(&mut self.gutter_by_line, edit);
-        }
+        follow_lines(&mut self.syntax_runs_by_line, edits, |rows, edit, to| {
+            let with = |run: &(_, _, _), start, end| (start, end, run.2);
+            move_spans(rows, edit, to, |run| (run.0, run.1), with);
+        });
+        follow_lines(&mut self.gutter_by_line, edits, move_marks);
     }
 }
 
 /// Moves `lines` as [`BufferDecorations::follow`] does, for whoever keeps a copy of some.
 pub fn follow_diagnostics(lines: &mut Diagnostics, edits: &[TreeSitterEdit]) {
-    if let Some(row) = first_of_too_many(edits) {
-        lines.split_off(&row);
-        return;
-    }
-    for edit in edits {
-        move_spans(
-            lines,
-            edit,
-            |d| (d.start, d.end),
-            |d, start, end| {
-                let mut moved = d.clone();
-                (moved.start, moved.end) = (start, end);
-                moved
-            },
-        );
-    }
+    follow_lines(lines, edits, |rows, edit, to| {
+        let with = |d: &InlineDiagnostic, start, end| {
+            let mut moved = d.clone();
+            (moved.start, moved.end) = (start, end);
+            moved
+        };
+        move_spans(rows, edit, to, |d| (d.start, d.end), with);
+    });
 }
 
-/// The first line that `edits` touch, when there are too many to follow.
-fn first_of_too_many(edits: &[TreeSitterEdit]) -> Option<usize> {
-    let lines = |e: &&TreeSitterEdit| e.old_end_position.row != e.new_end_position.row;
-    if edits.iter().filter(lines).count() <= MAX_LINE_EDITS {
-        return None;
+/// Moves the lines below each of `edits`. What an edit touched itself goes through `touch`,
+/// which puts it where it belongs.
+///
+/// The lines lie in two stacks with the place of the edit between them. Those below it all move
+/// by the same number of lines, which is written down once.
+fn follow_lines<T>(
+    lines: &mut BTreeMap<usize, T>,
+    edits: &[TreeSitterEdit],
+    touch: impl Fn(Vec<(usize, T)>, &TreeSitterEdit, &mut BTreeMap<usize, T>),
+) {
+    let rows = |e: &TreeSitterEdit| (e.old_end_position.row, e.new_end_position.row);
+    if edits.iter().all(|e| rows(e).0 == rows(e).1) {
+        for edit in edits {
+            let (start, end) = (edit.start_position.row, edit.old_end_position.row);
+            let touched = (start..=end).filter_map(|row| lines.remove_entry(&row));
+            touch(touched.collect(), edit, lines);
+        }
+        return;
     }
-    edits.iter().map(|e| e.start_position.row).min()
+    let Some(first) = edits.iter().map(|e| e.start_position.row).min() else {
+        return;
+    };
+    let mut above: Vec<(usize, T)> = lines.split_off(&first).into_iter().collect();
+    // The nearest line is the last. The row of each is `moved` further than it says.
+    let mut below: Vec<(usize, T)> = Vec::new();
+    let mut moved = 0_usize;
+    let mut travel = 0;
+    for edit in edits {
+        let (old, new) = rows(edit);
+        while let Some((row, v)) = below.pop_if(|(row, _)| row.wrapping_add(moved) <= old) {
+            above.push((row.wrapping_add(moved), v));
+            travel += 1;
+        }
+        while let Some((row, v)) = above.pop_if(|(row, _)| *row > old) {
+            below.push((row.wrapping_sub(moved), v));
+            travel += 1;
+        }
+        if travel > MAX_TRAVEL {
+            return;
+        }
+        let from = above.partition_point(|(row, _)| *row < edit.start_position.row);
+        let touched = above.split_off(from);
+        moved = moved.wrapping_add(new).wrapping_sub(old);
+        let mut placed = BTreeMap::new();
+        touch(touched, edit, &mut placed);
+        above.extend(placed);
+    }
+    let below = below.into_iter().rev();
+    above.extend(below.map(|(row, v)| (row.wrapping_add(moved), v)));
+    if above.len() < lines.len() / 8 {
+        lines.extend(above);
+    } else {
+        // Building it anew from what is in order is faster than one line after the other.
+        lines.append(&mut above.into_iter().collect());
+    }
 }
 
 const fn at(row: usize, column: usize) -> TreeSitterPoint {
@@ -87,14 +119,14 @@ const fn after(p: TreeSitterPoint, edit: &TreeSitterEdit) -> TreeSitterPoint {
 }
 
 fn move_spans<T>(
-    lines: &mut BTreeMap<usize, Vec<T>>,
+    rows: Vec<(usize, Vec<T>)>,
     edit: &TreeSitterEdit,
+    lines: &mut BTreeMap<usize, Vec<T>>,
     span: impl Fn(&T) -> (usize, usize),
     with: impl Fn(&T, usize, usize) -> T,
 ) {
     let (first, old_end) = (edit.start_position, edit.old_end_position);
-    let rest = move_lines(lines, edit);
-    for (row, spans) in rest {
+    for (row, spans) in rows {
         for item in &spans {
             let (start, end) = span(item);
             let (start, end) = (at(row, start), at(row, end));
@@ -142,28 +174,9 @@ fn move_spans<T>(
     }
 }
 
-/// Moves the lines below `edit`, and takes out those it touched.
-fn move_lines<T>(lines: &mut BTreeMap<usize, T>, edit: &TreeSitterEdit) -> BTreeMap<usize, T> {
-    let (old, new) = (edit.old_end_position.row, edit.new_end_position.row);
-    let mut touched = if old == new {
-        BTreeMap::new()
-    } else {
-        lines.split_off(&edit.start_position.row)
-    };
-    if old == new {
-        for row in edit.start_position.row..=old {
-            touched.extend(lines.remove_entry(&row));
-        }
-    } else {
-        let below = touched.split_off(&(old + 1));
-        lines.extend(below.into_iter().map(|(row, v)| (row - old + new, v)));
-    }
-    touched
-}
-
-fn move_marks<T: Copy>(marks: &mut BTreeMap<usize, T>, edit: &TreeSitterEdit) {
+fn move_marks<T>(rows: Vec<(usize, T)>, edit: &TreeSitterEdit, marks: &mut BTreeMap<usize, T>) {
     let (first, old_end) = (edit.start_position, edit.old_end_position);
-    for (row, mark) in move_lines(marks, edit) {
+    for (row, mark) in rows {
         // The mark of a line goes with the text at its start.
         let start = at(row, 0);
         let row = if row > first.row || !before(start, first) {
@@ -273,7 +286,7 @@ mod tests {
     #[test]
     fn many_cursors_leave_no_colour_in_a_wrong_place() {
         let text = "a é\n".repeat(300);
-        for (new, below) in [("💡", true), ("\n", false)] {
+        for new in ["💡", "\n"] {
             let mut doc = document(&text);
             let mut deco = words(&text);
             let starts = (0..300).map(|line| ByteOffset(line * 5));
@@ -284,9 +297,42 @@ mod tests {
                 .expect("fits");
             deco.follow(&doc.take_syntax_edits());
             let covered = covered(&deco, &doc.text().to_string());
-            assert_eq!(!covered.is_empty(), below, "{new:?}");
-            assert!(covered.iter().all(|word| word == "a" || word == "é"));
+            assert_eq!(covered, ["a", "é"].repeat(300), "{new:?}");
         }
+    }
+
+    /// Undo goes through the steps of a change one after the other, up and down the file.
+    #[test]
+    fn a_change_in_many_places_is_followed_in_any_order() {
+        let mut deco = words(&"a\n".repeat(50));
+        let mut edits = Vec::new();
+        let mut expected: Vec<usize> = (0..50).collect();
+        for step in 0..200 {
+            // Three new lines after a line, or two lines gone.
+            let row = (step * 37) % 40;
+            let (old, new) = if step % 2 == 0 {
+                (row, row + 3)
+            } else {
+                (row + 2, row)
+            };
+            let edit = TreeSitterEdit {
+                start_byte: 0,
+                old_end_byte: 0,
+                new_end_byte: 0,
+                start_position: at(row, 9),
+                old_end_position: at(old, 9),
+                new_end_position: at(new, 9),
+            };
+            edits.push(edit);
+            expected.retain(|at| *at <= row || *at > old);
+            for line in expected.iter_mut().filter(|line| **line > old) {
+                *line = *line - old + new;
+            }
+        }
+        deco.follow(&edits);
+        let rows: Vec<usize> = deco.syntax_runs_by_line.into_keys().collect();
+        assert_eq!(rows, expected);
+        assert!(!rows.is_empty());
     }
 
     #[test]
