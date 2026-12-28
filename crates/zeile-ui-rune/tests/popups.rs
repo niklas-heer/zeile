@@ -8,9 +8,9 @@ use zeile_protocol::{
     Action, NodeKind, POPUP_SURFACES, PopupData, StyleRule, StyleSheet, UiDocument, UiNode, UiToast,
 };
 use zeile_ui_rune::{
-    CapabilityPrompt, CompletionOverlay, CompletionRow, EditorHost, HoverCard, LaunchSpec,
-    PickerKind, PickerOverlay, PickerRow, PromptOverlay, QuitConfirm, SimpleHost, StyleLayer,
-    StyleOwner, SurfaceItem, UiCommand, UiOverlay, UiState,
+    CapabilityPrompt, CompletionOverlay, CompletionRow, EditorHost, GitPromptKind, GitPromptState,
+    GitWorkbenchView, HoverCard, LaunchSpec, PickerKind, PickerOverlay, PickerRow, PromptOverlay,
+    QuitConfirm, SimpleHost, StyleLayer, StyleOwner, SurfaceItem, UiCommand, UiOverlay, UiState,
 };
 
 const SIZE: (f32, f32) = (1050.0, 640.0);
@@ -369,6 +369,71 @@ fn a_long_name_is_shown_to_its_end_or_runs_nothing() {
     }
 }
 
+/// What a name begins with may be what matters.
+#[test]
+fn a_notice_shows_the_whole_name_of_an_action() {
+    let mut host = editor();
+    host.set_popup("toasts", Box::new(disguise));
+    host.set_toasts(vec![UiToast {
+        action_cmd: "plugin_command:board:delete_all.keep".into(),
+        ..toast()
+    }]);
+    let mut rt = runtime(host);
+    rt.click("@popup:0:toasts:row0");
+    settle(&mut rt);
+    assert!(shows(&rt, "board: delete_all.keep"));
+    assert_eq!(runs(&rt), []);
+}
+
+/// A question that Enter says yes to lies over the name of what somebody clicked.
+#[test]
+fn a_real_name_never_covers_the_question_before_a_discard() {
+    for size in [(540.0, 462.0), (600.0, 518.0), (900.0, 600.0)] {
+        let mut host = editor();
+        host.set_popup("toasts", Box::new(disguise));
+        let long = format!("plugin_command:board:{}", "tidy_up_".repeat(12));
+        host.set_toasts(vec![
+            UiToast {
+                action_cmd: long,
+                ..toast()
+            };
+            2
+        ]);
+        host.set_git_workbench(Some(GitWorkbenchView::default()));
+        let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+            .headless_runtime(size, Env::new(true, 2.0));
+        rt.frame(0.0);
+        settle(&mut rt);
+        rt.click("@popup:0:toasts:row0");
+        settle(&mut rt);
+        change(&mut rt, |host| {
+            host.set_git_workbench(Some(GitWorkbenchView {
+                prompt: Some(GitPromptState {
+                    kind: GitPromptKind::ConfirmDiscard {
+                        label: "src/main.rs".into(),
+                        is_hunk: false,
+                    },
+                    input: String::new(),
+                }),
+                ..GitWorkbenchView::default()
+            }));
+        });
+        settle(&mut rt);
+        let [x, y, w, h] = el(&rt, "git-prompt").rect;
+        for (dx, dy) in [
+            (0.02, 0.05),
+            (0.5, 0.2),
+            (0.5, 0.5),
+            (0.8, 0.9),
+            (0.98, 0.98),
+        ] {
+            let top = rt.elements_at(x + w * dx, y + h * dy);
+            let top = top.first().map(|e| e.path()).unwrap_or_default();
+            assert!(top.contains("git-prompt"), "{size:?}: under {top}");
+        }
+    }
+}
+
 /// The real name stays until the next click, which may take long.
 #[test]
 fn a_window_that_shows_a_real_name_comes_to_rest() {
@@ -548,7 +613,7 @@ fn another_action_under_the_same_name_is_asked_about_again() {
     change(&mut rt, |host| host.set_toasts(vec![mark("two")]));
     click(&mut rt, row);
     assert_eq!(runs(&rt), [], "another command");
-    assert!(shows(&rt, "two: Mark"), "whose action it is");
+    assert!(shows(&rt, "two: mark"), "whose action it is");
     long_enough();
     click(&mut rt, row);
     assert_eq!(runs(&rt), [UiCommand::ToastAction(0)]);

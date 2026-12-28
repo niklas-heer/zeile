@@ -106,9 +106,10 @@ pub(crate) fn action_name(s: &UiState, index: usize) -> Option<String> {
 pub(crate) fn full_name(s: &UiState, index: usize) -> Option<String> {
     let name = action_name(s, index)?;
     let command = CommandId::from_name(command_text(&s.host.toasts()[index].action_cmd));
+    let plain = |text: &str| crate::live::plain(text, usize::MAX);
     Some(match command {
-        Some(CommandId::PluginCommand { plugin, .. }) => {
-            format!("{}: {name}", crate::live::plain(&plugin, usize::MAX))
+        Some(CommandId::PluginCommand { plugin, action }) => {
+            format!("{}: {}", plain(&plugin), plain(&action))
         }
         _ => name,
     })
@@ -240,13 +241,21 @@ fn button_label(toast: &UiToast, button: &ToastButton) -> String {
     }
 }
 
-/// A readable button label for a toast's command: `open_wrapped` -> `Open wrapped`.
+/// A readable button label for a toast's command: `open_wrapped` -> `Open wrapped`. Of the
+/// name, only what says nothing about the action is left out.
 fn action_label(cmd: &str) -> String {
     if cmd == "live keep look" {
         return "Keep the look".to_owned();
     }
-    let last = cmd.rsplit([':', '.']).next().unwrap_or(cmd);
-    let words = last.replace(['_', '-'], " ");
+    let name = match CommandId::from_name(command_text(cmd)) {
+        Some(CommandId::PluginCommand { plugin, action }) => {
+            let own = action.strip_prefix(&*plugin);
+            let own = own.and_then(|rest| rest.strip_prefix([':', '.']));
+            own.unwrap_or(&action).to_owned()
+        }
+        _ => cmd.strip_prefix("editor:").unwrap_or(cmd).to_owned(),
+    };
+    let words = name.replace(['_', '-'], " ");
     let mut chars = words.trim().chars();
     chars.next().map_or_else(
         || "Open".to_owned(),
@@ -262,5 +271,12 @@ mod tests {
         assert_eq!(super::action_label("editor:reload-config"), "Reload config");
         assert_eq!(super::action_label("live keep look"), "Keep the look");
         assert_eq!(super::action_label(""), "Open");
+        for (cmd, label) in [
+            ("plugin_command:board:refresh_all", "Refresh all"),
+            ("plugin_command:board:board.refresh", "Refresh"),
+            ("plugin_command:board:delete_all.keep", "Delete all.keep"),
+        ] {
+            assert_eq!(super::action_label(cmd), label);
+        }
     }
 }
