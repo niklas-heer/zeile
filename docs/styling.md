@@ -4,7 +4,7 @@ You can change the look of almost everything in the window: the caret, the line 
 
 ## Try it in an open window
 
-Press `Ctrl+Shift+I` (`Cmd+Shift+I` on a Mac), then `S`, and click something. A card shows what you can change about that part. Drag a number or pick a colour. The [inspector guide](inspect.md#change-how-a-part-looks) describes the card.
+Press `Ctrl+Shift+I` (`Cmd+Shift+I` on a Mac), then `S`, and click something. A card shows what you can change about that part. Drag a number or pick a colour. Press `/` to find a part that is not on screen, and `C` to change a colour like `$accent` everywhere. The [inspector guide](inspect.md#change-how-a-part-looks) describes the card.
 
 From a terminal in your project's folder:
 
@@ -65,6 +65,8 @@ Under `tokens` you can do two things:
 
 - Give a theme colour another value. `"accent": "#ff8800"` recolours everything that uses the accent.
 - Name a colour of your own and use it in several rules.
+
+You can do both in the inspector as well. **Keep** writes the colours to `tokens` in `config.mr`.
 
 ## Which rule wins
 

@@ -19,10 +19,16 @@ While the mode is on, a hint at the bottom of the window says how to use it, and
 | `Shift+Tab`, `Up`, `Left` | Highlights the previous region. |
 | `Enter` or `Space` | Sends `InspectElement` for the highlighted element and leaves inspect mode. |
 | `S` | Switches to the [Style view](#change-how-a-part-looks) and back. |
+| `/` | In the Style view, opens the [list of all parts](#find-a-part-by-name). |
+| `C` | In the Style view, opens the [colours](#change-a-colour-everywhere). |
 | `Escape`, secondary click, or the toggle | Leaves inspect mode without sending anything. |
 | Scroll wheel | Still scrolls the pane, list, or panel under the pointer. |
 
 A click in inspect mode never reaches the element underneath. Clicking the Git button inspects it but does not open the Git Workbench, and clicking a plugin button does not run its action. Plain keys stay with inspect mode too, so typing cannot edit the buffer. `Ctrl` and `Cmd` chords other than the toggle still reach the editor.
+
+It does not matter whether Shift is still down when you press a letter.
+
+If a plugin's context menu or the card with the next keys is open when you turn the mode on, it stays open, so you can pick it too.
 
 Keyboard stepping moves between whole regions: an open picker, the toolbar, each pane's tabs, breadcrumb, and text, the sidebar panels, and the status line. Use the pointer to reach a single button or plugin node.
 
@@ -35,13 +41,36 @@ The card lists everything you can change about that part. Under each value stand
 - Click one of the names at the top to go from a part to the one around it, for example from the mode name to the whole status line.
 - Choose a state, such as `insert` or `selected`, to change the part only in that state. `always` is for all states.
 - Drag a number sideways, or use the `-` and `+` buttons. With the keyboard, `Tab` goes into the card and the arrow keys change the number.
-- Click a colour to type one (`#ff8800`, `$accent`, `$accent/40`), to take one from the theme, or to mix one with the sliders for hue, saturation, lightness and opacity.
+- Click a colour to type one (`#ff8800`, `$accent`, `$accent/40`), to take a named one, or to mix one with the sliders for hue, saturation, lightness and opacity. The arrow keys move a slider too.
+- Some parts start from another part. A completion row starts from `popup.row`, for example. Click the name after "starts from" to change all of them at once.
 - The `x` beside a value takes back what you set.
 
-You see each change at once. While you drag or type it is a preview, and `Escape` takes it back. When you let go or press `Enter`, it becomes one change that `:live undo` can undo. `Escape` again closes the card, and once more leaves inspect mode.
+You see each change at once. While you drag or type it is a preview, and `Escape` takes it back. When you let go or press `Enter`, it becomes one change that you can undo. `Escape` always goes back one step: from the preview to the open colour, the list, the card and out of inspect mode.
+
+### Find a part by name
+
+You cannot click a closed popup, or a row that the pointer has already left. Press `/`, or click **All parts**, and type a name or a word that describes the part.
+
+- `Down`, `Up`, `Page Down` and `Page Up` move through the list. `Enter` or a click opens the card for that part.
+- Type a colon to find a state. `button:` lists all states of a button, and `button:h` finds `button:hover`.
+- If the part is on screen, it gets an outline. The word at the end of a row says who restyles the part.
+
+When the window does not show the part in the state you chose, the card shows a small sample of it. The sample is simplified. It has the colours, the border and the text of the part.
+
+### Change a colour everywhere
+
+The theme and most rules use colours by name, such as `$accent`. Press `C`, or click **Colours**, to see all of them. Change one, and everything that uses it follows.
+
+- Type to find a colour by its name or its value. Choose one with the arrow keys and `Enter`, or click it.
+- Each row says who set the colour: the theme, `config.mr`, a plugin, a live session, or you. "Derived" means that Zeile works it out from the other colours of the theme. Values that are covered are crossed out.
+- To make a colour of your own, type a new name and choose **New colour**. You can then use it in every part.
+- The `x` takes back what you set.
+
+### Keep or take back your changes
 
 | Button | What it does |
 | --- | --- |
+| **Undo** | Takes back your latest change. It is off when an agent made the latest change. You can undo that one in the live bar. |
 | **Keep** | Writes your changes, and those of live sessions, to `config.mr`. If you write that file by hand, Zeile shows the lines to add instead. |
 | **Reset** | Takes back everything you changed for this part in this state. |
 | **Copy as Morrow** | Copies the values in the card as a rule for `config.mr` or a plugin. |
