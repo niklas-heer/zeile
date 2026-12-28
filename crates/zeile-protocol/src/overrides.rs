@@ -125,6 +125,11 @@ const RUNS: &str = " => ";
 pub const LOSING_COMMANDS: [&str; 2] = ["close_buffer_force", "buffer_close_force"];
 /// What a permission question adds to the name of one.
 pub const LOSES_WORK: &str = ", which throws unsaved changes away";
+/// How the command starts that is Enter on the line of whichever plugin's view is in front.
+/// What follows is a name without a meaning.
+pub const FRONT_COMMAND: &str = "plugin_key_action:";
+/// What a question adds to its name, which would say nothing or something wrong.
+pub const RUNS_FRONT: &str = ", which does what Enter does in the view of any plugin";
 const ADVICE: &str = "advice:";
 const POPUP: &str = "popup:";
 
@@ -176,8 +181,13 @@ pub fn describe_declared(name: &str) -> Option<String> {
         let mode = mode.unwrap_or_default();
         return Some(match name.split_once(RUNS) {
             Some((_, command)) => {
-                let loses = LOSING_COMMANDS.contains(&command);
-                let loses = if loses { LOSES_WORK } else { "" };
+                let loses = if LOSING_COMMANDS.contains(&command) {
+                    LOSES_WORK
+                } else if command.starts_with(FRONT_COMMAND) {
+                    RUNS_FRONT
+                } else {
+                    ""
+                };
                 format!("run `{command}` with `{keys}`{mode}{loses}")
             }
             None => format!("change what `{keys}` does{mode}"),

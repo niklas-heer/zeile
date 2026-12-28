@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use zeile_core::{
-    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, LanguageId, LogicalKey, PaneId,
+    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, LanguageId, LogicalKey, PaneId, Reach,
     Revision, Severity,
 };
 use zeile_display::{RulerMark, RulerSources, collect_ruler_marks};
@@ -489,7 +489,7 @@ impl Controller {
         };
         let cmd = &toast.action_cmd;
         let command = CommandId::from_name(cmd.trim().trim_start_matches(':').trim());
-        if let Some(command) = command.filter(CommandId::is_about_text) {
+        if let Some(command) = command.filter(|c| matches!(c.reach(), Reach::Text)) {
             let Some(buffer) = self.still_open(about) else {
                 self.toast("info", "Nothing changed", "That file is not open any more.");
                 return;

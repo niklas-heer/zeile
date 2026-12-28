@@ -89,9 +89,9 @@ pub use modules::{
     resolve_shared, shared_imports,
 };
 pub use overrides::{
-    Advice, AdviceKind, INPUT_POPUPS, LOSES_WORK, LOSING_COMMANDS, MAX_POPUP_ITEMS, POPUP_DISMISS,
-    POPUP_EXPORT, POPUP_PICK, POPUP_SURFACES, PopupData, PopupItem, describe_declared, popup_reach,
-    reach_key, split_layer_key, validate_popup,
+    Advice, AdviceKind, FRONT_COMMAND, INPUT_POPUPS, LOSES_WORK, LOSING_COMMANDS, MAX_POPUP_ITEMS,
+    POPUP_DISMISS, POPUP_EXPORT, POPUP_PICK, POPUP_SURFACES, PopupData, PopupItem, RUNS_FRONT,
+    describe_declared, popup_reach, reach_key, split_layer_key, validate_popup,
 };
 pub use settings::{
     MAX_FONT_FAMILY_CHARS, MAX_THEME_NAME_CHARS, SETTINGS_CATALOG, SOURCE_ONLY_FIELDS,

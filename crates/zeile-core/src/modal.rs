@@ -599,6 +599,36 @@ pub enum CommandId {
     OpenReviews,
 }
 
+/// What a command depends on besides the window, see [`CommandId::reach`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach<'a> {
+    /// It does the same wherever the person is.
+    Window,
+    /// The text in front: what is in it, its caret, its file, or how it is shown.
+    Text,
+    /// It shows something of the plugin with this name and runs none of its actions.
+    View(&'a str),
+    /// It runs an action of the plugin with this name.
+    Action(&'a str),
+    /// It switches on keys of the plugin with this name for the text in front.
+    Keys(&'a str),
+    /// It runs an action of whichever plugin is in front.
+    Front,
+}
+
+/// The commands that take an argument after a colon.
+const ARGUMENT_FORMS: [&str; 9] = [
+    "find_char",
+    "till_char",
+    "insert_text",
+    "open_plugin_buffer",
+    "open_plugin_panel",
+    "plugin_command",
+    "plugin_mode",
+    "inspect_plugin",
+    "plugin_key_action",
+];
+
 static COMMANDS: &[(&str, CommandId, &str)] = &[
     ("move_left", CommandId::MoveLeft, "Move left"),
     ("move_right", CommandId::MoveRight, "Move right"),
@@ -1297,6 +1327,9 @@ impl CommandId {
     pub fn from_name(name: &str) -> Option<Self> {
         let name = name.trim();
         if let Some((head, arg)) = name.split_once(':') {
+            if !ARGUMENT_FORMS.contains(&head) {
+                return None;
+            }
             let first = arg.chars().next();
             return match head {
                 "find_char" => first.map(|c| Self::FindChar(c, true)),
@@ -1384,19 +1417,160 @@ impl CommandId {
         matches!(self, Self::CloseBufferForce)
     }
 
-    /// Whether this works on the text in front, so that it does something else once another
-    /// text is there.
+    /// What this depends on. Keys and notices of others are judged by it, so there is no
+    /// catch-all: a new command has to be put where it belongs.
     #[must_use]
-    pub fn is_about_text(&self) -> bool {
-        self.category() == "Editing"
-            || matches!(
-                self,
-                Self::Save
-                    | Self::CloseBuffer
-                    | Self::CloseBufferForce
-                    | Self::FormatBuffer
-                    | Self::RenameSymbol
-            )
+    pub fn reach(&self) -> Reach<'_> {
+        match self {
+            Self::PluginCommand { plugin, .. } => Reach::Action(plugin),
+            Self::PluginMode(plugin) => Reach::Keys(plugin),
+            Self::OpenPluginBuffer(plugin)
+            | Self::OpenPluginPanel(plugin)
+            | Self::InspectPlugin(plugin) => Reach::View(plugin),
+            // Whatever its name says, it is Enter on the line of the view in front.
+            Self::PluginKeyAction(_) => Reach::Front,
+            Self::MoveLeft
+            | Self::MoveRight
+            | Self::MoveUp
+            | Self::MoveDown
+            | Self::WordForward
+            | Self::WordBackward
+            | Self::WordEnd
+            | Self::LineStart
+            | Self::LineEnd
+            | Self::FirstNonBlank
+            | Self::DocStart
+            | Self::DocEnd
+            | Self::PageUp
+            | Self::PageDown
+            | Self::ExtendLine
+            | Self::SelectAll
+            | Self::FindChar(..)
+            | Self::MatchBracket
+            | Self::SearchPrompt
+            | Self::SearchNext
+            | Self::SearchPrev
+            | Self::AddCursorBelow
+            | Self::AddCursorAbove
+            | Self::KeepPrimarySelection
+            | Self::CollapseSelection
+            | Self::FlipSelection
+            | Self::InsertBefore
+            | Self::InsertAfter
+            | Self::InsertLineStart
+            | Self::InsertLineEnd
+            | Self::OpenBelow
+            | Self::OpenAbove
+            | Self::DeleteSelection
+            | Self::ChangeSelection
+            | Self::Yank
+            | Self::PasteAfter
+            | Self::PasteBefore
+            | Self::Undo
+            | Self::Redo
+            | Self::InsertText(_)
+            | Self::InsertNewline
+            | Self::Backspace
+            | Self::DeleteForward
+            | Self::Indent
+            | Self::Unindent
+            | Self::DeleteLine
+            | Self::YankLine
+            | Self::KillToLineEnd
+            | Self::SelectMode
+            | Self::Save
+            | Self::CloseBuffer
+            | Self::CloseBufferForce
+            | Self::ToggleMarkdownProjection
+            | Self::GotoDefinition
+            | Self::Hover
+            | Self::TriggerCompletion
+            | Self::RenameSymbol
+            | Self::FormatBuffer
+            | Self::NextDiagnostic
+            | Self::PrevDiagnostic
+            | Self::CheckPlugin
+            | Self::TestPlugin
+            | Self::FollowLink
+            | Self::ToggleFoldAtCursor
+            | Self::CycleGlobalFolds
+            | Self::OrgCycleTodo
+            | Self::OrgToggleCheckbox
+            | Self::OrgPromote
+            | Self::OrgDemote => Reach::Text,
+            Self::NormalMode
+            | Self::CommandMode
+            | Self::SaveAll
+            | Self::Quit
+            | Self::ClosePane
+            | Self::SplitHorizontal
+            | Self::SplitVertical
+            | Self::FocusLeft
+            | Self::FocusRight
+            | Self::FocusUp
+            | Self::FocusDown
+            | Self::FocusNextPane
+            | Self::FocusPrevPane
+            | Self::CycleNextBuffer
+            | Self::CyclePrevBuffer
+            | Self::OpenFilePicker
+            | Self::OpenGlobalSearch
+            | Self::OpenCommandPalette
+            | Self::OpenBufferPicker
+            | Self::ReloadConfig
+            | Self::ReloadPlugins
+            | Self::ToggleSidebar
+            | Self::OpenThemePicker
+            | Self::OpenKeymapPicker
+            | Self::OpenInspector
+            | Self::NewPlugin
+            | Self::SetKeymapHelix
+            | Self::SetKeymapNeovim
+            | Self::SetKeymapEmacs
+            | Self::SetKeymapDoom
+            | Self::SetKeymapVsCode
+            | Self::SetKeymapZed
+            | Self::ToggleZenMode
+            | Self::ToggleMinimalMode
+            | Self::ToggleCompactChrome
+            | Self::OpenVaultGraph
+            | Self::OpenOrgAgenda
+            | Self::ToggleTerminal
+            | Self::OpenProjects
+            | Self::ToggleAgentMode
+            | Self::ToggleAgentFollow
+            | Self::OpenWrapped
+            | Self::OpenPluginManager
+            | Self::GrowSplit
+            | Self::ShrinkSplit
+            | Self::EqualizeSplits
+            | Self::ToggleMaximizePane
+            | Self::OpenStartPage
+            | Self::ChangeZeile
+            | Self::ToggleFileTree
+            | Self::ToggleWrappedCanvas
+            | Self::ExportWrappedPng
+            | Self::OpenCheatsheet
+            | Self::OpenGitWorkbench
+            | Self::OpenSettings
+            | Self::EditConfigSource
+            | Self::ToggleLigatures
+            | Self::ToggleNerdFont
+            | Self::IncreaseFontSize
+            | Self::DecreaseFontSize
+            | Self::ResetFontSize
+            | Self::OpenReviews => Reach::Window,
+        }
+    }
+
+    /// Every command there is. One that takes an argument is there once for each form that
+    /// [`Self::from_name`] reads, with `arg`.
+    pub fn every(arg: &str) -> impl Iterator<Item = Self> {
+        let forms: Vec<Self> = ARGUMENT_FORMS
+            .iter()
+            .filter_map(|form| Self::from_name(&format!("{form}:{arg}")))
+            .collect();
+        Self::all().cloned().chain(forms)
     }
 
     /// The command-palette group: `"Navigation"`, `"Editing"`, `"Search"`,
@@ -6289,6 +6463,22 @@ mod tests {
             Some(CommandId::OpenFilePicker)
         );
         assert_eq!(CommandId::from_name("nope"), None);
+    }
+
+    /// `every` is what others are checked against, so nothing may be missing from it.
+    #[test]
+    fn every_command_with_an_argument_is_listed() {
+        let forms: Vec<_> = CommandId::every("board:mark").collect();
+        assert_eq!(forms.len(), CommandId::all().count() + ARGUMENT_FORMS.len());
+        for c in &forms {
+            assert_eq!(CommandId::from_name(&c.name()).as_ref(), Some(c));
+        }
+        let board = |c: &CommandId| match c.reach() {
+            Reach::View(p) | Reach::Keys(p) | Reach::Action(p) => p.starts_with("board"),
+            Reach::Front => true,
+            Reach::Window | Reach::Text => false,
+        };
+        assert_eq!(forms.iter().filter(|c| board(c)).count(), 6);
     }
 
     const STUDIO_COMMANDS: [(CommandId, &str, &str); 8] = [

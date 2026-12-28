@@ -1,6 +1,8 @@
 //! An agent binds keys: at once where they did nothing, and after a yes where they did.
 
-use zeile_core::{KeyAction, KeyTrie, Mode};
+use std::collections::BTreeMap;
+
+use zeile_core::{CommandId, KeyAction, KeyTrie, Mode};
 
 use super::*;
 
@@ -1081,6 +1083,67 @@ fn a_free_key_that_runs_what_somebody_else_made_is_asked_about() {
     w.enter();
     let lines = w.c.capability_prompt().unwrap().lines.join("\n");
     assert!(lines.contains("plugin_command:live_binder:mark"), "{lines}");
+}
+
+/// Every command there is, also those that take an argument, as a free key of a session that
+/// did not make the module `binder`.
+#[test]
+fn every_command_that_reaches_somebody_elses_action_asks() {
+    let mut w = Window::open("keys-every-command");
+    let mut one = w.granted("One", INTERFACE);
+    w.module(&mut one, put("binder", &binder(""), None, LivePlace::Right));
+    let mut two = w.granted("Two", INTERFACE);
+    let clients = w.ui().clients.clone();
+    let session = clients.iter().find(|c| c.name == "Two").unwrap();
+    let session = session.session.clone();
+    // These run somebody else's action, or are the ways out.
+    let asks = [
+        "close_buffer_force",
+        "open_command_palette",
+        "backspace",
+        "change_zeile",
+        "delete_forward",
+        "insert_text:live_binder:mark",
+        "normal_mode",
+        "open_plugin_manager",
+        "plugin_command:live_binder:mark",
+        "plugin_key_action:live_binder:mark",
+        "plugin_mode:live_binder",
+        "quit",
+        "redo",
+        "reload_config",
+        "reload_plugins",
+        "save",
+        "save_all",
+        "undo",
+    ];
+    let mut found = Vec::new();
+    for command in CommandId::every("live_binder:mark").chain([
+        CommandId::PluginMode("live_binder".into()),
+        CommandId::OpenPluginBuffer("live_binder".into()),
+        CommandId::OpenPluginPanel("live_binder".into()),
+    ]) {
+        let keys = BTreeMap::from([("C-y".to_owned(), command.name())]);
+        if !w.c.lost_to(&session, &keys).unwrap().is_empty() {
+            found.push(command.name());
+        }
+    }
+    found.sort();
+    let mut asks = asks.map(str::to_owned);
+    asks.sort();
+    // `plugin_mode:live_binder:mark` is about a plugin of that name, and there is none.
+    assert_eq!(found, asks);
+
+    // What the key does in a plugin's view is not in its name, so the question says it.
+    let status = w.binds(&mut two, &[("C-t", Some("plugin_key_action:noop"))]);
+    assert_eq!(status.keys_waiting.len(), 1, "{status:?}");
+    assert_eq!(w.bound("C-t"), None);
+    w.enter();
+    let lines = w.c.capability_prompt().unwrap().lines.join("\n");
+    assert!(
+        lines.contains("`plugin_key_action:noop`, which does what Enter does"),
+        "{lines}"
+    );
 }
 
 /// The same for the keys a live module brings along, also when it had the key before.
