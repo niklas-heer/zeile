@@ -10,9 +10,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use zeile_core::{Keymap, KeymapPreset};
+use zeile_plugin_host::authoring::KeysOver;
 use zeile_plugin_host::{
     CapabilityLockfile, ConfigManager, ExploreSummary, HostSnapshot, PluginBrokerPolicy,
-    PluginImpactSummary, PluginSupervisor, explore_resolved,
+    PluginImpactSummary, PluginSupervisor, binding_target, explore_resolved,
 };
 use zeile_services::{StatsPeriod, StatsStore, WrappedReport};
 
@@ -664,13 +666,31 @@ fn with_fields(mut json: Value, fields: &[(&str, Value)]) -> Value {
     json
 }
 
+/// The keymap a plugin's keys lie on: the home from `config.mr` with the bindings that are not
+/// the ones every config starts with.
+fn own_keymap(config: &ConfigManager) -> Keymap {
+    let config = config.config();
+    let mut keymap = Keymap::for_preset(KeymapPreset::parse(&config.keymap).unwrap_or_default());
+    let defaults = ConfigManager::load_default();
+    let defaults = &defaults.config().keybindings;
+    let own = config.keybindings.iter();
+    let own = own
+        .filter(|(key, value)| defaults.get(*key) != Some(*value))
+        .map(|(key, value)| (key.clone(), binding_target(value)))
+        .collect();
+    // A mistake in the config is not one of the plugin, and the editor tells about it.
+    let _ = keymap.apply_config(&own);
+    keymap
+}
+
 fn plugin_check(env: &CliEnv, spec: &str, tests: bool) -> Result<Report, Failure> {
     use std::fmt::Write as _;
     let plugin = resolve_plugin_source(env, spec)?;
-    let report = zeile_plugin_host::authoring::check_source_with_modules(
+    let report = zeile_plugin_host::authoring::check_source_over(
         &plugin.source,
         tests,
         env.modules().as_ref(),
+        KeysOver::Person(&own_keymap(&env.config())),
     );
     let mut text = format!("{} · {}\n", plugin.name, report.summary);
     let mut messages = Vec::new();

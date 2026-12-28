@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zeile_core::{CommandId, Displaced, KeyLayer, Keymap, KeymapError, KeymapPreset, Severity};
+use zeile_plugin_host::{binding_command, binding_target, plugin_layer};
 use zeile_protocol::{Extensions, key_reach};
 
 use crate::advice::AdviceTable;
@@ -78,14 +79,6 @@ fn overrides(spec: &Extensions) -> bool {
 }
 
 impl Controller {
-    /// `plugin.NAME` in a binding opens that plugin's buffer.
-    pub(crate) fn binding_target(value: &str) -> String {
-        value.strip_prefix("plugin.").map_or_else(
-            || value.to_owned(),
-            |name| format!("open_plugin_buffer:{name}"),
-        )
-    }
-
     /// The config's keybindings as override entries: `plugin.NAME` becomes
     /// `open_plugin_buffer:NAME`. A hand-written `config.mr` is honored entry by entry.
     /// The embedded default config, and a `config.mr` Zeile rendered from it (the Config
@@ -100,13 +93,13 @@ impl Controller {
         keybindings
             .iter()
             .filter(|(k, v)| user || self.default_bindings.get(*k) != Some(*v))
-            .map(|(k, v)| (k.clone(), Self::binding_target(v)))
+            .map(|(k, v)| (k.clone(), binding_target(v)))
             .collect()
     }
 
     /// The keymap of home `preset` with the person's own bindings, before any layer, and what
     /// is wrong with those.
-    fn own_keymap(&self, preset: KeymapPreset) -> (Keymap, Result<usize, Vec<Problem>>) {
+    pub(crate) fn own_keymap(&self, preset: KeymapPreset) -> (Keymap, Result<usize, Vec<Problem>>) {
         self.keymap_with(preset, &self.config.config().keybindings)
     }
 
@@ -128,7 +121,7 @@ impl Controller {
                 .default_bindings
                 .iter()
                 .filter(|(k, _)| k.starts_with("space i "))
-                .map(|(k, v)| (k.clone(), Self::binding_target(v)))
+                .map(|(k, v)| (k.clone(), binding_target(v)))
                 .collect();
             if let Err(errors) = km.apply_overrides(&group) {
                 let text = format!("Invalid plugin shortcut: {errors:?}");
@@ -466,27 +459,7 @@ impl Controller {
 
 /// The command a live session or `config.mr` means by `value`.
 pub(crate) fn live_binding(value: &str) -> Option<(CommandId, Option<String>)> {
-    CommandId::from_name(&Controller::binding_target(value)).map(|command| (command, None))
-}
-
-/// The keys `spec` binds. A value that is one of the plugin's own commands means that action,
-/// and anything else a command as in `config.mr`.
-fn plugin_layer(
-    owner: &str,
-    name: &str,
-    spec: &Extensions,
-    preset: KeymapPreset,
-) -> Result<KeyLayer, KeymapError> {
-    KeyLayer::parse(owner, &spec.keys, preset, |value| {
-        let own = spec.commands.get(value).map(|label| {
-            let command = CommandId::PluginCommand {
-                plugin: name.to_owned(),
-                action: value.to_owned(),
-            };
-            (command, Some(label.clone()))
-        });
-        own.or_else(|| live_binding(value))
-    })
+    binding_command(value).map(|command| (command, None))
 }
 
 #[cfg(test)]

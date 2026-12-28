@@ -7892,6 +7892,49 @@ fn cli_plugin_checks_and_test_failures_have_machine_readable_locations() {
 }
 
 #[test]
+fn cli_plugin_check_tries_the_keys_on_the_keymap_of_the_person() {
+    let dir = test_dir("cli-plugin-keys");
+    let env = cli_env(&dir);
+    let check = |keys: &str| {
+        let source = format!(
+            "import editor\npub pure fn extensions() -> editor.Extensions {{ \
+             editor.Extensions(keys: [{keys}]) }}\n\
+             pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}\n\
+             pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{ state }}\n\
+             pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{ editor.PluginView() }}\n"
+        );
+        std::fs::write(dir.join("keys.mr"), source).unwrap();
+        cli(&env, &["plugin", "check", "keys.mr"])
+    };
+    let configure = |fields: &str| {
+        let config = env.config_path.as_ref().unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let text = format!(
+            "import editor\npub pure fn config() -> editor.EditorConfig {{ editor.EditorConfig({fields}) }}\n"
+        );
+        std::fs::write(config, text).unwrap();
+    };
+    let saves = r#""insert:C-s": "move_down""#;
+    let (code, out, _) = check(saves);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("warning keys: ") && out.contains("VS Code"),
+        "{out}"
+    );
+    configure(r#"keymap: "vscode""#);
+    let (code, out, _) = check(saves);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("Choose another key."), "{out}");
+    // A key the person gave to a sealed command is sealed too.
+    let free = r#""g x": "move_down""#;
+    configure("");
+    assert_eq!(check(free).0, 0);
+    configure(r#"keybindings: ["g x": "save"]"#);
+    let (code, out, _) = check(free);
+    assert!(code == 1 && out.contains("runs `save`"), "{out}");
+}
+
+#[test]
 fn morrow_release_copy_install_permissions_and_restart() {
     let dir = test_dir("local-copy");
     let path = dir.join("config.mr");

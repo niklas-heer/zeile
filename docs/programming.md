@@ -188,7 +188,7 @@ pub pure fn extensions() -> editor.Extensions {
 }
 ```
 
-The value in `keys` is one of your own `commands`, or a command as in `keybindings`. A key counts in normal mode unless it starts with `insert:` or `select:`. Your keys lie over those of `config.mr` and of the plugins listed before yours. If one of them is wrong, Zeile uses none of them and tells the user why.
+The value in `keys` is one of your own `commands`, or a command as in `keybindings`. A key counts in normal mode unless it starts with `insert:` or `select:`. Your keys lie over those of `config.mr` and of the plugins listed before yours. If one of them is wrong, Zeile uses none of them and tells the user why. `zeile plugin check` tells you before that.
 
 `Before` and `After` run your action next to the command. `Instead` runs it in place of the command. If several plugins declare `Instead` for one command, the last one in the `plugins` list counts. The action gets the name of the command in `text_arg` and 1 in `int_arg`. It runs however the user starts the command: with a key, from the palette, on the `:` line or with a button.
 

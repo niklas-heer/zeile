@@ -26,6 +26,8 @@ zeile live bind insert:A-j null
 
 The second line gives the key back. If the key did something before, Zeile asks you first and names both commands. It [asks again](live.md#try-a-key) when the key would take away something else later.
 
+If one key of a plugin is wrong, Zeile uses none of its keys. `zeile plugin check` finds such keys before you install the plugin, and says what to do. It tries them on the keymap in your `config.mr`. If another keymap does not take them, you get a warning.
+
 The later layer wins: the keymap, `config.mr`, plugins as `config.mr` lists them, live sessions. The key hints and the shortcut guide (`Shift+F1`) show what counts now.
 
 ## Change a built-in command

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use zeile_core::{CommandId, KeyRun, PausedStep, Severity, StepMark};
-use zeile_plugin_host::{AdviceLimits, PluginVersion};
+use zeile_plugin_host::{AdviceLimits, PluginVersion, advised_command};
 use zeile_protocol::{Action, Advice as Declared, AdviceKind};
 use zeile_ui_rune::UiCommand;
 
@@ -38,18 +38,9 @@ impl AdviceTable {
     pub(crate) fn add(&mut self, plugin: &str, declared: &[Declared]) -> Result<(), String> {
         let mut entries = Vec::with_capacity(declared.len());
         for advice in declared {
-            // Commands with an argument belong to a plugin or stand for typed text.
-            let known = CommandId::from_name(&advice.command)
-                .filter(|command| !advice.command.contains(':') && !command.name().contains(':'));
-            let Some(command) = known else {
-                return Err(format!("There is no command `{}`.", advice.command));
-            };
-            if command.is_sealed() {
-                return Err(format!("`{}` always works as it is.", advice.command));
-            }
             entries.push(Entry {
                 plugin: plugin.to_owned(),
-                command,
+                command: advised_command(advice)?,
                 kind: advice.kind,
                 action: advice.action.clone(),
             });

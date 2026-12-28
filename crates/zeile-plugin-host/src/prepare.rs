@@ -31,7 +31,7 @@ use zeile_protocol::{
     compile_builtin_plugin, decode_view, resolve_shared, shared_imports,
 };
 
-use crate::authoring::{AuthoringReport, MessageKind, check_and_compile};
+use crate::authoring::{AuthoringReport, KeysOver, MessageKind, check_and_compile};
 use crate::bridge::{HostSnapshot, PluginBrokerPolicy, WriteAccess};
 use crate::capabilities::{ApprovedPlugin, CapabilityLockfile, source_sha256};
 use crate::kept::KeptFile;
@@ -702,7 +702,7 @@ fn compile_job(job: &PrepareJob, source: JobSource) -> Result<Option<Ready>, Box
         let mut failure = Failure::new(Stage::Resolve, LiveErrorCode::Compile, error.to_string())
             .of_source(&source_sha256(&text), direct_shared_modules(&text));
         if job.is_live() {
-            let (report, _) = check_and_compile(&text, false, &modules);
+            let (report, _) = check_and_compile(&text, false, &modules, KeysOver::Running);
             failure.message = compile_message(&report);
             failure.diagnostics = live_diagnostics(&report);
         }
@@ -767,7 +767,7 @@ fn compile_live(
 ) -> Result<CompiledModule, String> {
     // The modules already read: another read could see other text than the hash covers.
     let modules = InMemoryModules(resolved.modules.clone());
-    let (report, compiled) = check_and_compile(&resolved.root, true, &modules);
+    let (report, compiled) = check_and_compile(&resolved.root, true, &modules, KeysOver::Running);
     *diagnostics = live_diagnostics(&report);
     if !report.ok {
         return Err(compile_message(&report));

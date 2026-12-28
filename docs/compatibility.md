@@ -27,6 +27,8 @@ You can now [restyle every part of the window](styling.md), and plugins can [cha
 
 Programs that talk to a live session as in 1.8 need no change. For the new style rules, `null` for one property takes back that property. A rule with only a part and a state takes back everything the session set there.
 
+`zeile plugin check` now also refuses `keys` and `advice` that the editor would not use.
+
 ## Moving from 1.7
 
 Copying, cutting and deleting now put the text on the clipboard you share with your other apps, in every keymap. `y`, `d` and `x` in Helix and Neovim do this too, and `p` pastes what another app copied. So if you delete text in Zeile, it replaces what you copied before.
