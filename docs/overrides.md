@@ -90,3 +90,5 @@ These commands, and the keys that run them, always do what Zeile says: save, und
 Nothing can step in when you press `Escape`. No plugin or live session can bind this key. If `Escape` runs a command that a plugin changed, you get the built-in command.
 
 `Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) suspends the keys, overrides, popups and styles of all plugins and live sessions. It works in every window and at any time. Press it again to bring them back.
+
+It also ends a [plugin mode](editing-layers.md), a [typing filter](workshop.md) and a half-typed key sequence. These do not come back with the second press. Start them again if you still want them.

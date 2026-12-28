@@ -113,17 +113,38 @@ fn agree(agreed: &mut Vec<Displaced>, lost: Vec<Displaced>) -> Vec<Displaced> {
     new
 }
 
-/// Adds the keys a session may take, because the person agreed, to what its client `keeps`.
-pub(super) fn add_agreed_keys(keeps: &mut Vec<(String, Vec<String>)>, agreed: &[Displaced]) {
-    if agreed.is_empty() {
+/// Adds the keys a client may take, because the person agreed, to what it `keeps`.
+///
+/// The window shortens the names in brackets but never the permission, so every key is part
+/// of that.
+pub(super) fn add_agreed_keys<'a>(
+    keeps: &mut Vec<(String, Vec<String>)>,
+    agreed: impl Iterator<Item = &'a Displaced>,
+) {
+    let keys: BTreeSet<_> = agreed.map(|lost| (lost.mode, &lost.key)).collect();
+    if keys.is_empty() {
         return;
     }
-    let keys: BTreeSet<String> = agreed.iter().map(|lost| lost.key.clone()).collect();
-    let wish = prompt::wish(CapabilityKind::BindKeys);
-    if let Some((_, whose)) = keeps.iter_mut().find(|(may, _)| may == wish) {
-        whose.extend(keys);
-    } else {
-        keeps.push((wish.to_owned(), keys.into_iter().collect()));
+    let (these, do_, count) = match keys.len() {
+        1 => ("this key", "does", "1 key".to_owned()),
+        n => ("these keys", "do", format!("{n} keys")),
+    };
+    let keys: Vec<_> = keys.iter().map(|(m, key)| spoken_key(*m, key)).collect();
+    let may = format!("change what {these} {do_}: {}", keys.join(", "));
+    // It says more than the names of the modules.
+    keeps.retain(|(may, _)| may != prompt::wish(CapabilityKind::BindKeys));
+    keeps.push((may, vec![count]));
+}
+
+/// The plugin `command` is about.
+const fn plugin_of(command: &mut CommandId) -> Option<&mut String> {
+    match command {
+        CommandId::PluginCommand { plugin, .. }
+        | CommandId::OpenPluginBuffer(plugin)
+        | CommandId::OpenPluginPanel(plugin)
+        | CommandId::PluginMode(plugin)
+        | CommandId::InspectPlugin(plugin) => Some(plugin),
+        _ => None,
     }
 }
 
@@ -212,8 +233,38 @@ impl Controller {
         bound.sort_by_key(|s| s.bound);
         bound
             .into_iter()
-            .map(|s| (s.client.clone(), s.keys.clone()))
+            .map(|s| (s.client.clone(), self.with_target(&s.keys)))
             .collect()
+    }
+
+    /// `keys` without those for a plugin or an action that is gone. What lies beneath works
+    /// again until it comes back.
+    fn with_target(&self, keys: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut keys = keys.clone();
+        keys.retain(|_, command| !self.target_is_gone(command));
+        keys
+    }
+
+    /// Whether binding value `command` is about a plugin or an action that does not exist. One
+    /// that only waits, such as for a file of its language, does.
+    fn target_is_gone(&self, command: &str) -> bool {
+        let Some((mut command, _)) = live_binding(command) else {
+            return false;
+        };
+        let Some(name) = plugin_of(&mut command).map(|name| plugin_name(name)) else {
+            return false;
+        };
+        let Some(plugin) = self.plugins.plugin(&name) else {
+            return true;
+        };
+        let spec = plugin.module.as_ref().map(|m| &m.extensions);
+        match (&command, spec) {
+            (CommandId::PluginCommand { action, .. }, Some(spec)) => {
+                !spec.commands.contains_key(action)
+            }
+            (CommandId::PluginMode(_), Some(spec)) => spec.mode_keys.is_empty(),
+            _ => false,
+        }
     }
 
     /// The bindings that `session` would take away if it had exactly `keys`, or why it
@@ -529,6 +580,12 @@ impl Controller {
         self.live.keys.rev += 1;
     }
 
+    /// What the person agreed to lose to the keys of live module `name`.
+    pub(super) fn agreed_keys(&self, name: &str) -> &[Displaced] {
+        let keys = self.live.keys.modules.get(name);
+        keys.map_or(&[], |keys| &keys.agreed)
+    }
+
     /// Live module `name` is gone, or belongs to another agent.
     pub(super) fn forget_module_keys(&mut self, name: &str) {
         if self.live.keys.modules.remove(name).is_some() {
@@ -823,7 +880,7 @@ impl Controller {
     }
 
     /// Whether any session has keys that are not in `config.mr`.
-    pub(super) fn has_live_keys(&self) -> bool {
+    pub(crate) fn has_live_keys(&self) -> bool {
         self.live.sessions.list.iter().any(|s| !s.keys.is_empty())
     }
 
@@ -848,7 +905,7 @@ impl Controller {
                 if !session.is_empty() && id != session {
                     continue;
                 }
-                if !self.is_in_force(&key, &command) {
+                if self.target_is_gone(&command) || !self.is_in_force(&key, &command) {
                     off.insert(key);
                 } else if let Some(module) = self.live_plugin_of(&command) {
                     not_yet.insert(module);
@@ -997,39 +1054,27 @@ impl Controller {
 
     /// The live module that binding value `command` is about.
     fn live_plugin_of(&self, command: &str) -> Option<String> {
-        let plugin = match CommandId::from_name(command)? {
-            CommandId::PluginCommand { plugin, .. }
-            | CommandId::OpenPluginBuffer(plugin)
-            | CommandId::OpenPluginPanel(plugin)
-            | CommandId::PluginMode(plugin)
-            | CommandId::InspectPlugin(plugin) => plugin,
-            _ => return None,
-        };
-        self.is_live(&plugin).then_some(plugin)
+        let mut command = CommandId::from_name(command)?;
+        let plugin = plugin_of(&mut command)?;
+        self.is_live(plugin).then(|| plugin.clone())
     }
 
     /// Live module `live` was kept as plugin `name`, and keys that were about it still are.
     pub(super) fn live_keys_follow(&mut self, live: &str, name: &str) {
-        let follow = |command: &mut String| {
-            if let Some((what, rest)) = command.split_once(':') {
-                let (plugin, action) = rest.split_once(':').unwrap_or((rest, ""));
-                if plugin == live {
-                    let action = if action.is_empty() {
-                        String::new()
-                    } else {
-                        format!(":{action}")
-                    };
-                    *command = format!("{what}:{name}{action}");
-                }
+        let rename = |command: &mut CommandId| {
+            let plugin = plugin_of(command).filter(|plugin| *plugin == live);
+            plugin.map(|plugin| name.clone_into(plugin)).is_some()
+        };
+        let follow = |written: &mut String| {
+            if let Some(mut command) = CommandId::from_name(written)
+                && rename(&mut command)
+            {
+                *written = command.name();
             }
         };
         let follow_loss = |lost: &mut Displaced| {
             follow(&mut lost.was);
-            if let Some(now) = &mut lost.now {
-                let mut name = now.name();
-                follow(&mut name);
-                *now = CommandId::from_name(&name).unwrap_or_else(|| now.clone());
-            }
+            lost.now.as_mut().map(rename);
         };
         for own in &mut self.live.sessions.list {
             own.keys.values_mut().for_each(follow);

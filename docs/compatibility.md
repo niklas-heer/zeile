@@ -23,7 +23,7 @@ The public interface is the Morrow source in [editor.mr](../plugins/editor.mr). 
 
 You can now [restyle every part of the window](styling.md), and plugins can [change keys, commands and popups](overrides.md). Your configuration, themes and plugins work as before, and nothing looks different until you set a style.
 
-`Ctrl+Alt+Escape` now also switches off the styles, keys, command changes and popups of installed plugins. A second press brings everything back. Before, it only paused live changes, and a second press did nothing.
+`Ctrl+Alt+Escape` now also switches off the styles, keys, command changes and popups of installed plugins. It also ends a plugin mode and a typing filter. A second press brings everything back except those two. Before, it only paused live changes, and a second press did nothing.
 
 ## Moving from 1.7
 

@@ -59,7 +59,7 @@ impl Layers {
 type Problem = (Severity, String);
 
 /// How the person switches everything off, as the window names it.
-const WAY_OUT: &str = if cfg!(target_os = "macos") {
+pub(super) const WAY_OUT: &str = if cfg!(target_os = "macos") {
     "⌃⌥Esc"
 } else {
     "Ctrl+Alt+Escape"
@@ -301,11 +301,16 @@ impl Controller {
         }
     }
 
-    /// Running plugins that change keys or commands, by name, with their generation.
+    /// Running plugins that change keys or commands, by name, with their generation. A live
+    /// key can run a command of any plugin, so all of them count while there is one.
     fn layered_plugins(&self) -> impl Iterator<Item = (&str, u64)> {
+        let any = self.has_live_keys();
         self.plugins
             .active_plugins()
-            .filter(|p| p.module.as_ref().is_some_and(|m| overrides(&m.extensions)))
+            .filter(move |p| {
+                let spec = p.module.as_ref().map(|m| &m.extensions);
+                spec.is_some_and(|spec| any || overrides(spec))
+            })
             .filter(|p| self.extension(&p.name).is_some())
             .map(|p| (p.name.as_str(), p.generation))
     }
@@ -414,6 +419,7 @@ impl Controller {
         self.suspension = Some(Suspension { paused_live });
         // Whatever is open may be drawn or filled by one of them.
         self.close_overlay();
+        self.drop_plugin_typing();
         if paused_live {
             self.pause_live();
         }
@@ -421,7 +427,7 @@ impl Controller {
         self.settle_suspension(
             "Only your own setup is on",
             &format!(
-                "Styles, keys, commands and popups of plugins and live sessions are off. \
+                "Styles, keys, modes, commands and popups of plugins and live sessions are off. \
                  {WAY_OUT} brings them back."
             ),
         );

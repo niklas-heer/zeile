@@ -3396,18 +3396,31 @@ impl Keymap {
     }
 
     /// What `key` does in `mode` although nothing is bound to it, by name, and the command if
-    /// it is one. A binding that starts with `key` ends that.
+    /// a binding to that one does the same. A binding that starts with `key` ends that.
     fn without_binding(&self, mode: Mode, key: KeyInput) -> Option<(String, Option<CommandId>)> {
         if self.lookup(mode, &[key]).is_some() {
             return None;
         }
+        let only = |what: &str| Some((what.to_owned(), None));
         let region = mode == Mode::Select && self.preset.default_mode() == Mode::Insert;
         let command = match key.clipboard_letter() {
             // It pastes at the caret, which no command does.
-            Some('v') => return Some(("paste".to_owned(), None)),
+            Some('v') => return only("paste"),
             Some('c') => CommandId::Yank,
             Some(_) => CommandId::DeleteSelection,
-            None => region.then(|| key.region_edit())??,
+            None if region => match key.region_edit()? {
+                // The command alone leaves the text of the region where it is.
+                CommandId::InsertNewline => return only("replace_region_with_newline"),
+                command => command,
+            },
+            // It runs what the marked line of a plugin's buffer offers.
+            None if mode == Mode::Select
+                && key.key == LogicalKey::Enter
+                && !key.has_modifiers() =>
+            {
+                return only("run_plugin_line");
+            }
+            None => return None,
         };
         Some((command.name(), Some(command)))
     }

@@ -193,7 +193,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Keep the keys** | Writes the keys a client bound to `keybindings` in `config.mr`. A key that does not work now, or would not do the same from there, is left out, and Zeile names it. Click a change of keys in the bar to find this button. | `:live keep keys` |
 | **End** | Stops the agents, disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
-`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) works at any time and in every window, also while Zeile asks you something. It switches off the styles, keys, command changes and popups of every plugin and pauses live changes. What you set in `config.mr` stays. Use it when something gets in your way. Press it again to bring everything back. If live changes were paused before, they stay paused. If a client is just asking to connect, this also denies it.
+`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) works at any time and in every window, also while Zeile asks you something. It switches off the styles, keys, command changes and popups of every plugin and pauses live changes. What you set in `config.mr` stays. Use it when something gets in your way. It also ends a [plugin mode](editing-layers.md) and a typing filter, which you start again yourself. Press it again to bring everything else back. If live changes were paused before, they stay paused. If a client is just asking to connect, this also denies it.
 
 **Resume**, `:live resume`, or Enter in the Ask field once you typed a wish also bring everything back.
 
@@ -218,6 +218,8 @@ zeile> :bind C-y null
 A key counts in normal mode unless you put `insert:` or `select:` in front. The command is one you could write in `keybindings`, or `MODULE:COMMAND` for a command of a live module. `null` gives the key back. `:api bind` followed by a word searches the commands.
 
 A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. The shortcuts for copy, cut and paste count too. Your yes holds until you undo the change or end the session. If you hand the work to another agent, the keys go.
+
+When a module goes, the keys that ran its commands do again what they did before. They are not kept either. If the client adds the module again, they work again.
 
 Your yes is only about what you were shown. If you later bind the same key in `config.mr`, choose another keymap or add a plugin that uses it, the key does what you set up. Zeile then asks whether the client may take it again. The other keys of the client go on. This is the same for the keys of a live module.
 
@@ -308,7 +310,7 @@ The part comes first, with a state behind the colon if you want only that one. `
 
 Styles stack. The theme comes first, then `config.mr`, then plugins as `config.mr` lists them, then live sessions in the order they changed the look, then what you change yourself in the [Style view](inspect.md#change-how-a-part-looks). The later one wins. A rule for a state, such as `editor.caret:insert`, wins over one for the part in general.
 
-Clients connect through a socket in a private folder that only your user account can open. It is not reachable over the network. A program that already runs as you can still ask, so check the name and the code before you allow a client. If a new client uses the name of an earlier one, the window says which modules it would take over. It also names everything you allowed them before, with the modules in brackets, such as “Already allowed: change your text (mark, notes), read your terminal (log).” For keys, the brackets name the keys. A yes leaves that allowed. Code you wrote yourself stays safe: the new client has to read it before it can replace it.
+Clients connect through a socket in a private folder that only your user account can open. It is not reachable over the network. A program that already runs as you can still ask, so check the name and the code before you allow a client. If a new client uses the name of an earlier one, the window says which modules it would take over. It also names everything you allowed them before, with the modules in brackets, such as “Already allowed: change your text (mark, notes), read your terminal (log).” Keys are all listed, such as “change what these keys do: `C-y`, `C-j` in insert mode (2 keys)”. A yes leaves that allowed. Code you wrote yourself stays safe: the new client has to read it before it can replace it.
 
 ## When something goes wrong
 

@@ -248,6 +248,9 @@ impl Controller {
             self.leave_plugin_mode("toggle");
             return;
         }
+        if !self.may_take_typing() {
+            return;
+        }
         let Some(spec) = self.extension(plugin).filter(|s| !s.mode_keys.is_empty()) else {
             self.status(Severity::Error, format!("No active mode for {plugin}"));
             return;
@@ -302,6 +305,23 @@ impl Controller {
         if let Some((owner, action)) = exit {
             self.dispatch_plugin_action(&owner, Action::new(&action).with_text(reason));
         }
+    }
+
+    /// Ends the mode of a plugin, its typing filter and every chord, without a word to the
+    /// plugin.
+    fn drop_plugin_typing(&mut self) {
+        self.extensions.layer = None;
+        self.extensions.filter = None;
+        self.ws.keymap_mut().reset_pending();
+    }
+
+    /// Whether plugins may take what the person types. Says so when they may not.
+    fn may_take_typing(&mut self) -> bool {
+        if self.suspended() {
+            let text = format!("Plugins are off. {} brings them back.", layers::WAY_OUT);
+            self.status(Severity::Info, text);
+        }
+        !self.suspended()
     }
 
     fn current_layer(&self) -> Option<&KeyLayer> {

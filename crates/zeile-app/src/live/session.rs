@@ -235,7 +235,9 @@ impl Controller {
         let modules: Vec<String> = modules.unwrap_or_default();
         let mut keeps = self.keeps(&modules);
         if let Some(i) = session {
-            super::keys::add_agreed_keys(&mut keeps, &sessions.list[i].allowed);
+            let theirs = modules.iter().flat_map(|name| self.agreed_keys(name));
+            let agreed = sessions.list[i].allowed.iter().chain(theirs);
+            super::keys::add_agreed_keys(&mut keeps, agreed);
         }
         Some(LiveGrantPrompt {
             id: knock.id,

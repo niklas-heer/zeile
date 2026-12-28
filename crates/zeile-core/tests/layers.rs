@@ -148,8 +148,17 @@ fn what_replaces_a_marked_region_counts_too() {
             assert_eq!(taken.is_err(), marks, "{preset} {key}: {taken:?}");
         }
         if marks {
+            // The region goes first, so the plain command is no substitute.
+            for command in ["move_down", "insert_newline"] {
+                let lost = put(&mut home.clone(), &[("select:ret", command)]).unwrap();
+                let was = "replace_region_with_newline";
+                assert_eq!(lost, [("ret".to_owned(), was.to_owned())], "{preset}");
+            }
+        } else {
+            // Enter runs the marked line of a plugin's buffer.
             let lost = put(&mut home.clone(), &[("select:ret", "move_down")]).unwrap();
-            assert_eq!(lost, [("ret".to_owned(), "insert_newline".to_owned())]);
+            let was = "run_plugin_line";
+            assert_eq!(lost, [("ret".to_owned(), was.to_owned())], "{preset}");
         }
     }
 }

@@ -838,8 +838,8 @@ fn a_client_that_comes_back_shows_which_keys_it_may_take() {
     next.send(hello("Agent", None)).unwrap();
     w.until("the question", |w| w.ui().grant.is_some());
     let keeps = w.ui().grant.clone().unwrap().keeps;
-    let keys = ("change what some keys do".to_owned(), vec!["d".to_owned()]);
-    assert_eq!(keeps, [keys]);
+    let keys = "change what this key does: `d`".to_owned();
+    assert_eq!(keeps, [(keys, vec!["1 key".to_owned()])]);
 }
 
 #[test]
@@ -882,4 +882,114 @@ fn a_new_loss_asks_about_the_whole_key_again() {
         w.bound("C-y").as_deref(),
         Some("plugin_command:live_binder:mark")
     );
+}
+
+#[test]
+fn a_client_that_comes_back_shows_every_key_of_its_modules_too() {
+    let mut w = Window::open("keys-back-module");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let source = binder(r#""C-y": "mark""#);
+    w.module(&mut agent, put("binder", &source, None, LivePlace::Right));
+    write_config(&mut w, r#""C-y": "move_up""#);
+    w.say_yes();
+    w.frame();
+    assert_eq!(
+        w.bound("C-y").as_deref(),
+        Some("plugin_command:live_binder:mark")
+    );
+    let keys = ["d", "x", "insert:C-v", "C-v"].map(|key| (key, Some("move_down")));
+    w.binds(&mut agent, &keys);
+    w.say_yes();
+    w.frame();
+    drop(agent);
+    w.until("it to leave", |w| {
+        w.c.live.sessions.list.iter().all(|s| !s.is_connected())
+    });
+    let mut next = w.client();
+    next.send(hello("Agent", None)).unwrap();
+    w.until("the question", |w| w.ui().grant.is_some());
+    // The window cuts what is in brackets, so no key may be there.
+    let keeps = w.ui().grant.clone().unwrap().keeps;
+    let all = "change what these keys do: `C-v`, `C-y`, `d`, `x`, `C-v` in insert mode";
+    assert_eq!(keeps, [(all.to_owned(), vec!["5 keys".to_owned()])]);
+}
+
+#[test]
+fn enter_over_a_marked_region_asks_even_for_the_same_command() {
+    let mut w = Window::open("keys-region-enter");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.c.set_keymap_preset(zeile_core::KeymapPreset::Emacs);
+    let path = w.dir.join("demo.txt");
+    w.c.open_text(&path, "abc", LanguageId::Plain);
+    let status = w.binds(&mut agent, &[("select:enter", Some("insert_newline"))]);
+    assert_eq!(status.keys_waiting.len(), 1);
+    w.enter();
+    assert!(
+        lines(&w)[0].contains("replace_region_with_newline"),
+        "{:?}",
+        lines(&w)
+    );
+    w.say_no();
+    for key in ["C-e", "C-space", "C-b", "ret"] {
+        w.key(KeyInput::parse(key).unwrap());
+    }
+    assert_eq!(w.c.ws.active_text().unwrap().to_string(), "ab\n");
+}
+
+#[test]
+fn a_key_without_its_module_gives_way_and_is_not_kept() {
+    let mut w = Window::open("keys-target-gone");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.module(
+        &mut agent,
+        put("binder", &binder(""), None, LivePlace::Right),
+    );
+    let before = w.bound("d");
+    let keys = [("C-y", Some("binder:mark")), ("d", Some("binder:mark"))];
+    w.binds(&mut agent, &keys);
+    w.say_yes();
+    w.frame();
+    let mark = Some("plugin_command:live_binder:mark");
+    assert_eq!(w.bound("d").as_deref(), mark);
+    let name = "binder".to_owned();
+    w.call(&mut agent, LiveRequest::Remove { name }).unwrap();
+    w.frame();
+    assert_eq!(w.bound("C-y"), None);
+    assert_eq!(w.bound("d"), before, "what was there before works again");
+    keep(&mut w);
+    assert!(!w.config().contains("binder"), "{}", w.config());
+    let status = w.c.ws.status().unwrap().text.clone();
+    assert!(
+        status.contains("`C-y`") && status.contains("`d`"),
+        "{status}"
+    );
+    // The keys come back with the module.
+    w.module(
+        &mut agent,
+        put("binder", &binder(""), None, LivePlace::Right),
+    );
+    w.frame();
+    assert_eq!(w.bound("d").as_deref(), mark);
+}
+
+#[test]
+fn keep_leaves_text_alone_that_reads_like_the_module() {
+    let mut w = Window::open("keys-keep-literal");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.module(
+        &mut agent,
+        put("binder", &binder(""), None, LivePlace::Right),
+    );
+    let keys = [
+        ("C-y", Some("insert_text:live_binder")),
+        ("C-t", Some("open_plugin_buffer:live_binder")),
+    ];
+    w.binds(&mut agent, &keys);
+    w.press(LiveCmd::Keep {
+        module: Some("live_binder".into()),
+    });
+    w.approve("binder");
+    w.frame();
+    assert_eq!(w.bound("C-y").as_deref(), Some("insert_text:live_binder"));
+    assert_eq!(w.bound("C-t").as_deref(), Some("open_plugin_buffer:binder"));
 }
