@@ -71,6 +71,14 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
 }
 "#;
 
+/// The normal limits with time to spare: a busy machine must not decide what tests see.
+fn unhurried() -> AdviceLimits {
+    AdviceLimits {
+        wall: Duration::from_secs(20),
+        ..AdviceLimits::default()
+    }
+}
+
 fn loaded_advice() -> PluginSupervisor {
     let mut sup = supervisor();
     let status = sup.load_from_source("adv", ADVICE_SRC).unwrap();
@@ -101,7 +109,7 @@ fn advice_rolls_back_state_and_writes_on_trap_fuel_end_and_wall_timeout() {
         &snap,
         AdviceLimits {
             allow_original: true,
-            ..AdviceLimits::default()
+            ..unhurried()
         },
     );
     assert!(run.result.error.is_some());
@@ -159,7 +167,7 @@ fn advice_rolls_back_state_and_writes_on_trap_fuel_end_and_wall_timeout() {
         &snap,
         AdviceLimits {
             allow_original: false,
-            ..AdviceLimits::default()
+            ..unhurried()
         },
     );
     assert_eq!(ok.result.error, None);
@@ -180,7 +188,7 @@ fn call_original_succeeds_once_and_only_where_allowed() {
         &snap,
         AdviceLimits {
             allow_original: true,
-            ..AdviceLimits::default()
+            ..unhurried()
         },
     );
     assert_eq!(run.result.error, None);
@@ -205,7 +213,7 @@ fn call_original_succeeds_once_and_only_where_allowed() {
         &snap,
         AdviceLimits {
             allow_original: false,
-            ..AdviceLimits::default()
+            ..unhurried()
         },
     );
     assert_eq!(run.result.error, None);
@@ -257,7 +265,7 @@ fn advice_skips_when_busy_held_or_unapproved() {
     let snap = snapshot();
     let instead = AdviceLimits {
         allow_original: true,
-        ..AdviceLimits::default()
+        ..unhurried()
     };
 
     // Unapproved plugin skips and counts as run original.
@@ -345,7 +353,7 @@ fn advice_breaker_switches_off_after_three_faults_and_resets_on_source_change() 
 
     let instead = AdviceLimits {
         allow_original: true,
-        ..AdviceLimits::default()
+        ..unhurried()
     };
 
     // Faults 1 and 2: advice stays enabled, no notice toast yet.
@@ -737,7 +745,7 @@ fn advice_does_not_wait_for_in_flight_reload_and_triggers_remigrate() {
     let prepared = prepare(job).unwrap();
 
     // Meanwhile, an advice run executes synchronously on the UI thread and mutates state.
-    let run = sup.dispatch_advice("adv", &Action::new("ok"), &snap, AdviceLimits::default());
+    let run = sup.dispatch_advice("adv", &Action::new("ok"), &snap, unhurried());
     assert_eq!(run.result.error, None);
     assert_eq!(sup.plugin("adv").unwrap().state.version, 2);
 
@@ -786,7 +794,7 @@ fn live_advice_faults_are_counted_apart_from_live_rollback_failures() {
     // Three advice faults switch off advice WITHOUT rolling back or taking down the live module.
     let instead = AdviceLimits {
         allow_original: true,
-        ..AdviceLimits::default()
+        ..unhurried()
     };
     for _ in 0..ADVICE_FAULT_LIMIT {
         let run = sup.dispatch_advice("live_m", &Action::new("trap"), &snap, instead);

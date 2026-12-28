@@ -152,6 +152,28 @@ fn the_pause_key_takes_everything_of_plugins_away_and_brings_it_back() {
 }
 
 #[test]
+fn the_pause_key_takes_styles_away_but_leaves_those_of_the_config() {
+    let mut e = Editor::open("pause-style", "abc");
+    e.plugin(
+        "looks",
+        r#"style: editor.StyleSheet(rules: [editor.StyleRule(part: "status", height: 30)])"#,
+    );
+    assert_eq!(e.c.style().layers.len(), 1);
+    // A pause of live sessions alone is not about installed plugins.
+    e.c.pause_live();
+    e.c.poll(0.0);
+    assert_eq!(e.c.style().layers.len(), 1);
+    e.c.resume_live();
+
+    pause(&mut e);
+    e.c.poll(0.0);
+    assert!(e.c.style().layers.is_empty());
+    pause(&mut e);
+    e.c.poll(0.0);
+    assert_eq!(e.c.style().layers.len(), 1);
+}
+
+#[test]
 fn the_pause_key_works_during_a_chord_a_palette_and_a_question() {
     let mut e = guarded("pause-anywhere");
     // The rest of the chord is gone with the plugin that bound it.

@@ -281,6 +281,17 @@ mod tests {
     }
 
     #[test]
+    fn the_pause_key_brings_back_the_popups_of_the_editor() {
+        let mut c = window("popup-paused", &["completion"], &button("0"));
+        assert!(c.draws_popup("completion"));
+        c.command(UiCommand::PauseOverrides);
+        assert!(!c.draws_popup("completion"));
+        assert!(c.draw_popup(&data("completion", "a")).is_none());
+        c.command(UiCommand::PauseOverrides);
+        assert!(c.draws_popup("completion"));
+    }
+
+    #[test]
     fn an_answer_is_kept_until_the_rows_or_the_plugin_change() {
         let mut c = window("popup-kept", &["completion"], &button("0"));
         assert!(c.draws_popup("completion") && !c.draws_popup("hover"));
