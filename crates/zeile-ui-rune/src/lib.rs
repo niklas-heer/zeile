@@ -34,6 +34,7 @@ mod simple;
 mod start;
 mod state;
 mod status;
+mod style;
 mod surface;
 mod terminal;
 mod theme;

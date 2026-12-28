@@ -148,7 +148,8 @@ pub struct UiState {
     pane_widths: RefCell<HashMap<PaneId, f32>>,
     /// Horizontal scroll of monospace rows, and the pane width it was made for, per pane.
     hscroll: RefCell<HashMap<PaneId, (f32, f32)>>,
-    theme: Cell<Option<(ThemePalette, Theme)>>,
+    theme: RefCell<Option<(ThemePalette, u64, Rc<Theme>)>>,
+    plain_theme: RefCell<Option<(ThemePalette, Rc<Theme>)>>,
     /// Source lines of the rows built since the last poll, per pane.
     visible: RefCell<HashMap<PaneId, (usize, usize)>>,
     /// Height of each pane's body (below its header) in the last frame.
@@ -231,7 +232,8 @@ impl UiState {
             parsed_org: RefCell::new(HashMap::new()),
             pane_widths: RefCell::new(HashMap::new()),
             hscroll: RefCell::new(HashMap::new()),
-            theme: Cell::new(None),
+            theme: RefCell::default(),
+            plain_theme: RefCell::default(),
             visible: RefCell::new(HashMap::new()),
             pane_heights: RefCell::new(HashMap::new()),
             zen: Cell::new(false),
@@ -418,17 +420,33 @@ impl UiState {
         pos
     }
 
-    /// Resolved colors for the host's current palette.
-    pub(crate) fn theme(&self) -> Theme {
-        let palette = self.host.theme();
-        match self.theme.get() {
-            Some((p, t)) if p == palette => t,
-            _ => {
-                let t = Theme::from_palette(&palette);
-                self.theme.set(Some((palette, t)));
-                t
-            }
+    /// The host's palette with every style layer applied.
+    pub(crate) fn theme(&self) -> Rc<Theme> {
+        let (palette, stack) = (self.host.theme(), self.host.style());
+        let mut held = self.theme.borrow_mut();
+        if let Some((p, rev, theme)) = &*held
+            && (*p, *rev) == (palette, stack.rev)
+        {
+            return Rc::clone(theme);
         }
+        let theme = Rc::new(crate::style::themed(&palette, stack));
+        *held = Some((palette, stack.rev, Rc::clone(&theme)));
+        theme
+    }
+
+    /// The host's palette alone. Permission, quit and live prompts draw with it, so nothing
+    /// that was restyled can hide or disguise them.
+    pub(crate) fn plain_theme(&self) -> Rc<Theme> {
+        let palette = self.host.theme();
+        let mut held = self.plain_theme.borrow_mut();
+        if let Some((p, theme)) = &*held
+            && *p == palette
+        {
+            return Rc::clone(theme);
+        }
+        let theme = Rc::new(Theme::from_palette(&palette));
+        *held = Some((palette, Rc::clone(&theme)));
+        theme
     }
 
     /// The editor host.

@@ -1,10 +1,12 @@
 //! Theme colors as plain sRGB hex values, and their conversion to Rune's linear colors.
 
+use std::rc::Rc;
+
 use rune::{Color, Span};
 use serde::{Deserialize, Serialize};
 use zeile_display::ThemePalette as DisplayPalette;
 use zeile_display::{BgKind, DiagSeverity, DisplayFace, GutterMark, UnderlineKind};
-use zeile_protocol::Face;
+use zeile_protocol::{Face, StyleTable};
 
 /// Theme colors as `0xRRGGBB` sRGB values. The adapter converts them to the linear RGB
 /// that Rune's `Color` expects.
@@ -82,6 +84,66 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
+    /// The colour a style sheet calls `name` ([`zeile_protocol::THEME_TOKENS`]).
+    pub(crate) fn token_mut(&mut self, name: &str) -> Option<&mut u32> {
+        Some(match name {
+            "bg" => &mut self.bg,
+            "surface" => &mut self.surface,
+            "surface_alt" => &mut self.surface_alt,
+            "border" => &mut self.border,
+            "active_row" => &mut self.active_row,
+            "selection" => &mut self.selection,
+            "selection_secondary" => &mut self.selection_secondary,
+            "text" => &mut self.text,
+            "muted" => &mut self.muted,
+            "dim" => &mut self.dim,
+            "accent" => &mut self.accent,
+            "caret" => &mut self.caret,
+            "caret_secondary" => &mut self.caret_secondary,
+            "success" => &mut self.success,
+            "warning" => &mut self.warning,
+            "error" => &mut self.error,
+            "info" => &mut self.info,
+            "keyword" => &mut self.keyword,
+            "type" => &mut self.type_,
+            "function" => &mut self.function,
+            "string" => &mut self.string,
+            "comment" => &mut self.comment,
+            "number" => &mut self.number,
+            "macro" => &mut self.macro_,
+            "attribute" => &mut self.attribute,
+            "operator" => &mut self.operator,
+            "heading" => &mut self.heading,
+            "link" => &mut self.link,
+            "code_fg" => &mut self.code_fg,
+            "code_bg" => &mut self.code_bg,
+            "diff_add_bg" => &mut self.diff_add_bg,
+            "diff_del_bg" => &mut self.diff_del_bg,
+            "diff_mod_bg" => &mut self.diff_mod_bg,
+            "search_bg" => &mut self.search_bg,
+            "chrome" => &mut self.chrome,
+            "raised" => &mut self.raised,
+            "float" => &mut self.float,
+            "hairline" => &mut self.hairline,
+            "hairline_strong" => &mut self.hairline_strong,
+            "accent_soft" => &mut self.accent_soft,
+            "accent_glow" => &mut self.accent_glow,
+            "guide" => &mut self.guide,
+            "guide_active" => &mut self.guide_active,
+            "bracket_match" => &mut self.bracket_match,
+            "ruler_track" => &mut self.ruler_track,
+            "agent" => &mut self.agent,
+            "text_inactive" => &mut self.text_inactive,
+            "on_caret" => &mut self.on_caret,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn token(&self, name: &str) -> Option<u32> {
+        let mut copy = *self;
+        copy.token_mut(name).copied()
+    }
+
     /// Zeile Dark: calm slate ink, a warm amber caret, and restrained syntax hues.
     #[must_use]
     pub fn dark() -> Self {
@@ -666,9 +728,11 @@ pub(crate) fn lin(hex: u32) -> Color {
     }
 }
 
-/// Resolved theme colors for one frame.
-#[derive(Debug, Clone, Copy)]
+/// Resolved theme colors, and the style of every part. Made once per change.
+#[derive(Debug, Clone)]
 pub(crate) struct Theme {
+    /// What style layers change. Empty in [`crate::UiState::plain_theme`].
+    pub styles: Rc<StyleTable>,
     pub dark: bool,
     pub bg: Color,
     pub surface: Color,
@@ -834,6 +898,7 @@ fn on_fill(p: &ThemePalette, fill: u32) -> Color {
 impl Theme {
     pub(crate) fn from_palette(p: &ThemePalette) -> Self {
         Self {
+            styles: Rc::default(),
             dark: p.dark,
             bg: lin(p.bg),
             surface: lin(p.surface),

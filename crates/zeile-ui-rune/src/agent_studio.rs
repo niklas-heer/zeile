@@ -977,7 +977,7 @@ impl Replies {
         }
         let groups = self.turns.entry(i).or_default().groups(source);
         let key = format!("agent-turn-{i}-text");
-        let (t, id) = (*t, key.clone());
+        let (t, id) = (t.clone(), key.clone());
         let rows: std::rc::Rc<[(usize, f32)]> = groups.into();
         let (names, heights) = (rows.clone(), rows.clone());
         col()
@@ -2074,7 +2074,7 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, bar_room: f32) -> El {
         .pt(18.0)
         .pb(18.0 + bar_room);
     // Only the turns near the viewport are built, so a long history costs a frame nothing.
-    let t = *t;
+    let row_theme = t.clone();
     let shown = th.id.clone();
     let estimated = th.id.clone();
     stream = stream.child(
@@ -2091,7 +2091,8 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, bar_room: f32) -> El {
                 move |s: &UiState, i| match shown_turn(s, &shown, i) {
                     Some((th, turn)) => {
                         let waiting = th.pending_approval.is_some();
-                        turn_card(&t, i, turn, &th.id, &s.studio_ui, waiting).arrives_whole()
+                        turn_card(&row_theme, i, turn, &th.id, &s.studio_ui, waiting)
+                            .arrives_whole()
                     }
                     None => el(),
                 },
@@ -2114,7 +2115,7 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, bar_room: f32) -> El {
             .gaps(6.0, 6.0)
             .child(small("Changed", t.dim));
         for (k, f) in th.files.iter().enumerate() {
-            files = files.child(file_pill(&t, k, f));
+            files = files.child(file_pill(t, k, f));
         }
         stream = stream.child(files);
     }
