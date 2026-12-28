@@ -297,11 +297,8 @@ fn a_colour_is_typed_picked_and_faded() {
     choose_status(&mut rt);
     let color = at(&rt, "inspect-style-color-fg");
     click(&mut rt, color);
-    let field = at(&rt, "inspect-style-field");
-    click(&mut rt, field);
-    for c in "$accent".chars() {
-        press(&mut rt, Key::Text(c.to_string()));
-    }
+    // The field has the keyboard at once, so `c` does not open the colours.
+    type_in(&mut rt, "$accent");
     assert!(sets(&rt).is_empty());
     let tried = Some(StyleEdit::Preview(Some(rule(
         "status",

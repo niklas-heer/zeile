@@ -669,10 +669,12 @@ fn submit(s: &mut UiState) {
 pub(super) fn escape(s: &mut UiState, tx: &mut Tx) -> bool {
     if take_back(s) {
         fill_field(s);
-    } else if s.inspect.style.open.take().is_some() {
-        if s.inspect.style.page.get() == Page::Colours {
+    } else if let Some(open) = s.inspect.style.open.take() {
+        match open {
             // The field above the list goes on with the arrow keys.
-            tx.focus_when_shown(list::SEARCH, false);
+            Slot::Token(_) => tx.focus_when_shown(list::SEARCH, false),
+            // Back to the row it opened from, for `Tab`.
+            Slot::Prop(prop) => tx.focus_when_shown(color_key(prop), false),
         }
     } else {
         let view = &s.inspect.style;
@@ -1277,6 +1279,10 @@ fn choices(
     row().w_full().gap(4.0).flex_wrap().children(chips)
 }
 
+fn color_key(prop: Prop) -> String {
+    format!("inspect-style-color-{}", prop.id())
+}
+
 /// The colour as it is, which opens its editor.
 fn color_button(s: &UiState, t: &Theme, p: &Property) -> El {
     let prop = p.prop;
@@ -1286,7 +1292,7 @@ fn color_button(s: &UiState, t: &Theme, p: &Property) -> El {
     // Reads as it was written: a name says more than its colour.
     let written = p.sources.first().map(|f| f.value.as_str());
     let shown = written.filter(|_| p.now.is_some()).or(p.now.as_deref());
-    let mut button = pressable(row().key(format!("inspect-style-color-{}", prop.id())), t)
+    let mut button = pressable(row().key(color_key(prop)), t)
         .w_full()
         .h(22.0)
         .px(4.0)
@@ -1298,8 +1304,11 @@ fn color_button(s: &UiState, t: &Theme, p: &Property) -> El {
         .child(swatch(t, color, 14.0))
         .child(value_text(t, shown));
     if !p.locked {
-        button = button.on_press(move |s: &mut UiState| {
-            toggle_editor(s, &slot);
+        button = button.on_press(move |s: &mut UiState, tx: &mut Tx| {
+            // A colour can be typed or pasted right away.
+            if toggle_editor(s, &slot) {
+                tx.focus_when_shown(FIELD, false);
+            }
         });
     }
     button
