@@ -16,11 +16,15 @@ use crate::pos::{
     Affinity, BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange, SelectionSet,
 };
 use crate::transaction::{
-    ChangeSet, ChangeSetError, HistoryReplay, Transaction, TransactionError, TreeSitterEdit,
-    UndoHistory,
+    ChangeSet, ChangeSetError, HistoryMark, HistoryReplay, Transaction, TransactionError,
+    TreeSitterEdit, UndoHistory,
 };
 
 // ----- text documents -------------------------------------------------------
+
+/// Where every text buffer's history was at [`Workspace::begin_step`].
+#[derive(Debug)]
+pub struct StepMark(Vec<(BufferId, HistoryMark)>);
 
 /// What applying a transaction produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1891,6 +1895,27 @@ impl Workspace {
             doc.begin_undo_group();
         }
         applied
+    }
+
+    /// Begins several changes that undo as one, whichever buffers they reach.
+    pub fn begin_step(&mut self) -> StepMark {
+        let docs = self.buffers.iter_mut().filter_map(|(id, buffer)| {
+            let BufferKind::Text(doc) = buffer else {
+                return None;
+            };
+            Some((*id, doc.history.mark()))
+        });
+        StepMark(docs.collect())
+    }
+
+    /// Ends what [`Self::begin_step`] began: one undo per buffer takes all of it back.
+    pub fn end_step(&mut self, step: StepMark) {
+        let typing = self.mode == Mode::Insert;
+        for (id, mark) in step.0 {
+            if let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&id) {
+                doc.history.merge_since(mark, typing);
+            }
+        }
     }
 
     /// Applies a change made outside the editor as one step of undo, and counts the text as

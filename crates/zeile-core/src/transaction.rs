@@ -443,6 +443,16 @@ pub struct UndoHistory {
     capacity: usize,
     group_open: bool,
     group_started: bool,
+    /// Entries ever recorded.
+    recorded: u64,
+}
+
+/// Where a history was when several changes began that count as one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HistoryMark {
+    recorded: u64,
+    open: bool,
+    started: bool,
 }
 
 impl Default for UndoHistory {
@@ -466,6 +476,40 @@ impl UndoHistory {
             capacity: capacity.max(1),
             group_open: false,
             group_started: false,
+            recorded: 0,
+        }
+    }
+
+    /// Ends an open group, so that what follows is a step of its own.
+    pub(crate) fn mark(&mut self) -> HistoryMark {
+        let mark = HistoryMark {
+            recorded: self.recorded,
+            open: self.group_open,
+            started: self.group_started,
+        };
+        self.end_group();
+        mark
+    }
+
+    /// Makes everything recorded since `mark` one entry. `typing` says that the person goes
+    /// on typing, so a group that was open then opens again.
+    pub(crate) fn merge_since(&mut self, mark: HistoryMark, typing: bool) {
+        let new = usize::try_from(self.recorded - mark.recorded).unwrap_or(usize::MAX);
+        let first = self.undo.len().saturating_sub(new);
+        let mut rest = self.undo.split_off(first).into_iter();
+        if let Some(mut entry) = rest.next() {
+            for next in rest {
+                entry.steps.extend(next.steps);
+                entry.selection_after = next.selection_after;
+            }
+            self.undo.push_back(entry);
+        }
+        if self.group_open {
+            // One of the changes began to type, and what the person types joins it.
+            self.group_started = new > 0;
+        } else if typing && mark.open {
+            self.group_open = true;
+            self.group_started = mark.started && new == 0;
         }
     }
 
@@ -492,6 +536,7 @@ impl UndoHistory {
             selection_before: selection_before.clone(),
             selection_after: selection_after.clone(),
         });
+        self.recorded += 1;
         self.group_started = self.group_open;
         while self.undo.len() > self.capacity {
             self.undo.pop_front();

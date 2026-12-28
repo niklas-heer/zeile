@@ -20,9 +20,10 @@ pub use document::{
     SaveReport, TextEncoding,
 };
 pub use modal::{
-    CommandId, CommandOutcome, HostRequest, KeyAction, KeyBindingEntry, KeyInput, KeyTrace,
-    KeyTraceEntry, KeyTrie, KeyTrieNode, Keymap, KeymapError, KeymapPreset, KeymapResult,
-    LogicalKey, Mode, RegisterKind, bracket_pair_at, matching_bracket,
+    CONFIG_OWNER, CommandId, CommandOutcome, Displaced, HostRequest, KeyAction, KeyBindingEntry,
+    KeyInput, KeyLayer, KeyRun, KeyStep, KeyTrace, KeyTraceEntry, KeyTrie, KeyTrieNode, Keymap,
+    KeymapError, KeymapPreset, KeymapResult, LayerKey, LogicalKey, Mode, RegisterKind,
+    bracket_pair_at, matching_bracket, parse_binding,
 };
 pub use pos::{
     Affinity, Anchor, BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange,
@@ -36,5 +37,5 @@ pub use workspace::{
     AppliedTransaction, BufferKind, CommandLineState, Direction, GeneratedBuffer, GeneratedLine,
     ImePreedit, Pane, PanelBuffer, ProjectionKind, PromptKind, Rect, ReloadError,
     SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MAX, SPLIT_RATIO_MIN, SPLIT_RESIZE_STEP, Severity, SplitAxis,
-    SplitNode, SplitTree, StatusMessage, TextDocument, TextFaceSpan, Workspace,
+    SplitNode, SplitTree, StatusMessage, StepMark, TextDocument, TextFaceSpan, Workspace,
 };
