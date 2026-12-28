@@ -253,6 +253,8 @@ pub struct LiveModuleLayout {
     pub rects: Vec<LiveRect>,
     /// Width and height of its panel, while that is on screen.
     pub size: Option<[f32; 2]>,
+    /// Width and height of the window.
+    pub window: [f32; 2],
 }
 
 /// What the person changes in the style inspector. Each rule is everything they set for its

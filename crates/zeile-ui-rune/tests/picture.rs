@@ -147,6 +147,33 @@ fn a_picture_follows_the_styles_of_the_window() {
     }
 }
 
+/// A style may ask for more than the window has, and gets as much as there.
+#[test]
+fn a_picture_keeps_to_the_limits_of_the_window() {
+    let Some(mut painter) = painter() else { return };
+    let mut paint = |height, window| {
+        let look = PictureLook {
+            styles: vec![StyleSheet {
+                rules: vec![StyleRule {
+                    part: "button".into(),
+                    height,
+                    ..StyleRule::default()
+                }],
+                ..StyleSheet::default()
+            }],
+            window,
+            ..PictureLook::default()
+        };
+        let view = picture(Some(panel(3)), [316.0, 700.0]);
+        painter
+            .paint(PLUGIN, &LivePlace::Right, &view, &look)
+            .unwrap()
+    };
+    let low = paint(300, Some([1280.0, 400.0]));
+    assert_ne!(low.png, paint(300, Some([1280.0, 1400.0])).png);
+    assert_eq!(low.png, paint(400, Some([1280.0, 400.0])).png);
+}
+
 #[test]
 fn a_page_and_odd_sizes_are_drawn_too() {
     let Some(mut painter) = painter() else { return };

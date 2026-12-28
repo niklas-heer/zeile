@@ -51,6 +51,7 @@ impl Controller {
                 .iter()
                 .map(|layer| (*layer.sheet).clone())
                 .collect(),
+            window: None,
         };
         let ui = self.live.ui.as_ref();
         Some(Box::new(LivePicture {
@@ -79,8 +80,13 @@ impl Controller {
     }
 }
 
-/// Puts the size the window measured in place of the usual one.
+/// Adds the size of the window, and puts the size it measured in place of the usual one.
 pub(super) fn measured(module: &mut LiveModule, found: &LiveModuleLayout) {
+    let look = module.picture.as_mut().map(|picture| &mut picture.look);
+    let sized = found.window.iter().all(|side| side.is_finite());
+    if let Some(look) = look.and_then(|look| look.as_object_mut()).filter(|_| sized) {
+        look.insert("window".into(), serde_json::json!(found.window));
+    }
     if let (Some(picture), Some(size)) = (&mut module.picture, found.size) {
         picture.size = size;
         picture.on_screen = true;

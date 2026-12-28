@@ -54,6 +54,8 @@ pub struct PictureLook {
     pub prefs: ViewPrefs,
     /// The style sheets that count in the window, weakest first.
     pub styles: Vec<StyleSheet>,
+    /// The size of the window, which limits the sizes a style may set.
+    pub window: Option<[f32; 2]>,
 }
 
 /// A drawn module.
@@ -320,6 +322,9 @@ impl Scene {
             host.set_sidebar(panel.collect());
         }
         let mut state = UiState::new(Box::new(host));
+        if let Some([w, h]) = look.window {
+            state.window.set((w, h));
+        }
         state.live.picture = self.replaced;
         state.live.picture_width = self.size[0];
         dock::sync_docks(&mut state);

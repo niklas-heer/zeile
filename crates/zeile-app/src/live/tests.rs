@@ -189,6 +189,7 @@ impl Window {
                 module: String::new(),
                 rects: vec![rect("window")],
                 size: None,
+                window: [1280.0, 800.0],
             }]
         } else {
             let shown = |name: &str| self.c.dock_panel(name).is_some() || self.in_sidebar(name);
@@ -199,6 +200,7 @@ impl Window {
                     module: name.clone(),
                     rects: shown(name).then(|| rect("total")).into_iter().collect(),
                     size: shown(name).then_some([300.0, 500.0]),
+                    window: [1280.0, 800.0],
                 })
                 .collect()
         };
@@ -2775,7 +2777,7 @@ fn a_picture_carries_the_module_and_nothing_of_the_person() {
     assert!(panel.nodes.iter().any(|n| n.id == "total"), "{panel:?}");
     let look: PictureLook = serde_json::from_value(picture.look.clone()).unwrap();
     assert_eq!((look.palette, look.prefs), (w.c.theme(), w.c.view_prefs()));
-    assert_eq!(look.styles, []);
+    assert_eq!((look.styles, look.window), (vec![], Some([1280.0, 800.0])));
     let sent = serde_json::to_string(&picture).unwrap();
     for private in ["note.txt", w.text().trim()] {
         assert!(!sent.contains(private), "{private}");
