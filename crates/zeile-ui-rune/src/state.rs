@@ -16,11 +16,10 @@ use zeile_display::{
     BufferDecorations, ParsedMarkdown, ParsedOrg, Projection, ProjectionOptions, RowSpec,
     parse_markdown_document, parse_org_document,
 };
+use zeile_protocol::Part;
 
 use crate::host::{EditorHost, GitWorkbenchTab};
-use crate::metrics::{
-    CodeMetrics, DRAWER_MAX_H, DRAWER_MIN_H, MD_LINE_H, MONO_ADVANCE_EM, ZEN_TEXT_X,
-};
+use crate::metrics::{CodeMetrics, DRAWER_MAX_H, DRAWER_MIN_H, MONO_ADVANCE_EM, ZEN_TEXT_X};
 use crate::theme::{Theme, ThemePalette};
 
 /// Columns of room kept between the caret and the right or left edge of a code pane.
@@ -119,8 +118,10 @@ pub(crate) struct RulerThumb {
 #[derive(Debug, Default)]
 struct PaneCache {
     version: u64,
+    /// `host.style().rev` the rows were projected with.
+    style_rev: u64,
     /// [`CodeMetrics::cache_key`] the rows were projected with.
-    metrics: (u32, u32),
+    metrics: [u32; 6],
     meta: Option<PaneMeta>,
     estimates: Rc<Vec<f32>>,
     rows: HashMap<usize, RowSpec>,
@@ -290,7 +291,8 @@ impl UiState {
         self.metrics.get()
     }
 
-    /// Reads the host's font size, line height, and ligatures for the next frame.
+    /// Reads the host's font size, line height, ligatures, and active style geometry
+    /// (`editor.text`, `editor.gutter`) for the next frame.
     ///
     /// The column width is measured every frame. Rune draws the first frames before the code
     /// font has loaded and does not announce the switch, so a width kept here would stay the
@@ -298,11 +300,22 @@ impl UiState {
     pub(crate) fn refresh_metrics(&self) {
         let prefs = self.host.view_prefs();
         let font = prefs.code_font_size();
+        let t = self.theme();
+        let text = t.part(Part::Text);
+        let gutter = t.part(Part::Gutter);
+        let letter_spacing = text.spacing.map_or(0.0, |s| f32::from(s) / 10.0);
+        let text_pad_x = text.pad_x.map_or(0.0, f32::from);
+        let gutter_width = gutter.width.map(f32::from);
+        let gutter_pad_x = gutter.pad_x.map_or(0.0, f32::from);
         self.metrics.set(CodeMetrics {
             font,
             line_h: prefs.row_height(),
-            char_w: measure_column(font),
+            char_w: measure_column(font, letter_spacing),
             ligatures: prefs.ligatures,
+            letter_spacing,
+            text_pad_x,
+            gutter_width,
+            gutter_pad_x,
         });
     }
 
@@ -618,7 +631,7 @@ impl UiState {
     /// Left edge of code text: after the gutter, or a plain margin in zen mode.
     pub(crate) fn code_text_x(&self) -> f32 {
         if self.zen.get() {
-            ZEN_TEXT_X
+            ZEN_TEXT_X + self.metrics().text_pad_x
         } else {
             self.metrics().code_text_x()
         }
@@ -699,8 +712,9 @@ impl UiState {
         let Some(col) = caret else {
             return;
         };
-        let char_w = self.metrics().char_w;
-        let view_w = (width - self.code_text_x() - 8.0).max(char_w * 4.0);
+        let m = self.metrics();
+        let char_w = m.char_w;
+        let view_w = (width - self.code_text_x() - m.text_pad_x - 8.0).max(char_w * 4.0);
         let margin = (HSCROLL_MARGIN_COLS * char_w).min(view_w / 3.0);
         let caret_x = col as f32 * char_w;
         // A pane that got wider shows as much of the line's start as the caret allows.
@@ -717,15 +731,23 @@ impl UiState {
 
     fn refresh(&self, pane: PaneId) {
         let version = self.host.version();
+        let style_rev = self.host.style().rev;
         let metrics = self.metrics().cache_key();
         let mut cache = self.cache.borrow_mut();
         let entry = cache.entry(pane).or_default();
-        if entry.meta.is_some() && entry.version == version && entry.metrics == metrics {
+        if entry.meta.is_some()
+            && entry.version == version
+            && entry.style_rev == style_rev
+            && entry.metrics == metrics
+        {
             return;
         }
         entry.version = version;
+        entry.style_rev = style_rev;
         entry.metrics = metrics;
         entry.rows.clear();
+        self.hit_rows.borrow_mut().retain(|&(p, _), _| p != pane);
+        let md_line_h = self.theme().prose_line_h();
         let computed = self.with_projection(pane, |p| {
             let ws = self.host.workspace();
             let insert = pane == ws.active_pane_id() && ws.has_bar_caret();
@@ -754,7 +776,7 @@ impl UiState {
                 Vec::new()
             } else {
                 (0..p.row_count())
-                    .map(|r| p.estimated_row_height(r, MD_LINE_H))
+                    .map(|r| p.estimated_row_height(r, md_line_h))
                     .collect()
             };
             (meta, estimates)
@@ -874,16 +896,21 @@ impl UiState {
     }
 }
 
-/// The advance of one column of the code font at `size` points, measured over a run of
-/// digits so rounding inside the shaper averages out. Falls back to the typical 0.6em.
-fn measure_column(size: f32) -> f32 {
+/// The advance of one column of the code font at `size` points with `letter_spacing` points
+/// added between letters, measured over a run of digits so rounding inside the shaper averages
+/// out. Falls back to the typical 0.6em + `letter_spacing`.
+fn measure_column(size: f32, letter_spacing: f32) -> f32 {
     const SAMPLE: &str = "00000000000000000000000000000000";
-    let w = rune::text::advance(SAMPLE, rune::tok::TextStyle::new(size, 400.0).mono())
-        / SAMPLE.len() as f32;
-    if w.is_finite() && w > size * 0.3 && w < size * 1.2 {
+    let w = rune::text::advance(
+        SAMPLE,
+        rune::tok::TextStyle::new(size, 400.0)
+            .mono()
+            .tracking(letter_spacing),
+    ) / SAMPLE.len() as f32;
+    if w.is_finite() && w > size * 0.3 && w < size * 1.2 + letter_spacing * 1.5 {
         w
     } else {
-        size * MONO_ADVANCE_EM
+        size * MONO_ADVANCE_EM + letter_spacing
     }
 }
 
@@ -962,5 +989,129 @@ mod tests {
             .execute_command(CommandId::InsertText("x".into()));
         let buffer = s.host.workspace().buffer(id).unwrap();
         assert!(!Rc::ptr_eq(&first, &s.parsed_markdown(id, buffer).unwrap()));
+    }
+
+    #[test]
+    fn row_cache_drops_when_style_rev_changes_and_only_then() {
+        use std::sync::Arc;
+        use zeile_protocol::{StyleRule, StyleSheet};
+
+        use crate::host::{
+            CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, SidebarPanel, StyleLayer,
+            StyleOwner, StyleStack, UiCommand, UiOverlay, UiWaker,
+        };
+        use zeile_core::{BufferId, KeyInput};
+        use zeile_display::BufferDecorations;
+
+        struct RevHost {
+            inner: SimpleHost,
+            layers: Vec<StyleLayer>,
+            rev: u64,
+        }
+        impl EditorHost for RevHost {
+            fn style(&self) -> StyleStack<'_> {
+                StyleStack {
+                    rev: self.rev,
+                    layers: &self.layers,
+                }
+            }
+            fn workspace(&self) -> &Workspace {
+                self.inner.workspace()
+            }
+            fn decorations(&self, buffer: BufferId) -> Option<&BufferDecorations> {
+                self.inner.decorations(buffer)
+            }
+            fn version(&self) -> u64 {
+                self.inner.version()
+            }
+            fn chrome(&self) -> ChromeInfo {
+                self.inner.chrome()
+            }
+            fn overlay(&self) -> Option<&UiOverlay> {
+                self.inner.overlay()
+            }
+            fn sidebar(&self) -> &[SidebarPanel] {
+                self.inner.sidebar()
+            }
+            fn panel_document(&self, buffer: BufferId) -> Option<&zeile_protocol::UiDocument> {
+                self.inner.panel_document(buffer)
+            }
+            fn capability_prompt(&self) -> Option<&CapabilityPrompt> {
+                self.inner.capability_prompt()
+            }
+            fn conflict(&self) -> Option<&ConflictBanner> {
+                self.inner.conflict()
+            }
+            fn setup(&mut self, waker: UiWaker) {
+                self.inner.setup(waker);
+            }
+            fn poll(&mut self, now_secs: f64) -> bool {
+                self.inner.poll(now_secs)
+            }
+            fn handle_key(&mut self, key: KeyInput) -> bool {
+                self.inner.handle_key(key)
+            }
+            fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+                self.inner.ime_preedit(text, cursor);
+            }
+            fn ime_commit(&mut self, text: &str) {
+                self.inner.ime_commit(text);
+            }
+            fn command(&mut self, command: UiCommand) {
+                self.inner.command(command);
+            }
+            fn apply_scene(&mut self, name: &str) {
+                self.inner.apply_scene(name);
+            }
+        }
+
+        let mut ws = Workspace::new();
+        ws.open_document(TextDocument::new(DocumentText::from(
+            "let a = 1;\nlet b = 2;\n",
+        )));
+        let pane = ws.active_pane_id();
+        let mut s = UiState::new(Box::new(RevHost {
+            inner: SimpleHost::new(ws),
+            layers: Vec::new(),
+            rev: 0,
+        }));
+
+        // Populate row cache at rev 0.
+        assert!(s.row_spec(pane, 0).is_some());
+        assert!(s.cache.borrow()[&pane].rows.contains_key(&0));
+        let theme_rev0 = s.theme();
+
+        // Same rev and version: refresh keeps the cached rows and cached theme.
+        s.refresh(pane);
+        assert!(s.cache.borrow()[&pane].rows.contains_key(&0));
+        assert!(Rc::ptr_eq(&theme_rev0, &s.theme()));
+
+        // Bumping style rev alone (without host version change) invalidates cache & theme.
+        let version = s.host.version();
+        let host = s.host_as_mut::<RevHost>().unwrap();
+        host.layers = vec![StyleLayer {
+            owner: StyleOwner::Config,
+            sheet: Arc::new(StyleSheet {
+                rules: vec![StyleRule {
+                    part: "syntax.keyword".into(),
+                    fg: "#ff0000".into(),
+                    ..StyleRule::default()
+                }],
+                ..StyleSheet::default()
+            }),
+        }];
+        host.rev = 1;
+        assert_eq!(s.host.version(), version);
+
+        s.refresh(pane);
+        assert!(s.cache.borrow()[&pane].rows.is_empty());
+        assert_eq!(s.cache.borrow()[&pane].style_rev, 1);
+        assert!(!Rc::ptr_eq(&theme_rev0, &s.theme()));
+
+        // Repopulate at rev 1, then confirm it stays cached while rev stays 1.
+        assert!(s.row_spec(pane, 0).is_some());
+        assert!(s.cache.borrow()[&pane].rows.contains_key(&0));
+        s.refresh(pane);
+        assert!(s.cache.borrow()[&pane].rows.contains_key(&0));
     }
 }

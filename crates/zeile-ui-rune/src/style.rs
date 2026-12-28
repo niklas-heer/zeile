@@ -39,7 +39,12 @@ pub(crate) fn themed(base: &ThemePalette, stack: StyleStack<'_>) -> Theme {
     };
     let (styles, _) = StyleTable::resolve(&layers, &color);
     let mut theme = Theme::from_palette(&palette);
+    theme.base_caret = lin(base.caret);
+    theme.caret_tokens_touched = ["caret", "bg", "active_row", "accent_soft"]
+        .iter()
+        .any(|name| tokens.get(name).is_some());
     theme.styles = Rc::new(styles);
+    theme.bake_styles();
     theme
 }
 

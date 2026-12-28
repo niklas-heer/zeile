@@ -6,7 +6,10 @@ use rune::{Color, Span};
 use serde::{Deserialize, Serialize};
 use zeile_display::ThemePalette as DisplayPalette;
 use zeile_display::{BgKind, DiagSeverity, DisplayFace, GutterMark, UnderlineKind};
-use zeile_protocol::{Face, StyleTable};
+use zeile_protocol::{Face, Part, PartState, PartStyle, StyleTable};
+
+use crate::metrics::{MD_FONT, MD_LINE_H};
+use crate::style::paint;
 
 /// Theme colors as `0xRRGGBB` sRGB values. The adapter converts them to the linear RGB
 /// that Rune's `Color` expects.
@@ -703,6 +706,195 @@ pub(crate) fn contrast(a: u32, b: u32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Minimum WCAG contrast between a styled caret and the background under it.
+pub(crate) const CARET_VISIBLE_FLOOR: f32 = 1.5;
+
+/// Composites `top` over opaque `bottom` in Rune's linear-light RGB.
+#[must_use]
+pub(crate) fn composite_over(top: Color, bottom: Color) -> Color {
+    let a = top.a.clamp(0.0, 1.0);
+    Color {
+        r: top.r * a + bottom.r * (1.0 - a),
+        g: top.g * a + bottom.g * (1.0 - a),
+        b: top.b * a + bottom.b * (1.0 - a),
+        a: 1.0,
+    }
+}
+
+/// WCAG contrast ratio of `fg` (composited over opaque `bg` using `fg.a`) against `bg`.
+#[must_use]
+pub(crate) fn color_contrast(fg: Color, bg: Color) -> f32 {
+    let blended = composite_over(fg, bg);
+    let lf = 0.2126 * blended.r + 0.7152 * blended.g + 0.0722 * blended.b;
+    let lb = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+    let (hi, lo) = if lf >= lb { (lf, lb) } else { (lb, lf) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Legible glyph ink on a styled block caret fill.
+fn on_color(bg: Color, dark_ink: Color, light_ink: Color) -> Color {
+    let own = [dark_ink, light_ink]
+        .into_iter()
+        .filter(|c| color_contrast(*c, bg) >= ON_CARET_FLOOR)
+        .max_by(|a, b| color_contrast(*a, bg).total_cmp(&color_contrast(*b, bg)));
+    if let Some(c) = own {
+        return c;
+    }
+    [dark_ink, light_ink, Color::BLACK, Color::WHITE]
+        .into_iter()
+        .max_by(|a, b| color_contrast(*a, bg).total_cmp(&color_contrast(*b, bg)))
+        .unwrap_or(Color::BLACK)
+}
+
+/// How a baked face computes its font size from the row's base size.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum FaceSize {
+    #[default]
+    Inherit,
+    InlineCode,
+    Pill(f32),
+}
+
+/// Pre-resolved span attributes for one [`DisplayFace`], baked once per theme change so
+/// [`Theme::face_span`] is a single array lookup.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct BakedFace {
+    present: bool,
+    color: Option<Color>,
+    bg: Option<Color>,
+    bg_pad: f32,
+    weight: Option<f32>,
+    italic: bool,
+    underline: Option<Color>,
+    mono: bool,
+    size: FaceSize,
+}
+
+const FACE_COUNT: usize = 37;
+
+const fn face_index(face: DisplayFace) -> usize {
+    match face {
+        DisplayFace::Plain => 0,
+        DisplayFace::Muted => 1,
+        DisplayFace::SyntaxDim => 2,
+        DisplayFace::Accent => 3,
+        DisplayFace::Keyword => 4,
+        DisplayFace::Type => 5,
+        DisplayFace::Function => 6,
+        DisplayFace::String => 7,
+        DisplayFace::Comment => 8,
+        DisplayFace::Number => 9,
+        DisplayFace::Macro => 10,
+        DisplayFace::Attribute => 11,
+        DisplayFace::Operator => 12,
+        DisplayFace::Heading1 => 13,
+        DisplayFace::Heading2 => 14,
+        DisplayFace::Heading3 => 15,
+        DisplayFace::Heading4 => 16,
+        DisplayFace::Bold => 17,
+        DisplayFace::Italic => 18,
+        DisplayFace::InlineCode => 19,
+        DisplayFace::Quote => 20,
+        DisplayFace::Link => 21,
+        DisplayFace::Strikethrough => 22,
+        DisplayFace::DiffAdd => 23,
+        DisplayFace::DiffDel => 24,
+        DisplayFace::DiffMod => 25,
+        DisplayFace::Error => 26,
+        DisplayFace::Warning => 27,
+        DisplayFace::Info => 28,
+        DisplayFace::Hint => 29,
+        DisplayFace::WikiLink => 30,
+        DisplayFace::Tag => 31,
+        DisplayFace::OrgTodo => 32,
+        DisplayFace::OrgInProgress => 33,
+        DisplayFace::OrgDone => 34,
+        DisplayFace::OrgPriority => 35,
+        DisplayFace::OrgDate => 36,
+    }
+}
+
+const ALL_FACES: [DisplayFace; FACE_COUNT] = [
+    DisplayFace::Plain,
+    DisplayFace::Muted,
+    DisplayFace::SyntaxDim,
+    DisplayFace::Accent,
+    DisplayFace::Keyword,
+    DisplayFace::Type,
+    DisplayFace::Function,
+    DisplayFace::String,
+    DisplayFace::Comment,
+    DisplayFace::Number,
+    DisplayFace::Macro,
+    DisplayFace::Attribute,
+    DisplayFace::Operator,
+    DisplayFace::Heading1,
+    DisplayFace::Heading2,
+    DisplayFace::Heading3,
+    DisplayFace::Heading4,
+    DisplayFace::Bold,
+    DisplayFace::Italic,
+    DisplayFace::InlineCode,
+    DisplayFace::Quote,
+    DisplayFace::Link,
+    DisplayFace::Strikethrough,
+    DisplayFace::DiffAdd,
+    DisplayFace::DiffDel,
+    DisplayFace::DiffMod,
+    DisplayFace::Error,
+    DisplayFace::Warning,
+    DisplayFace::Info,
+    DisplayFace::Hint,
+    DisplayFace::WikiLink,
+    DisplayFace::Tag,
+    DisplayFace::OrgTodo,
+    DisplayFace::OrgInProgress,
+    DisplayFace::OrgDone,
+    DisplayFace::OrgPriority,
+    DisplayFace::OrgDate,
+];
+
+const fn face_part(face: DisplayFace) -> Option<Part> {
+    match face {
+        DisplayFace::SyntaxDim => Some(Part::MarkupDim),
+        DisplayFace::Keyword => Some(Part::SyntaxKeyword),
+        DisplayFace::Type => Some(Part::SyntaxType),
+        DisplayFace::Function => Some(Part::SyntaxFunction),
+        DisplayFace::String => Some(Part::SyntaxString),
+        DisplayFace::Comment => Some(Part::SyntaxComment),
+        DisplayFace::Number => Some(Part::SyntaxNumber),
+        DisplayFace::Macro => Some(Part::SyntaxMacro),
+        DisplayFace::Attribute => Some(Part::SyntaxAttribute),
+        DisplayFace::Operator => Some(Part::SyntaxOperator),
+        DisplayFace::Heading1 => Some(Part::Heading1),
+        DisplayFace::Heading2 => Some(Part::Heading2),
+        DisplayFace::Heading3 => Some(Part::Heading3),
+        DisplayFace::Heading4 => Some(Part::Heading4),
+        DisplayFace::Bold => Some(Part::Bold),
+        DisplayFace::Italic => Some(Part::Italic),
+        DisplayFace::InlineCode => Some(Part::InlineCode),
+        DisplayFace::Quote => Some(Part::Quote),
+        DisplayFace::Link | DisplayFace::WikiLink => Some(Part::Link),
+        DisplayFace::DiffAdd => Some(Part::DiffAdded),
+        DisplayFace::DiffDel => Some(Part::DiffRemoved),
+        DisplayFace::DiffMod => Some(Part::DiffChanged),
+        DisplayFace::Error => Some(Part::Error),
+        DisplayFace::Warning => Some(Part::Warning),
+        DisplayFace::Info => Some(Part::Info),
+        DisplayFace::Hint => Some(Part::Hint),
+        DisplayFace::Tag => Some(Part::Tag),
+        DisplayFace::Plain
+        | DisplayFace::Muted
+        | DisplayFace::Accent
+        | DisplayFace::Strikethrough
+        | DisplayFace::OrgTodo
+        | DisplayFace::OrgInProgress
+        | DisplayFace::OrgDone
+        | DisplayFace::OrgPriority
+        | DisplayFace::OrgDate => None,
+    }
+}
+
 impl Default for ThemePalette {
     fn default() -> Self {
         Self::dark()
@@ -803,6 +995,33 @@ pub(crate) struct Theme {
     pub on_caret: Color,
     /// Text drawn on an `agent` fill.
     pub on_agent: Color,
+    /// Whether any style layer was applied when building this theme.
+    pub(crate) has_styles: bool,
+    /// The un-recolored theme's own caret color, as a last-resort contrast fallback.
+    pub(crate) base_caret: Color,
+    /// Whether a layer overrode a palette token that affects caret visibility.
+    pub(crate) caret_tokens_touched: bool,
+    /// Baked text-area colors (follow `editor`, `editor.selection`, `editor.search_match`,
+    /// `editor.bracket`, `markup.code`, `diff.*`, `diagnostic.*`).
+    pub(crate) editor_bg_focused: Color,
+    pub(crate) editor_bg_inactive: Color,
+    pub(crate) editor_fg_focused: Color,
+    pub(crate) editor_fg_inactive: Color,
+    pub(crate) selection_focused: Color,
+    pub(crate) selection_inactive: Color,
+    pub(crate) search_match_bg: Color,
+    pub(crate) search_match_fg: Option<Color>,
+    pub(crate) bracket_bg: Color,
+    pub(crate) inline_code_bg: Color,
+    pub(crate) diff_add_fg: Color,
+    pub(crate) diff_del_fg: Color,
+    pub(crate) diff_mod_fg: Color,
+    pub(crate) diag_error: Color,
+    pub(crate) diag_warning: Color,
+    pub(crate) diag_info: Color,
+    pub(crate) diag_hint: Color,
+    /// Pre-baked [`DisplayFace`] spans, indexed by [`face_index`].
+    faces: [BakedFace; FACE_COUNT],
 }
 
 /// Wash strength of note pills (tags, TODO keywords) over the canvas.
@@ -897,26 +1116,39 @@ fn on_fill(p: &ThemePalette, fill: u32) -> Color {
 
 impl Theme {
     pub(crate) fn from_palette(p: &ThemePalette) -> Self {
-        Self {
+        let bg = lin(p.bg);
+        let selection = lin(p.selection);
+        let text = lin(p.text);
+        let muted = lin(p.muted);
+        let caret = lin(p.caret);
+        let success = lin(p.success);
+        let warning = lin(p.warning);
+        let error = lin(p.error);
+        let info = lin(p.info);
+        let search_bg = lin(p.search_bg);
+        let raised = lin(p.raised);
+        let bracket_match = lin(p.bracket_match);
+        let text_inactive = lin(p.text_inactive);
+        let mut theme = Self {
             styles: Rc::default(),
             dark: p.dark,
-            bg: lin(p.bg),
+            bg,
             surface: lin(p.surface),
             surface_alt: lin(p.surface_alt),
             border: lin(p.border),
             active_row: lin(p.active_row),
-            selection: lin(p.selection),
+            selection,
             selection_secondary: lin(p.selection_secondary),
-            text: lin(p.text),
-            muted: lin(p.muted),
+            text,
+            muted,
             dim: lin(p.dim),
             accent: lin(p.accent),
-            caret: lin(p.caret),
+            caret,
             caret_secondary: lin(p.caret_secondary),
-            success: lin(p.success),
-            warning: lin(p.warning),
-            error: lin(p.error),
-            info: lin(p.info),
+            success,
+            warning,
+            error,
+            info,
             keyword: lin(p.keyword),
             type_: lin(p.type_),
             function: lin(p.function),
@@ -933,7 +1165,7 @@ impl Theme {
             diff_add_bg: lin(p.diff_add_bg),
             diff_del_bg: lin(p.diff_del_bg),
             diff_mod_bg: lin(p.diff_mod_bg),
-            search_bg: lin(p.search_bg),
+            search_bg,
             shadow: Color::BLACK.alpha(if p.dark { 0.5 } else { 0.16 }),
             scrim: Color::BLACK.alpha(if p.dark { 0.45 } else { 0.2 }),
             on_accent: on_fill(p, p.accent),
@@ -942,7 +1174,7 @@ impl Theme {
             on_keyword: on_fill(p, p.keyword),
             notes: NoteTones::from_palette(p).lin(),
             chrome: lin(p.chrome),
-            raised: lin(p.raised),
+            raised,
             float: lin(p.float),
             hairline: lin(p.hairline),
             hairline_strong: lin(p.hairline_strong),
@@ -950,16 +1182,354 @@ impl Theme {
             accent_glow: lin(p.accent_glow),
             guide: lin(p.guide),
             guide_active: lin(p.guide_active),
-            bracket_match: lin(p.bracket_match),
+            bracket_match,
             ruler_track: lin(p.ruler_track),
             agent: lin(p.agent),
-            text_inactive: lin(p.text_inactive),
+            text_inactive,
             on_caret: lin(p.on_caret),
             on_agent: on_fill(p, p.agent),
+            has_styles: false,
+            base_caret: caret,
+            caret_tokens_touched: false,
+            editor_bg_focused: bg,
+            editor_bg_inactive: bg,
+            editor_fg_focused: text,
+            editor_fg_inactive: text_inactive,
+            selection_focused: selection,
+            selection_inactive: selection,
+            search_match_bg: search_bg,
+            search_match_fg: None,
+            bracket_bg: bracket_match,
+            inline_code_bg: raised,
+            diff_add_fg: success,
+            diff_del_fg: error,
+            diff_mod_fg: warning,
+            diag_error: error,
+            diag_warning: warning,
+            diag_info: info,
+            diag_hint: muted,
+            faces: [BakedFace::default(); FACE_COUNT],
+        };
+        theme.faces = theme.bake_faces(false);
+        theme
+    }
+
+    /// Folds the resolved [`StyleTable`] into all baked text-area colors and the per-face
+    /// lookup array. Called once when the theme is constructed with layers.
+    pub(crate) fn bake_styles(&mut self) {
+        self.has_styles = true;
+        let ed_focused = *self.part_in(Part::Editor, PartState::Focused);
+        let ed_inactive = *self.part_in(Part::Editor, PartState::Inactive);
+        self.editor_bg_focused = ed_focused.bg.map(paint).unwrap_or(self.bg);
+        self.editor_bg_inactive = ed_inactive.bg.map(paint).unwrap_or(self.bg);
+        self.editor_fg_focused = ed_focused.fg.map(paint).unwrap_or(self.text);
+        self.editor_fg_inactive = ed_inactive.fg.map(paint).unwrap_or(self.text_inactive);
+
+        self.selection_focused = self
+            .part_in(Part::Selection, PartState::Focused)
+            .bg
+            .map(paint)
+            .unwrap_or(self.selection);
+        self.selection_inactive = self
+            .part_in(Part::Selection, PartState::Inactive)
+            .bg
+            .map(paint)
+            .unwrap_or(self.selection);
+
+        let search = *self.part(Part::SearchMatch);
+        self.search_match_bg = search.bg.map(paint).unwrap_or(self.search_bg);
+        self.search_match_fg = search.fg.map(paint);
+
+        self.bracket_bg = self
+            .part(Part::Bracket)
+            .bg
+            .map(paint)
+            .unwrap_or(self.bracket_match);
+        self.inline_code_bg = self
+            .part(Part::InlineCode)
+            .bg
+            .map(paint)
+            .unwrap_or(self.raised);
+
+        if let Some(fg) = self.part(Part::DiffAdded).fg {
+            self.diff_add_fg = paint(fg);
+        }
+        if let Some(bg) = self.part(Part::DiffAdded).bg {
+            self.diff_add_bg = paint(bg);
+        }
+        if let Some(fg) = self.part(Part::DiffRemoved).fg {
+            self.diff_del_fg = paint(fg);
+        }
+        if let Some(bg) = self.part(Part::DiffRemoved).bg {
+            self.diff_del_bg = paint(bg);
+        }
+        if let Some(fg) = self.part(Part::DiffChanged).fg {
+            self.diff_mod_fg = paint(fg);
+        }
+        if let Some(bg) = self.part(Part::DiffChanged).bg {
+            self.diff_mod_bg = paint(bg);
+        }
+
+        if let Some(fg) = self.part(Part::Error).fg {
+            self.diag_error = paint(fg);
+        }
+        if let Some(fg) = self.part(Part::Warning).fg {
+            self.diag_warning = paint(fg);
+        }
+        if let Some(fg) = self.part(Part::Info).fg {
+            self.diag_info = paint(fg);
+        }
+        if let Some(fg) = self.part(Part::Hint).fg {
+            self.diag_hint = paint(fg);
+        }
+
+        self.faces = self.bake_faces(true);
+    }
+
+    fn base_face(&self, face: DisplayFace) -> BakedFace {
+        let mut b = BakedFace {
+            present: true,
+            ..BakedFace::default()
+        };
+        match face {
+            DisplayFace::Plain => b.present = false,
+            DisplayFace::Muted => b.color = Some(self.muted),
+            DisplayFace::SyntaxDim => b.color = Some(self.dim),
+            DisplayFace::Accent => {
+                b.color = Some(self.accent);
+                b.weight = Some(600.0);
+            }
+            DisplayFace::Keyword => b.color = Some(self.keyword),
+            DisplayFace::Type => b.color = Some(self.type_),
+            DisplayFace::Function => b.color = Some(self.function),
+            DisplayFace::String => b.color = Some(self.string),
+            DisplayFace::Comment => {
+                b.color = Some(self.comment);
+                b.italic = true;
+            }
+            DisplayFace::Number => b.color = Some(self.number),
+            DisplayFace::Macro => b.color = Some(self.macro_),
+            DisplayFace::Attribute => b.color = Some(self.attribute),
+            DisplayFace::Operator => b.color = Some(self.operator),
+            DisplayFace::Heading1 | DisplayFace::Heading2 | DisplayFace::Heading3 => {
+                b.color = Some(self.heading);
+                b.weight = Some(700.0);
+            }
+            DisplayFace::Bold => {
+                b.weight = Some(700.0);
+                b.color = Some(self.heading);
+            }
+            DisplayFace::Italic => b.italic = true,
+            // A neutral raised chip; the composer adds the fill as a padded span box so it
+            // never touches the prose around it.
+            DisplayFace::InlineCode => {
+                b.mono = true;
+                b.size = FaceSize::InlineCode;
+                b.color = Some(self.code_fg);
+            }
+            DisplayFace::Quote => {
+                b.color = Some(self.muted);
+                b.italic = true;
+            }
+            DisplayFace::Link => {
+                b.color = Some(self.link);
+                b.underline = Some(self.link.alpha(0.6));
+            }
+            DisplayFace::Strikethrough => b.color = Some(self.muted),
+            DisplayFace::DiffAdd => b.color = Some(self.success),
+            DisplayFace::DiffDel => b.color = Some(self.error),
+            DisplayFace::DiffMod => b.color = Some(self.warning),
+            DisplayFace::Error => b.color = Some(self.error),
+            DisplayFace::Warning => b.color = Some(self.warning),
+            DisplayFace::Info => b.color = Some(self.info),
+            DisplayFace::Hint => b.color = Some(self.muted),
+            DisplayFace::Heading4 => {
+                b.color = Some(self.notes.heading4);
+                b.weight = Some(680.0);
+            }
+            DisplayFace::WikiLink => {
+                b.color = Some(self.notes.wiki);
+                b.weight = Some(560.0);
+                b.underline = Some(self.notes.wiki_line);
+            }
+            DisplayFace::Tag => {
+                b.color = Some(self.notes.tag);
+                b.weight = Some(560.0);
+                b.size = FaceSize::Pill(0.66);
+                b.bg = Some(self.notes.tag_bg);
+                b.bg_pad = TAG_PAD;
+            }
+            DisplayFace::OrgTodo => {
+                b.color = Some(self.notes.todo);
+                b.weight = Some(760.0);
+                b.size = FaceSize::Pill(0.72);
+                b.bg = Some(self.notes.todo_bg);
+                b.bg_pad = PILL_PAD;
+            }
+            DisplayFace::OrgInProgress => {
+                b.color = Some(self.notes.progress);
+                b.weight = Some(760.0);
+                b.size = FaceSize::Pill(0.72);
+                b.bg = Some(self.notes.progress_bg);
+                b.bg_pad = PILL_PAD;
+            }
+            DisplayFace::OrgDone => {
+                b.color = Some(self.notes.done);
+                b.weight = Some(600.0);
+                b.size = FaceSize::Pill(0.72);
+                b.bg = Some(self.notes.done_bg);
+                b.bg_pad = PILL_PAD;
+            }
+            DisplayFace::OrgPriority => {
+                b.color = Some(self.notes.priority);
+                b.weight = Some(760.0);
+            }
+            DisplayFace::OrgDate => {
+                b.color = Some(self.notes.date);
+                b.weight = Some(500.0);
+            }
+        }
+        b
+    }
+
+    fn bake_faces(&self, styled: bool) -> [BakedFace; FACE_COUNT] {
+        let mut out = [BakedFace::default(); FACE_COUNT];
+        for face in ALL_FACES {
+            let mut baked = self.base_face(face);
+            if styled && let Some(part) = face_part(face) {
+                let rule = self.part(part);
+                if *rule != PartStyle::PLAIN {
+                    if let Some(fg) = rule.fg {
+                        let color = paint(fg);
+                        baked.color = Some(color);
+                        if matches!(face, DisplayFace::Link | DisplayFace::WikiLink)
+                            && rule.underline.is_none()
+                        {
+                            baked.underline = Some(color.alpha(0.6));
+                        }
+                    }
+                    // InlineCode paints its chip background through `inline_code_bg` in compose.
+                    if face != DisplayFace::InlineCode
+                        && let Some(bg) = rule.bg
+                    {
+                        baked.bg = Some(paint(bg));
+                    }
+                    if let Some(weight) = rule.weight {
+                        baked.weight = Some(f32::from(weight));
+                    }
+                    if let Some(italic) = rule.italic {
+                        baked.italic = italic;
+                    }
+                    if let Some(underline) = rule.underline {
+                        baked.underline =
+                            underline.then(|| baked.color.unwrap_or(self.editor_fg_focused));
+                    }
+                }
+            }
+            out[face_index(face)] = baked;
+        }
+        out
+    }
+
+    /// Editor canvas background for a focused or inactive pane.
+    #[inline]
+    pub(crate) const fn editor_bg(&self, focused: bool) -> Color {
+        if focused {
+            self.editor_bg_focused
+        } else {
+            self.editor_bg_inactive
         }
     }
 
+    /// Base code foreground for a focused or inactive pane.
+    #[inline]
+    pub(crate) const fn editor_fg(&self, focused: bool) -> Color {
+        if focused {
+            self.editor_fg_focused
+        } else {
+            self.editor_fg_inactive
+        }
+    }
+
+    /// Primary selection background for a focused or inactive pane.
+    #[inline]
+    pub(crate) const fn selection_bg(&self, focused: bool) -> Color {
+        if focused {
+            self.selection_focused
+        } else {
+            self.selection_inactive
+        }
+    }
+
+    /// Estimated line height for rich prose rows, scaled when `editor.prose` changes `size`.
+    pub(crate) fn prose_line_h(&self) -> f32 {
+        match self.part(Part::Prose).size {
+            Some(size) => (MD_LINE_H * f32::from(size) / MD_FONT).round().max(12.0),
+            None => MD_LINE_H,
+        }
+    }
+
+    /// Caret fill (or border for hollow) and glyph color inside a block caret, enforcing a
+    /// `1.5:1` contrast floor against `row_bg`.
+    pub(crate) fn caret_colors(
+        &self,
+        state: PartState,
+        focused: bool,
+        row_bg: Color,
+    ) -> (Color, Color) {
+        if !self.has_styles {
+            let bg = if focused {
+                self.caret
+            } else {
+                self.caret.alpha(0.4)
+            };
+            return (bg, self.on_caret);
+        }
+        let style = self.part_in(Part::Caret, state);
+        let base = style.bg.map(paint).unwrap_or(self.caret);
+        let alpha = style
+            .opacity
+            .map_or(if focused { 1.0 } else { 0.4 }, |pct| {
+                f32::from(pct) / 100.0
+            });
+        let candidate = base.alpha(base.a * alpha);
+        let touched = style.bg.is_some()
+            || style.opacity.is_some()
+            || self.caret_tokens_touched
+            || self.styles.touches(Part::Editor)
+            || self.styles.touches(Part::CurrentLine);
+        let canvas = composite_over(self.editor_bg(focused), self.bg);
+        let under = composite_over(row_bg, canvas);
+        let (caret_bg, fell_back) =
+            if touched && color_contrast(candidate, under) < CARET_VISIBLE_FLOOR {
+                let fallback = if color_contrast(self.caret, under) >= CARET_VISIBLE_FLOOR {
+                    self.caret
+                } else if color_contrast(self.base_caret, under) >= CARET_VISIBLE_FLOOR {
+                    self.base_caret
+                } else {
+                    on_color(under, self.bg, self.text)
+                };
+                (fallback, true)
+            } else {
+                (candidate, false)
+            };
+        let glyph_fg = if let Some(fg) = style.fg {
+            paint(fg)
+        } else if !fell_back && style.bg.is_some() {
+            on_color(composite_over(caret_bg, under), self.bg, self.text)
+        } else {
+            self.on_caret
+        };
+        (caret_bg, glyph_fg)
+    }
+
+    /// Caret tick color for the overview ruler.
+    pub(crate) fn caret_tick_color(&self) -> Color {
+        self.part(Part::Caret).bg.map(paint).unwrap_or(self.caret)
+    }
+
     /// The span a display face paints with, before any selection or caret is layered on.
+    #[inline]
     pub(crate) fn face_span(
         &self,
         face: DisplayFace,
@@ -967,77 +1537,32 @@ impl Theme {
         end: usize,
         base_size: f32,
     ) -> Option<Span> {
-        let span = Span::new(start, end);
-        let span = match face {
-            DisplayFace::Plain => return None,
-            DisplayFace::Muted => span.color(self.muted),
-            DisplayFace::SyntaxDim => span.color(self.dim),
-            DisplayFace::Accent => span.color(self.accent).weight(600.0),
-            DisplayFace::Keyword => span.color(self.keyword),
-            DisplayFace::Type => span.color(self.type_),
-            DisplayFace::Function => span.color(self.function),
-            DisplayFace::String => span.color(self.string),
-            DisplayFace::Comment => span.color(self.comment).italic(),
-            DisplayFace::Number => span.color(self.number),
-            DisplayFace::Macro => span.color(self.macro_),
-            DisplayFace::Attribute => span.color(self.attribute),
-            DisplayFace::Operator => span.color(self.operator),
-            DisplayFace::Heading1 | DisplayFace::Heading2 | DisplayFace::Heading3 => {
-                span.color(self.heading).weight(700.0)
-            }
-            DisplayFace::Bold => span.weight(700.0).color(self.heading),
-            DisplayFace::Italic => span.italic(),
-            // A neutral raised chip; the composer adds the fill as a padded span box so it
-            // never touches the prose around it.
-            DisplayFace::InlineCode => span
-                .mono()
-                .size((base_size - 1.5).max(9.0))
-                .color(self.code_fg),
-            DisplayFace::Quote => span.color(self.muted).italic(),
-            DisplayFace::Link => span.color(self.link).underline(self.link.alpha(0.6)),
-            DisplayFace::Strikethrough => span.color(self.muted),
-            DisplayFace::DiffAdd => span.color(self.success),
-            DisplayFace::DiffDel => span.color(self.error),
-            DisplayFace::DiffMod => span.color(self.warning),
-            DisplayFace::Error => span.color(self.error),
-            DisplayFace::Warning => span.color(self.warning),
-            DisplayFace::Info => span.color(self.info),
-            DisplayFace::Hint => span.color(self.muted),
-            DisplayFace::Heading4 => span.color(self.notes.heading4).weight(680.0),
-            DisplayFace::WikiLink => span
-                .color(self.notes.wiki)
-                .weight(560.0)
-                .underline(self.notes.wiki_line),
-            DisplayFace::Tag => span
-                .color(self.notes.tag)
-                .weight(560.0)
-                .size(pill_size(base_size, 0.66))
-                .bg(self.notes.tag_bg, TAG_PAD),
-            DisplayFace::OrgTodo => span
-                .color(self.notes.todo)
-                .weight(760.0)
-                .size(pill_size(base_size, 0.72))
-                .bg(self.notes.todo_bg, PILL_PAD),
-            DisplayFace::OrgInProgress => span
-                .color(self.notes.progress)
-                .weight(760.0)
-                .size(pill_size(base_size, 0.72))
-                .bg(self.notes.progress_bg, PILL_PAD),
-            DisplayFace::OrgDone => span
-                .color(self.notes.done)
-                .weight(600.0)
-                .size(pill_size(base_size, 0.72))
-                .bg(self.notes.done_bg, PILL_PAD),
-            DisplayFace::OrgPriority => span.color(self.notes.priority).weight(760.0),
-            DisplayFace::OrgDate => span.color(self.notes.date).weight(500.0),
+        let baked = self.faces[face_index(face)];
+        if !baked.present {
+            return None;
+        }
+        let size = match baked.size {
+            FaceSize::Inherit => None,
+            FaceSize::InlineCode => Some((base_size - 1.5).max(9.0)),
+            FaceSize::Pill(scale) => Some(pill_size(base_size, scale)),
         };
-        Some(span)
+        Some(Span {
+            start: start as u32,
+            end: end as u32,
+            weight: baked.weight,
+            mono: baked.mono,
+            size,
+            color: baked.color,
+            bg: baked.bg,
+            bg_pad: baked.bg_pad,
+            underline: baked.underline,
+            italic: baked.italic,
+        })
     }
 
+    #[inline]
     pub(crate) fn face_color(&self, face: DisplayFace) -> Color {
-        self.face_span(face, 0, 1, 14.0)
-            .and_then(|s| s.color)
-            .unwrap_or(self.text)
+        self.faces[face_index(face)].color.unwrap_or(self.text)
     }
 
     pub(crate) const fn bg_color(&self, bg: BgKind) -> Color {
@@ -1045,36 +1570,36 @@ impl Theme {
             BgKind::DiffAdd => self.diff_add_bg,
             BgKind::DiffDel => self.diff_del_bg,
             BgKind::DiffMod => self.diff_mod_bg,
-            BgKind::SearchMatch => self.search_bg,
+            BgKind::SearchMatch => self.search_match_bg,
             BgKind::Highlight => self.selection_secondary,
         }
     }
 
     pub(crate) fn underline_color(&self, kind: UnderlineKind, face: DisplayFace) -> Color {
         match (kind, face) {
-            (_, DisplayFace::Error) => self.error,
-            (_, DisplayFace::Warning) => self.warning,
-            (_, DisplayFace::Info) => self.info,
-            (UnderlineKind::Wavy, _) => self.error,
+            (_, DisplayFace::Error) => self.diag_error,
+            (_, DisplayFace::Warning) => self.diag_warning,
+            (_, DisplayFace::Info) => self.diag_info,
+            (UnderlineKind::Wavy, _) => self.diag_error,
             _ => self.face_color(face),
         }
     }
 
     pub(crate) const fn severity_color(&self, severity: DiagSeverity) -> Color {
         match severity {
-            DiagSeverity::Error => self.error,
-            DiagSeverity::Warning => self.warning,
-            DiagSeverity::Info => self.info,
-            DiagSeverity::Hint => self.muted,
+            DiagSeverity::Error => self.diag_error,
+            DiagSeverity::Warning => self.diag_warning,
+            DiagSeverity::Info => self.diag_info,
+            DiagSeverity::Hint => self.diag_hint,
         }
     }
 
     pub(crate) const fn gutter_color(&self, mark: GutterMark) -> Option<Color> {
         match mark {
             GutterMark::None => None,
-            GutterMark::Added => Some(self.success),
-            GutterMark::Modified => Some(self.warning),
-            GutterMark::Deleted => Some(self.error),
+            GutterMark::Added => Some(self.diff_add_fg),
+            GutterMark::Modified => Some(self.diff_mod_fg),
+            GutterMark::Deleted => Some(self.diff_del_fg),
         }
     }
 
@@ -1321,5 +1846,172 @@ mod tests {
         assert!(ThemePalette::named("tokyonight").dark);
         assert!(!ThemePalette::named("my-light-custom").dark);
         assert!(ThemePalette::named("unknown").dark);
+    }
+
+    #[test]
+    fn styled_faces_bake_into_face_span_and_diff_and_diag_colors() {
+        use std::sync::Arc;
+        use zeile_protocol::{StyleRule, StyleSheet};
+
+        use crate::host::{StyleLayer, StyleOwner, StyleStack};
+        use crate::style::themed;
+
+        let base = ThemePalette::dark();
+        let plain = Theme::from_palette(&base);
+        assert!(plain.face_span(DisplayFace::Plain, 0, 1, 14.0).is_none());
+        assert!(
+            plain
+                .face_span(DisplayFace::Comment, 0, 4, 14.0)
+                .unwrap()
+                .italic
+        );
+        assert!(
+            plain
+                .face_span(DisplayFace::Link, 0, 4, 14.0)
+                .unwrap()
+                .underline
+                .is_some()
+        );
+
+        let sheet = StyleSheet {
+            rules: vec![
+                StyleRule {
+                    part: "syntax.keyword".into(),
+                    fg: "#ff3366".into(),
+                    bg: "#112233".into(),
+                    weight: 700,
+                    italic: 1,
+                    underline: 1,
+                    ..StyleRule::default()
+                },
+                StyleRule {
+                    part: "syntax.comment".into(),
+                    italic: 0,
+                    ..StyleRule::default()
+                },
+                StyleRule {
+                    part: "markup.link".into(),
+                    fg: "#00ccff".into(),
+                    underline: 0,
+                    ..StyleRule::default()
+                },
+                StyleRule {
+                    part: "markup.code".into(),
+                    fg: "#ffffff".into(),
+                    bg: "#223344".into(),
+                    ..StyleRule::default()
+                },
+                StyleRule {
+                    part: "diff.added".into(),
+                    fg: "#00ff44".into(),
+                    bg: "#003311".into(),
+                    ..StyleRule::default()
+                },
+                StyleRule {
+                    part: "diagnostic.error".into(),
+                    fg: "#ff2222".into(),
+                    ..StyleRule::default()
+                },
+            ],
+            ..StyleSheet::default()
+        };
+        assert_eq!(sheet.validate(), Ok(()));
+        let layers = [StyleLayer {
+            owner: StyleOwner::Config,
+            sheet: Arc::new(sheet),
+        }];
+        let t = themed(
+            &base,
+            StyleStack {
+                rev: 1,
+                layers: &layers,
+            },
+        );
+        let kw = t.face_span(DisplayFace::Keyword, 2, 5, 14.0).unwrap();
+        assert_eq!(kw.color, Some(lin(0xff3366)));
+        assert_eq!(kw.bg, Some(lin(0x112233)));
+        assert_eq!(kw.weight, Some(700.0));
+        assert!(kw.italic);
+        assert_eq!(kw.underline, Some(lin(0xff3366)));
+
+        let comment = t.face_span(DisplayFace::Comment, 0, 5, 14.0).unwrap();
+        assert!(!comment.italic, "italic: 0 clears default comment slant");
+        assert_eq!(comment.color, Some(plain.comment));
+
+        let link = t.face_span(DisplayFace::Link, 0, 4, 14.0).unwrap();
+        assert_eq!(link.color, Some(lin(0x00ccff)));
+        assert_eq!(link.underline, None, "underline: 0 removes link underline");
+
+        let code = t.face_span(DisplayFace::InlineCode, 0, 4, 14.0).unwrap();
+        assert_eq!(code.color, Some(lin(0xffffff)));
+        assert_eq!(code.bg, None, "inline code chip bg lives in inline_code_bg");
+        assert_eq!(t.inline_code_bg, lin(0x223344));
+
+        assert_eq!(t.gutter_color(GutterMark::Added), Some(lin(0x00ff44)));
+        assert_eq!(t.bg_color(BgKind::DiffAdd), lin(0x003311));
+        assert_eq!(t.severity_color(DiagSeverity::Error), lin(0xff2222));
+        assert_eq!(
+            t.underline_color(UnderlineKind::Wavy, DisplayFace::Plain),
+            lin(0xff2222)
+        );
+        // Unstyled faces remain untouched.
+        assert_eq!(
+            t.face_span(DisplayFace::String, 0, 3, 14.0),
+            plain.face_span(DisplayFace::String, 0, 3, 14.0)
+        );
+    }
+
+    #[test]
+    fn caret_falls_back_to_theme_caret_when_contrast_is_below_floor() {
+        use std::sync::Arc;
+        use zeile_protocol::{StyleRule, StyleSheet};
+
+        use crate::host::{StyleLayer, StyleOwner, StyleStack};
+        use crate::style::themed;
+
+        let base = ThemePalette::dark();
+        let sheet = StyleSheet {
+            rules: vec![
+                StyleRule {
+                    part: "editor.caret".into(),
+                    state: "normal".into(),
+                    // Identical to dark canvas bg (#0f1117): 1:1 contrast.
+                    bg: "#0f1117".into(),
+                    ..StyleRule::default()
+                },
+                StyleRule {
+                    part: "editor.caret".into(),
+                    state: "insert".into(),
+                    bg: "#00ff88".into(),
+                    fg: "#001122".into(),
+                    ..StyleRule::default()
+                },
+            ],
+            ..StyleSheet::default()
+        };
+        assert_eq!(sheet.validate(), Ok(()));
+        let layers = [StyleLayer {
+            owner: StyleOwner::Config,
+            sheet: Arc::new(sheet),
+        }];
+        let t = themed(
+            &base,
+            StyleStack {
+                rev: 1,
+                layers: &layers,
+            },
+        );
+
+        let (normal_bg, normal_fg) = t.caret_colors(PartState::Normal, true, t.bg);
+        assert_eq!(
+            normal_bg, t.caret,
+            "low-contrast caret falls back to theme caret"
+        );
+        assert_eq!(normal_fg, t.on_caret);
+        assert!(color_contrast(normal_bg, t.bg) >= CARET_VISIBLE_FLOOR);
+
+        let (insert_bg, insert_fg) = t.caret_colors(PartState::Insert, true, t.bg);
+        assert_eq!(insert_bg, lin(0x00ff88));
+        assert_eq!(insert_fg, lin(0x001122));
     }
 }

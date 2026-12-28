@@ -25,7 +25,8 @@ pub(crate) fn apply_code_ligatures(el: rune::El, byte_len: usize, ligatures: boo
     }
 }
 
-/// Code typography for the frame being built, from the host's view preferences.
+/// Code typography and geometry for the frame being built, from the host's view preferences
+/// and active style rules (`editor.text`, `editor.gutter`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CodeMetrics {
     /// Code font size in points.
@@ -33,11 +34,19 @@ pub(crate) struct CodeMetrics {
     /// Height of a Code, raw, or generated row, in whole points. Fixed per frame so
     /// `virtual_row_heights` is exact.
     pub line_h: f32,
-    /// Advance of one monospace column in the code font, measured (pointer mapping, caret
-    /// placement, horizontal scroll, hanging indents).
+    /// Advance of one monospace column in the code font, measured including `letter_spacing`
+    /// (pointer mapping, caret placement, horizontal scroll, hanging indents).
     pub char_w: f32,
     /// Programming ligatures are on.
     pub ligatures: bool,
+    /// Extra letter spacing in points, from `editor.text` `spacing` (tenths of a point).
+    pub letter_spacing: f32,
+    /// Extra horizontal inset beside code text, from `editor.text` `pad_x`.
+    pub text_pad_x: f32,
+    /// Explicit line-number column width, from `editor.gutter` `width`.
+    pub gutter_width: Option<f32>,
+    /// Horizontal padding around the gutter, from `editor.gutter` `pad_x`.
+    pub gutter_pad_x: f32,
 }
 
 impl Default for CodeMetrics {
@@ -47,6 +56,10 @@ impl Default for CodeMetrics {
             line_h: 20.0,
             char_w: 14.0 * MONO_ADVANCE_EM,
             ligatures: true,
+            letter_spacing: 0.0,
+            text_pad_x: 0.0,
+            gutter_width: None,
+            gutter_pad_x: 0.0,
         }
     }
 }
@@ -57,20 +70,29 @@ impl CodeMetrics {
         code_font_features(self.ligatures)
     }
 
-    /// Width of the line-number column: five digits of the code font, never narrower than
-    /// [`GUTTER_W`].
+    /// Width of the line-number column: explicit `editor.gutter` `width` when styled, else
+    /// five digits of the code font, never narrower than [`GUTTER_W`].
     pub(crate) fn gutter_w(self) -> f32 {
-        (self.char_w * 5.0 + 10.0).max(GUTTER_W).round()
+        self.gutter_width
+            .unwrap_or_else(|| (self.char_w * 5.0 + 10.0).max(GUTTER_W).round())
     }
 
-    /// Left edge of code text inside a row: git bar, line numbers, fold column.
+    /// Left edge of code text inside a row: gutter padding, git bar, line numbers, fold
+    /// column, and text inset.
     pub(crate) fn code_text_x(self) -> f32 {
-        MARK_W + self.gutter_w() + TEXT_GAP
+        MARK_W + self.gutter_w() + TEXT_GAP + self.gutter_pad_x * 2.0 + self.text_pad_x
     }
 
     /// A key that changes whenever row specs projected with these metrics would differ.
-    pub(crate) fn cache_key(self) -> (u32, u32) {
-        (self.char_w.to_bits(), self.line_h.to_bits())
+    pub(crate) fn cache_key(self) -> [u32; 6] {
+        [
+            self.char_w.to_bits(),
+            self.line_h.to_bits(),
+            self.letter_spacing.to_bits(),
+            self.text_pad_x.to_bits(),
+            self.gutter_width.map_or(u32::MAX, f32::to_bits),
+            self.gutter_pad_x.to_bits(),
+        ]
     }
 }
 
@@ -161,3 +183,40 @@ pub(crate) const ZEN_TEXT_X: f32 = 28.0;
 /// Narrowest and widest zen text column.
 pub(crate) const ZEN_MIN_W: f32 = 560.0;
 pub(crate) const ZEN_MAX_W: f32 = 1100.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_metrics_geometry_and_cache_key_track_every_style_dimension() {
+        let base = CodeMetrics::default();
+        assert_eq!(base.code_text_x(), MARK_W + base.gutter_w() + TEXT_GAP);
+
+        let wide_gutter = CodeMetrics {
+            gutter_width: Some(100.0),
+            ..base
+        };
+        assert_eq!(wide_gutter.gutter_w(), 100.0);
+        assert_eq!(wide_gutter.code_text_x(), MARK_W + 100.0 + TEXT_GAP);
+        assert_ne!(wide_gutter.cache_key(), base.cache_key());
+
+        let padded = CodeMetrics {
+            gutter_pad_x: 8.0,
+            text_pad_x: 12.0,
+            ..wide_gutter
+        };
+        assert_eq!(
+            padded.code_text_x(),
+            MARK_W + 100.0 + TEXT_GAP + 16.0 + 12.0
+        );
+        assert_ne!(padded.cache_key(), wide_gutter.cache_key());
+
+        let spaced = CodeMetrics {
+            letter_spacing: 2.0,
+            char_w: base.char_w + 2.0,
+            ..base
+        };
+        assert_ne!(spaced.cache_key(), base.cache_key());
+    }
+}

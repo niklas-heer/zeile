@@ -6,15 +6,17 @@ use std::borrow::Cow;
 use rune::tok::TextStyle;
 use rune::{Color, Drag, El, GrowthSpec, ScrollPos, ScrollSpec, Tx, col, el, row, text};
 use zeile_core::{BufferKind, ByteOffset, LanguageId, LineIdx, Mode, PaneId, ProjectionKind};
-use zeile_display::{COMPACT_BLANK_SCALE, IslandKind, RowKind, RowSpec, floor_char_boundary};
-use zeile_protocol::{PanelLayout, Part, PartState};
+use zeile_display::{
+    COMPACT_BLANK_SCALE, DisplayFace, IslandKind, RowCaret, RowKind, RowSpec, floor_char_boundary,
+};
+use zeile_protocol::{PanelLayout, Part, PartState, PartStyle, Shape};
 
 use crate::compose::{CaretStyle, ComposedMap, ComposedText, compose_row};
 use crate::graph::{GRAPH_PLUGIN, graph_pane};
 use crate::host::{BufferTab, ChromeInfo, CodeEmbedPreview, UiCommand};
 use crate::icons;
 use crate::metrics::{
-    CRUMB_H, CodeMetrics, FOLD_W, MARK_W, MAX_GUIDES, MD_FONT, MD_LINE_H, MD_PAD_X, MERMAID_MAX_W,
+    CRUMB_H, CodeMetrics, FOLD_W, MARK_W, MAX_GUIDES, MD_FONT, MD_PAD_X, MERMAID_MAX_W,
     MERMAID_MIN_W, PROSE_MAX_W, TEXT_GAP, tab_h,
 };
 use crate::motion;
@@ -23,6 +25,7 @@ use crate::parts::PartTag as _;
 use crate::pointer;
 use crate::ruler::{follow_scroll, overview_ruler};
 use crate::state::UiState;
+use crate::style::paint;
 use crate::theme::Theme;
 
 /// Width reserved at the right of generated rows for the action chevron.
@@ -634,6 +637,7 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         }
         None => el().grow(1.0),
     };
+    let editor_bg = t.editor_bg(focused);
     if s.zen.get() {
         // Zen: no tabs, ruler, or chrome; just the text on the canvas.
         return col()
@@ -642,7 +646,7 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
             .h_full()
             .min_w(0.0)
             .min_h(0.0)
-            .fill(t.bg)
+            .fill(editor_bg)
             .child(body);
     }
     let pane_el = col()
@@ -651,7 +655,7 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .fill(t.bg)
+        .fill(editor_bg)
         .on_press(move |s: &mut UiState| s.host.command(UiCommand::FocusPane(pane_id)));
     // The graph draws its own richer header; a second generic one would repeat it.
     if graph {
@@ -689,9 +693,15 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
 
 fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
     s.follow_caret_x(pane_id);
+    let focused = pane_id == s.host.workspace().active_pane_id();
+    let editor_bg = t.editor_bg(focused);
     let meta = s.pane_meta(pane_id);
     let line_h = s.metrics().line_h;
-    let estimate = if meta.fixed_height { line_h } else { MD_LINE_H };
+    let estimate = if meta.fixed_height {
+        line_h
+    } else {
+        t.prose_line_h()
+    };
     let mut list = col()
         .key(rows_key(pane_id))
         .w_full()
@@ -708,7 +718,7 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
             .virtual_row_heights_version((meta.row_count, line_h.to_bits()))
     } else {
         list.virtual_row_estimates(move |s: &UiState, i| s.row_estimate(pane_id, i))
-            .virtual_row_estimates_version(s.host.version())
+            .virtual_row_estimates_version((s.host.version(), s.host.style().rev))
     };
     let thumb = s.ruler_thumb(pane_id);
     // Each offset change wakes `sync_pane_scroll`, which hands the top row's source line back
@@ -718,7 +728,7 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
     let viewport = col()
         .key(scroll_key(pane_id))
         .w_full()
-        .fill(t.bg)
+        .fill(editor_bg)
         .scroll(ScrollSpec::default())
         .on_scroll_offset(move |at: ScrollPos| {
             follow_scroll(&thumb, &at, at.viewport[1]);
@@ -736,7 +746,7 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .fill(t.bg);
+        .fill(editor_bg);
     if s.reader.on() {
         // The reader's field is as tall as its text.
         body = body.clip_rounded(0.0);
@@ -887,79 +897,146 @@ fn hscrolled(body: El, sx: f32, under: Vec<El>, over: Option<El>) -> El {
         .children(over)
 }
 
-/// The caret's shape on a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaretShape {
-    Block,
-    Bar,
-    Underline,
+/// Applies `border`, `border_width`, and `radius` from a `FILL` part style (`editor.current_line`).
+fn apply_fill(mut el: El, style: &PartStyle) -> El {
+    if *style == PartStyle::PLAIN {
+        return el;
+    }
+    match (style.border_width.map(f32::from), style.border.map(paint)) {
+        (Some(w), Some(c)) if w > 0.0 => el = el.border(w, c),
+        (None, Some(c)) => el = el.border(1.0, c),
+        _ => {}
+    }
+    if let Some(rad) = style.radius {
+        el = el.radius(f32::from(rad));
+    }
+    el
 }
 
-/// The caret layer: an amber block, bar, or underline, glowing softly, that glides between
-/// cells when `glide` is on. The glyph inside a block caret takes `on_caret` from the composer.
+/// The [`PartState`] of `editor.caret` for a pane's focus and mode.
+const fn caret_state(focused: bool, mode: Mode) -> PartState {
+    if !focused {
+        PartState::Inactive
+    } else {
+        match mode {
+            Mode::Insert => PartState::Insert,
+            Mode::Select => PartState::Select,
+            Mode::Normal | Mode::CommandLine => PartState::Normal,
+        }
+    }
+}
+
+/// The caret's visual shape: the style's `shape` when set, else the built-in modal shape.
+fn resolve_caret_shape(
+    c: RowCaret,
+    focused: bool,
+    mode: Mode,
+    pending: bool,
+    style: &PartStyle,
+) -> Shape {
+    if let Some(shape) = style.shape {
+        return shape;
+    }
+    if c.is_insert {
+        Shape::Bar
+    } else if focused && mode == Mode::Normal && pending {
+        Shape::Underline
+    } else {
+        Shape::Block
+    }
+}
+
+/// The caret layer: block, bar, underline, or hollow outline, glowing softly when focused,
+/// gliding between cells according to `motion_ms` or `glide`.
+#[allow(clippy::too_many_arguments)]
 fn caret_layer(
     t: &Theme,
     m: CodeMetrics,
     pane: PaneId,
     x: f32,
-    shape: CaretShape,
+    shape: Shape,
+    color: Color,
+    style: &PartStyle,
     focused: bool,
     glide: bool,
 ) -> El {
-    let color = if focused { t.caret } else { t.caret.alpha(0.4) };
-    let (w, h, y) = caret_rect(m, shape);
+    let (w, h, y) = caret_rect(m, shape, style.width);
     let key = caret_key(pane);
+    let default_radius = match shape {
+        Shape::Block => 2.5,
+        Shape::Hollow => 2.0,
+        Shape::Bar | Shape::Underline => 1.0,
+    };
+    let radius = style.radius.map_or(default_radius, f32::from);
     let mut e = el()
         .key(key.clone())
-        .part_tag(Part::Caret, caret_state(shape, focused))
         .absolute(x, y)
         .size(w, h)
-        .radius(if shape == CaretShape::Block { 2.5 } else { 1.0 })
-        .fill(color);
+        .radius(radius);
+    if shape == Shape::Hollow {
+        let max_stroke = (w.min(h) * 0.5).max(1.0);
+        let stroke = style.width.map_or(1.5, |s| f32::from(s).min(max_stroke));
+        e = e.fill(Color::TRANSPARENT).border(stroke, color);
+    } else {
+        e = e.fill(color);
+    }
     if focused {
-        e = e.shadow(0.0, 10.0, t.caret.alpha(if t.dark { 0.45 } else { 0.3 }));
+        e = e.shadow(0.0, 10.0, color.alpha(if t.dark { 0.45 } else { 0.3 }));
     }
-    motion::caret(e, &key, glide)
+    motion::caret_styled(e, &key, glide, style.motion_ms)
 }
 
-/// The state a caret of this shape is drawn in, for the style inspector.
-const fn caret_state(shape: CaretShape, focused: bool) -> Option<PartState> {
-    match shape {
-        _ if !focused => Some(PartState::Inactive),
-        CaretShape::Bar => Some(PartState::Insert),
-        _ => Some(PartState::Normal),
-    }
-}
-
-/// Width, height, and top of the caret in a code row: a block one column wide, a 2pt bar,
-/// or a 2pt underline, inset 2pt from the row edges at every font size.
-fn caret_rect(m: CodeMetrics, shape: CaretShape) -> (f32, f32, f32) {
+/// Width, height, and top of the caret in a code row.
+fn caret_rect(m: CodeMetrics, shape: Shape, width: Option<u16>) -> (f32, f32, f32) {
     let h = (m.line_h - 4.0).max(2.0);
     match shape {
-        CaretShape::Block => (m.char_w.ceil(), h, 2.0),
-        CaretShape::Bar => (2.0, h, 2.0),
-        CaretShape::Underline => (m.char_w.ceil(), 2.0, (m.line_h - 4.0).max(0.0)),
+        Shape::Block => (width.map_or_else(|| m.char_w.ceil(), f32::from), h, 2.0),
+        Shape::Bar => (width.map_or(2.0, f32::from), h, 2.0),
+        Shape::Underline => {
+            let thickness = width.map_or(2.0, |w| f32::from(w).min(h));
+            (
+                m.char_w.ceil(),
+                thickness,
+                (m.line_h - 2.0 - thickness).max(0.0),
+            )
+        }
+        Shape::Hollow => (m.char_w.ceil(), h, 2.0),
     }
 }
 
-/// 1pt indent guides at each indent stop; the caret's block draws in `guide_active`.
+/// Indent guides at each indent stop; the caret's block draws in `selected` (`guide_active`).
 fn indent_guides(
     t: &Theme,
     m: CodeMetrics,
     spec: &RowSpec,
     indent_width: usize,
     sx: f32,
+    focused: bool,
 ) -> Vec<El> {
     let levels = spec.indent_levels.min(MAX_GUIDES);
     let step = indent_width.max(1) as f32 * m.char_w;
     (0..levels)
         .map(|l| {
             let active = spec.active_indent_level == Some(l);
+            let state = if !focused {
+                Some(PartState::Inactive)
+            } else if active {
+                Some(PartState::Selected)
+            } else {
+                None
+            };
+            let style = t.styles.get(Part::IndentGuide, state);
+            let color =
+                style
+                    .bg
+                    .map(paint)
+                    .unwrap_or(if active { t.guide_active } else { t.guide });
+            let w = style.width.map_or(1.0, f32::from);
             el().absolute((f32::from(l) * step - sx).round() + 0.5, 0.0)
-                .part_tag(Part::IndentGuide, active.then_some(PartState::Selected))
-                .w(1.0)
+                .part_tag(Part::IndentGuide, state)
+                .w(w)
                 .h(m.line_h)
-                .fill(if active { t.guide_active } else { t.guide })
+                .fill(color)
         })
         .collect()
 }
@@ -981,6 +1058,39 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     let meta = s.pane_meta(pane_id);
     let caret = spec.carets.iter().find(|c| c.is_primary).copied();
     let diag = spec.diagnostics.first().cloned();
+    // A line the followed agent just edited: a violet wash and a glowing left edge.
+    let agent_edit = s.host.agent_follow().is_some_and(|b| {
+        ws.pane(pane_id)
+            .is_some_and(|p| b.highlights(p.buffer_id, spec.source_line))
+    });
+    let cur = t.part_in(
+        Part::CurrentLine,
+        if focused {
+            PartState::Focused
+        } else {
+            PartState::Inactive
+        },
+    );
+    let bg = if agent_edit {
+        t.agent.alpha(if t.dark { 0.13 } else { 0.1 })
+    } else if spec.is_active && focused {
+        cur.bg.map(paint).unwrap_or(t.accent_soft)
+    } else if spec.is_active
+        && let Some(cbg) = cur.bg
+    {
+        paint(cbg)
+    } else {
+        t.editor_bg(focused)
+    };
+    let c_state = caret_state(focused, ws.mode());
+    let c_style = t.part_in(Part::Caret, c_state);
+    let caret_shape = caret
+        .map(|c| resolve_caret_shape(c, focused, ws.mode(), ws.keymap().is_pending(), c_style));
+    let (caret_bg, caret_fg) = if caret.is_some() {
+        t.caret_colors(c_state, focused, bg)
+    } else {
+        (t.caret, t.on_caret)
+    };
     let composed = compose_row(
         &spec,
         t,
@@ -990,15 +1100,24 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
             proportional: false,
             layer: true,
             badges: false,
+            shape: caret_shape,
+            caret_bg: t.has_styles.then_some(caret_bg),
+            caret_fg: t.has_styles.then_some(caret_fg),
         },
     );
     let map = composed.map.clone();
     let key = text_key(pane_id, spec.row_idx);
     let sx = s.hscroll(pane_id);
-    let base = if focused { t.text } else { t.text_inactive };
+    let base = t.editor_fg(focused);
     let text_len = composed.text.len();
     let body = crate::metrics::apply_code_ligatures(
-        styled_text(composed, TextStyle::new(m.font, 400.0).mono(), base),
+        styled_text(
+            composed,
+            TextStyle::new(m.font, 400.0)
+                .mono()
+                .tracking(m.letter_spacing),
+            base,
+        ),
         text_len,
         m.ligatures,
     )
@@ -1006,50 +1125,37 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     .nowrap()
     .shrink_by(0.0);
     let body = unread(s, body);
-    // A line the followed agent just edited: a violet wash and a glowing left edge.
-    let agent_edit = s.host.agent_follow().is_some_and(|b| {
-        ws.pane(pane_id)
-            .is_some_and(|p| b.highlights(p.buffer_id, spec.source_line))
-    });
-    let bg = if agent_edit {
-        t.agent.alpha(if t.dark { 0.13 } else { 0.1 })
-    } else if spec.is_active && focused {
-        t.accent_soft
-    } else {
-        t.bg
-    };
     let text_x = s.code_text_x();
     let mut under = Vec::new();
     if prefs.indent_guides && !s.zen.get() {
-        under.extend(indent_guides(t, m, &spec, meta.indent_width, sx));
+        under.extend(indent_guides(t, m, &spec, meta.indent_width, sx, focused));
     }
     let mut over = None;
     let caret_col = caret.and_then(|_| caret_column(&spec));
-    if let (Some(c), Some(col)) = (caret, caret_col) {
-        let shape = if c.is_insert {
-            CaretShape::Bar
-        } else if focused && ws.mode() == Mode::Normal && ws.keymap().is_pending() {
-            CaretShape::Underline
-        } else {
-            CaretShape::Block
-        };
+    if let (Some(shape), Some(col)) = (caret_shape, caret_col) {
         let layer = caret_layer(
             t,
             m,
             pane_id,
             col as f32 * m.char_w - sx,
             shape,
+            caret_bg,
+            c_style,
             focused,
             prefs.caret_glide,
-        );
-        if shape == CaretShape::Bar {
-            over = Some(layer);
-        } else {
+        )
+        .part_tag(Part::Caret, Some(c_state));
+        if shape == Shape::Block {
             under.push(layer);
+        } else {
+            over = Some(layer);
         }
     }
     let mut r = row().w_full().h(m.line_h).center_y().fill(bg).clip_x();
     r = r.part_tag(spec.is_active.then_some(Part::CurrentLine), None);
+    if spec.is_active {
+        r = apply_fill(r, cur);
+    }
     // Plugin gutter marks and inline chips show on the active source pane only.
     let plugin_lines = crate::surface::shows_line_items(s, pane_id);
     if s.zen.get() {
@@ -1067,8 +1173,14 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
             meta.caret_line,
             plugin_lines,
         ));
+        if m.text_pad_x > 0.0 {
+            r = r.child(el().w(m.text_pad_x).shrink_by(0.0));
+        }
     }
     r = r.child(hscrolled(body, sx, under, over));
+    if m.text_pad_x > 0.0 {
+        r = r.child(el().w(m.text_pad_x).shrink_by(0.0));
+    }
     if let Some(d) = diag {
         let tone = t.severity_color(d.severity);
         r = r.child(
@@ -1123,6 +1235,14 @@ fn gutter(
     plugin_lines: bool,
 ) -> El {
     let line_h = m.line_h;
+    let g_state = if !focused {
+        Some(PartState::Inactive)
+    } else if spec.is_active {
+        Some(PartState::Selected)
+    } else {
+        None
+    };
+    let gs = t.styles.get(Part::Gutter, g_state);
     let mark = if agent_edit {
         el().w(3.0)
             .h(line_h)
@@ -1135,14 +1255,20 @@ fn gutter(
             .radius(1.5)
             .fill(t.gutter_color(spec.gutter).unwrap_or(Color::TRANSPARENT))
     };
+    let num_size = gs.size.map_or(m.font, f32::from);
+    let num_weight = gs
+        .weight
+        .map_or(if spec.is_active { 600.0 } else { 400.0 }, f32::from);
+    let default_fg = match (spec.is_active, focused) {
+        (true, true) => t.accent,
+        (true, false) => t.muted,
+        _ => t.dim,
+    };
+    let num_fg = gs.fg.map(paint).unwrap_or(default_fg);
     let number = text(line_number(spec, relative, caret_line))
-        .font(TextStyle::new(m.font, if spec.is_active { 600.0 } else { 400.0 }).mono())
+        .font(TextStyle::new(num_size, num_weight).mono())
         .font_features([(*b"tnum", 1)])
-        .color(match (spec.is_active, focused) {
-            (true, true) => t.accent,
-            (true, false) => t.muted,
-            _ => t.dim,
-        });
+        .color(num_fg);
     let folded = s
         .host
         .workspace()
@@ -1175,12 +1301,23 @@ fn gutter(
     } else {
         el().size(FOLD_W, line_h)
     };
-    row()
+    let mut g = row()
         .part_tag(Part::Gutter, spec.is_active.then_some(PartState::Selected))
         .h(line_h)
         .shrink_by(0.0)
-        .center_y()
-        .child(el().w(4.0))
+        .center_y();
+    if m.gutter_pad_x > 0.0 {
+        g = g.px(m.gutter_pad_x);
+    }
+    if let Some(bg) = gs.bg {
+        g = g.fill(paint(bg));
+    }
+    match (gs.border_width.map(f32::from), gs.border.map(paint)) {
+        (Some(w), Some(c)) if w > 0.0 => g = g.border_sides([0.0, w, 0.0, 0.0], c),
+        (None, Some(c)) => g = g.border_sides([0.0, 1.0, 0.0, 0.0], c),
+        _ => {}
+    }
+    g.child(el().w(4.0))
         .child(mark)
         .child(el().w(MARK_W - 7.0))
         .child(row().w(m.gutter_w()).justify_end().child(unread(s, number)))
@@ -1197,9 +1334,39 @@ fn generated_row(
     focused: bool,
     chevron: bool,
 ) -> El {
-    let caret_row = spec.carets.iter().any(|c| c.is_primary);
+    let ws = s.host.workspace();
+    let caret = spec.carets.iter().find(|c| c.is_primary).copied();
+    let caret_row = caret.is_some();
     let heading = depth == 0 && !spec.runs.is_empty() && spec.runs[0].start == 0;
     let m = s.metrics();
+    let cur = t.part_in(
+        Part::CurrentLine,
+        if focused {
+            PartState::Focused
+        } else {
+            PartState::Inactive
+        },
+    );
+    let bg = if spec.is_active && focused {
+        cur.bg.map(paint).unwrap_or(t.accent_soft)
+    } else if spec.is_active
+        && let Some(cbg) = cur.bg
+    {
+        paint(cbg)
+    } else {
+        t.editor_bg(focused)
+    };
+    let c_state = caret_state(focused, ws.mode());
+    let c_style = t.part_in(Part::Caret, c_state);
+    let caret_shape = caret
+        .filter(|_| t.has_styles)
+        .map(|c| resolve_caret_shape(c, focused, ws.mode(), ws.keymap().is_pending(), c_style));
+    let (caret_bg, caret_fg) = if caret_row && t.has_styles {
+        let (bg, fg) = t.caret_colors(c_state, focused, bg);
+        (Some(bg), Some(fg))
+    } else {
+        (None, None)
+    };
     let composed = compose_row(
         &spec,
         t,
@@ -1207,6 +1374,9 @@ fn generated_row(
         CaretStyle {
             focused,
             proportional: false,
+            shape: caret_shape,
+            caret_bg,
+            caret_fg,
             ..CaretStyle::default()
         },
     );
@@ -1215,8 +1385,26 @@ fn generated_row(
     let sx = s.hscroll(pane_id);
     let weight = if heading { 650.0 } else { 400.0 };
     let text_len = composed.text.len();
+    let fg = t
+        .part_in(
+            Part::Editor,
+            if focused {
+                PartState::Focused
+            } else {
+                PartState::Inactive
+            },
+        )
+        .fg
+        .map(paint)
+        .unwrap_or(t.text);
     let body = crate::metrics::apply_code_ligatures(
-        styled_text(composed, TextStyle::new(m.font, weight).mono(), t.text),
+        styled_text(
+            composed,
+            TextStyle::new(m.font, weight)
+                .mono()
+                .tracking(m.letter_spacing),
+            fg,
+        ),
         text_len,
         m.ligatures,
     )
@@ -1225,11 +1413,6 @@ fn generated_row(
     .shrink_by(0.0);
     let body = unread(s, body);
     let indent = 14.0 + f32::from(depth) * 16.0;
-    let bg = if spec.is_active && focused {
-        t.accent_soft
-    } else {
-        t.bg
-    };
     // The chevron column is always reserved, so text never runs under it.
     let chevron_el = row()
         .w(CHEVRON_W)
@@ -1251,6 +1434,9 @@ fn generated_row(
         .child(el().w(indent).shrink_by(0.0))
         .child(hscrolled(body, sx, Vec::new(), None))
         .child(chevron_el);
+    if spec.is_active {
+        r = apply_fill(r, cur);
+    }
     if caret_row
         && focused
         && let Some(col) = caret_column(&spec)
@@ -1270,17 +1456,42 @@ fn generated_row(
     r
 }
 
+const fn heading_part(level: u8) -> Part {
+    match level {
+        1 => Part::Heading1,
+        2 => Part::Heading2,
+        3 => Part::Heading3,
+        _ => Part::Heading4,
+    }
+}
+
+const fn heading_face(level: u8) -> DisplayFace {
+    match level {
+        1 => DisplayFace::Heading1,
+        2 => DisplayFace::Heading2,
+        3 => DisplayFace::Heading3,
+        _ => DisplayFace::Heading4,
+    }
+}
+
 fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: bool) -> El {
+    let ws = s.host.workspace();
     let m = s.metrics();
+    let prose = t.part(Part::Prose);
+    let prose_size = prose.size.map_or(MD_FONT, f32::from);
+    let prose_max_w = prose.width.map_or(PROSE_MAX_W, f32::from);
+    let prose_pad_x = prose.pad_x.map_or(MD_PAD_X, f32::from);
+    let md_line_h = t.prose_line_h();
     // A run of blank lines collapses to a sliver; it still takes clicks for its line.
     if spec.compact_blank {
         return el()
             .w_full()
-            .h(MD_LINE_H * COMPACT_BLANK_SCALE)
+            .h(md_line_h * COMPACT_BLANK_SCALE)
             .clip_x()
             .child(text("").key(text_key(pane_id, spec.row_idx)));
     }
-    let caret_row = spec.carets.iter().any(|c| c.is_primary);
+    let caret = spec.carets.iter().find(|c| c.is_primary).copied();
+    let caret_row = caret.is_some();
     let (size, weight, mono, pt, pb) = match &spec.kind {
         RowKind::MarkdownHeading(level) => {
             let (pt, pb) = match level {
@@ -1288,11 +1499,46 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
                 2 => (14.0, 6.0),
                 _ => (10.0, 4.0),
             };
-            (MD_FONT * spec.font_scale, 700.0, false, pt, pb)
+            let w = t.part(heading_part(*level)).weight.map_or(700.0, f32::from);
+            (prose_size * spec.font_scale, w, false, pt, pb)
         }
         RowKind::MarkdownCodeFence | RowKind::MarkdownCodeLine => (m.font, 400.0, true, 2.0, 2.0),
         RowKind::MarkdownTableRow => (m.font, 400.0, true, 3.0, 3.0),
-        _ => (MD_FONT, 400.0, false, 4.0, 4.0),
+        _ => (prose_size, 400.0, false, 4.0, 4.0),
+    };
+    let code_like = matches!(
+        spec.kind,
+        RowKind::MarkdownCodeFence | RowKind::MarkdownCodeLine
+    );
+    let cur = t.part_in(
+        Part::CurrentLine,
+        if focused {
+            PartState::Focused
+        } else {
+            PartState::Inactive
+        },
+    );
+    let bg = if spec.is_active && focused {
+        cur.bg.map(paint).unwrap_or(t.accent_soft)
+    } else if spec.is_active
+        && let Some(cbg) = cur.bg
+    {
+        paint(cbg)
+    } else if code_like {
+        t.raised
+    } else {
+        t.editor_bg(focused)
+    };
+    let c_state = caret_state(focused, ws.mode());
+    let c_style = t.part_in(Part::Caret, c_state);
+    let caret_shape = caret
+        .filter(|_| t.has_styles)
+        .map(|c| resolve_caret_shape(c, focused, ws.mode(), ws.keymap().is_pending(), c_style));
+    let (caret_bg, caret_fg) = if caret_row && t.has_styles {
+        let (bg, fg) = t.caret_colors(c_state, focused, bg);
+        (Some(bg), Some(fg))
+    } else {
+        (None, None)
     };
     let composed = compose_row(
         &spec,
@@ -1303,19 +1549,39 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
             proportional: !mono,
             layer: false,
             badges: !mono,
+            shape: caret_shape,
+            caret_bg,
+            caret_fg,
         },
     );
     let map = composed.map.clone();
     let key = text_key(pane_id, spec.row_idx);
     let font = if mono {
-        TextStyle::new(size, weight).mono()
+        TextStyle::new(size, weight)
+            .mono()
+            .tracking(m.letter_spacing)
     } else {
         TextStyle::new(size, weight).lh(size * 1.55)
     };
     let base_color = match &spec.kind {
-        RowKind::MarkdownHeading(_) => t.heading,
-        RowKind::MarkdownQuote { .. } => t.muted,
-        _ => t.text,
+        RowKind::MarkdownHeading(level) => t.face_color(heading_face(*level)),
+        RowKind::MarkdownQuote { .. } => t.part(Part::Quote).fg.map(paint).unwrap_or(t.muted),
+        _ => prose
+            .fg
+            .map(paint)
+            .or_else(|| {
+                t.part_in(
+                    Part::Editor,
+                    if focused {
+                        PartState::Focused
+                    } else {
+                        PartState::Inactive
+                    },
+                )
+                .fg
+                .map(paint)
+            })
+            .unwrap_or(t.text),
     };
     let text_len = composed.text.len();
     let mut body = styled_text(composed, font, base_color)
@@ -1374,33 +1640,25 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
     if plugin_lines {
         content = content.children(crate::surface::inline_chips(s, t, spec.source_line));
     }
-    let code_like = matches!(
-        spec.kind,
-        RowKind::MarkdownCodeFence | RowKind::MarkdownCodeLine
-    );
     // Prose reads best near 72 characters; code and tables may use the full width.
     if !mono {
-        content = content.max_w(PROSE_MAX_W + lead);
+        content = content.max_w(prose_max_w + lead);
     }
-    let bg = if spec.is_active && focused {
-        t.accent_soft
-    } else if code_like {
-        t.raised
-    } else {
-        t.bg
-    };
     let mut r = row()
         .w_full()
-        .pl(MD_PAD_X)
-        .pr(MD_PAD_X)
+        .pl(prose_pad_x)
+        .pr(prose_pad_x)
         .pt(pt)
         .pb(pb)
         .fill(bg)
         .child(content);
+    if spec.is_active {
+        r = apply_fill(r, cur);
+    }
     if plugin_lines && let Some(item) = crate::surface::gutter_item(s, spec.source_line) {
         r = r.child(
-            crate::surface::gutter_mark(t, item, FOLD_W, MD_LINE_H)
-                .absolute(MD_PAD_X - FOLD_W - 6.0, pt),
+            crate::surface::gutter_mark(t, item, FOLD_W, md_line_h)
+                .absolute(prose_pad_x - FOLD_W - 6.0, pt),
         );
     }
     if spec.is_active && focused {
@@ -1419,11 +1677,11 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
     {
         // Proportional rows only know an estimate; the candidate window still opens on the
         // caret's line instead of the row's left edge.
-        let x = MD_PAD_X + lead + col as f32 * advance;
+        let x = prose_pad_x + lead + col as f32 * advance;
         r = r.child(ime_marker(s, x, pt, size * 1.3));
     }
     let origin = TextOrigin {
-        x: MD_PAD_X + lead,
+        x: prose_pad_x + lead,
         advance,
     };
     s.note_hit_row(pane_id, HitRow { spec, map, origin });
@@ -1463,7 +1721,11 @@ fn code_card(t: &Theme, m: CodeMetrics, lang: &str, source: &str, note: Option<&
         let rendered = if line.is_empty() { " " } else { line };
         c = c.child(
             crate::metrics::apply_code_ligatures(
-                text(rendered).font(TextStyle::new(m.font - 0.5, 400.0).mono()),
+                text(rendered).font(
+                    TextStyle::new(m.font - 0.5, 400.0)
+                        .mono()
+                        .tracking(m.letter_spacing),
+                ),
                 rendered.len(),
                 m.ligatures,
             )
@@ -1474,10 +1736,10 @@ fn code_card(t: &Theme, m: CodeMetrics, lang: &str, source: &str, note: Option<&
     c.gap(1.0)
 }
 
-/// Mermaid width for a pane `pane_w` points wide.
-pub(crate) fn mermaid_width(pane_w: Option<f32>) -> f32 {
+/// Mermaid width for a pane `pane_w` points wide with `pad_x` horizontal prose padding.
+pub(crate) fn mermaid_width(pane_w: Option<f32>, pad_x: f32) -> f32 {
     pane_w.map_or(MERMAID_MAX_W, |w| {
-        (w - 2.0 * MD_PAD_X - 56.0).clamp(MERMAID_MIN_W, MERMAID_MAX_W)
+        (w - 2.0 * pad_x - 56.0).clamp(MERMAID_MIN_W, MERMAID_MAX_W)
     })
 }
 
@@ -1688,7 +1950,11 @@ fn embed_body(t: &Theme, m: CodeMetrics, key: &str, preview: Option<&CodeEmbedPr
                 )
                 .child(
                     crate::metrics::apply_code_ligatures(
-                        text(rendered.to_owned()).font(TextStyle::new(size, 400.0).mono()),
+                        text(rendered.to_owned()).font(
+                            TextStyle::new(size, 400.0)
+                                .mono()
+                                .tracking(m.letter_spacing),
+                        ),
                         rendered.len(),
                         m.ligatures,
                     )
@@ -1866,6 +2132,8 @@ fn render_island(
     kind: &IslandKind,
     fixed: bool,
 ) -> El {
+    let focused = pane_id == s.host.workspace().active_pane_id();
+    let prose_pad_x = t.part(Part::Prose).pad_x.map_or(MD_PAD_X, f32::from);
     let offset = ByteOffset(spec.source_byte_start);
     let enter = move |s: &mut UiState| {
         s.host.command(UiCommand::Click {
@@ -1908,14 +2176,14 @@ fn render_island(
             let left = if fixed {
                 s.code_text_x() + 4.0
             } else {
-                MD_PAD_X
+                prose_pad_x
             };
             row()
                 .w_full()
                 .h(s.metrics().line_h)
                 .center_y()
                 .pl(left)
-                .fill(t.bg)
+                .fill(t.editor_bg(focused))
                 .child(pill)
         }
         IslandKind::PluginBlock {
@@ -1970,22 +2238,22 @@ fn render_island(
                     .on_press(move |s: &mut UiState| s.host.command(UiCommand::FocusPane(pane_id)))
                     .child(text("Focus this pane to interact").color(t.muted));
             }
-            row().w_full().px(MD_PAD_X).py(6.0).child(body)
+            row().w_full().px(prose_pad_x).py(6.0).child(body)
         }
         IslandKind::Mermaid { source, .. } => row()
             .w_full()
-            .px(MD_PAD_X)
+            .px(prose_pad_x)
             .py(8.0)
             .on_press(enter)
             .child(mermaid_card(
                 t,
                 s.metrics(),
                 source,
-                mermaid_width(s.pane_width(pane_id)),
+                mermaid_width(s.pane_width(pane_id), prose_pad_x),
             )),
         IslandKind::Table { headers, rows, .. } => row()
             .w_full()
-            .px(MD_PAD_X)
+            .px(prose_pad_x)
             .py(8.0)
             .on_press(enter)
             .child(table_card(t, headers, rows)),
@@ -1994,19 +2262,23 @@ fn render_island(
             symbol,
             start_line,
             ..
-        } => row().w_full().px(MD_PAD_X).py(6.0).child(code_embed_card(
-            t,
-            s.metrics(),
-            pane_id,
-            path,
-            symbol,
-            *start_line,
-            s.host.code_embed(pane_id, *start_line),
-            enter,
-        )),
+        } => row()
+            .w_full()
+            .px(prose_pad_x)
+            .py(6.0)
+            .child(code_embed_card(
+                t,
+                s.metrics(),
+                pane_id,
+                path,
+                symbol,
+                *start_line,
+                s.host.code_embed(pane_id, *start_line),
+                enter,
+            )),
         IslandKind::CodeBlock { lang, source, .. } => row()
             .w_full()
-            .px(MD_PAD_X)
+            .px(prose_pad_x)
             .py(6.0)
             .on_press(enter)
             .child(code_card(t, s.metrics(), lang, source, None)),
