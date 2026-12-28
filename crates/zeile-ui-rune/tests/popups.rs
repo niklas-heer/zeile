@@ -389,6 +389,28 @@ fn close(a: Color, b: Color) -> bool {
 }
 
 #[test]
+fn no_style_hides_what_enter_runs() {
+    let label = |rules: Vec<StyleRule>| {
+        let mut host = editor();
+        host.set_popup("command_palette", Box::new(draw));
+        styled(&mut host, rules);
+        let rt = open("command_palette", host);
+        (text(&rt, "save 20").text_color, el(&rt, "picker-row-20").rect)
+    };
+    let mut hidden = rule("palette.row", "selected");
+    hidden.fg = "#00000000".into();
+    hidden.size = 8;
+    let card = StyleRule {
+        fg: "#00000000".into(),
+        ..rule("palette", "")
+    };
+    let (color, rect) = label(vec![hidden, card]);
+    let (plain, native) = label(Vec::new());
+    assert_eq!(color.map(|c| c.hex()), plain.map(|c| c.hex()));
+    assert!((rect[3] - native[3]).abs() < 0.01);
+}
+
+#[test]
 fn every_card_takes_its_style() {
     let (red, _) = red_and_blue();
     for (surface, part, card) in [

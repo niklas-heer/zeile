@@ -228,7 +228,7 @@ fn picker(
         let chosen = p.rows.get(p.selected);
         list = list
             .gap(6.0)
-            .children(chosen.map(|r| crate::popup::chosen_command(t, p.selected, r)))
+            .children(chosen.map(|r| crate::popup::chosen_command(&s.plain_theme(), p.selected, r)))
             .child(document(
                 s,
                 t,

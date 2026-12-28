@@ -33,7 +33,8 @@ const LIMITS: Limits = Limits {
     call_depth: 32,
 };
 
-/// Whether a plugin exports `popup`. Fails when the export could do more than draw.
+/// Whether a plugin exports `popup`. Fails when the export could do more than draw. That
+/// only counts once it is to draw something: older plugins may have a helper of that name.
 pub(crate) fn check_export(program: &Program) -> Result<bool, String> {
     let Some(reaches) = export_reaches(program, POPUP_EXPORT) else {
         return Ok(false);
@@ -48,14 +49,16 @@ pub(crate) fn check_export(program: &Program) -> Result<bool, String> {
     ))
 }
 
-/// Why a plugin without the export cannot draw `surface`.
-#[must_use]
-pub fn missing_popup_export(surface: &str) -> String {
-    format!(
+/// Checks that `program` can draw popup `surface`.
+fn check_draws(program: &Program, surface: &str) -> Result<(), String> {
+    if check_export(program)? {
+        return Ok(());
+    }
+    Err(format!(
         "To draw the {}, export `pub pure fn {POPUP_EXPORT}(data: editor.PopupData) -> \
          editor.UiDocument`.",
         surface.replace('_', " ")
-    )
+    ))
 }
 
 /// Makes what `compiled` reaches fit `place`: drawing where the person types needs their yes,
@@ -65,10 +68,8 @@ pub(crate) fn declare(compiled: &mut Compiled, place: &LivePlace) -> Result<(), 
         LivePlace::Replace(id) if POPUP_SURFACES.contains(&id.as_str()) => Some(id.as_str()),
         _ => None,
     };
-    if let Some(surface) = surface
-        && compiled.module.program.find_export(POPUP_EXPORT).is_none()
-    {
-        return Err(missing_popup_export(surface));
+    if let Some(surface) = surface {
+        check_draws(&compiled.module.program, surface)?;
     }
     let own = &compiled.capabilities;
     let kept = own.externs.iter().chain(&own.unknown).filter(|name| {
@@ -83,17 +84,12 @@ pub(crate) fn declare(compiled: &mut Compiled, place: &LivePlace) -> Result<(), 
 pub struct PopupRunner(Session);
 
 impl PopupRunner {
-    /// `None` when `plugin` may not run or has no such export.
-    #[must_use]
-    pub fn new(plugin: &LoadedPlugin) -> Option<Self> {
-        let program = &plugin
-            .module
-            .as_ref()
-            .filter(|_| plugin.is_runnable())?
-            .program;
-        check_export(program)
-            .is_ok_and(|exported| exported)
-            .then(|| Self(Session::new(program.clone())))
+    /// Fails with the reason why `plugin` cannot draw popup `surface`.
+    pub fn new(plugin: &LoadedPlugin, surface: &str) -> Result<Self, String> {
+        let module = plugin.module.as_ref().filter(|_| plugin.is_runnable());
+        let program = &module.ok_or("The plugin does not run.")?.program;
+        check_draws(program, surface)?;
+        Ok(Self(Session::new(program.clone())))
     }
 
     /// What `plugin` draws for `data`. The error says why there is nothing to show.
@@ -212,7 +208,7 @@ mod tests {
     fn the_example_has_fuel_to_spare_for_a_full_popup() {
         let sup = loaded("calm", CALM);
         let plugin = sup.plugin("p").unwrap();
-        let mut runner = PopupRunner::new(plugin).unwrap();
+        let mut runner = PopupRunner::new(plugin, "completion").unwrap();
         for surface in ["completion", "which_key"] {
             let drawn = runner.draw(plugin, &data(surface, MAX_POPUP_ITEMS));
             assert_eq!(drawn.unwrap().nodes.len(), MAX_POPUP_ITEMS + 1, "{surface}");
@@ -223,7 +219,7 @@ mod tests {
     fn a_popup_that_takes_too_long_is_stopped_and_the_next_one_works() {
         let sup = loaded("slow", CALM);
         let plugin = sup.plugin("p").unwrap();
-        let mut runner = PopupRunner::new(plugin).unwrap();
+        let mut runner = PopupRunner::new(plugin, "completion").unwrap();
         let rows = data("completion", MAX_POPUP_ITEMS);
         let error = runner.draw_within(plugin, &rows, Duration::ZERO);
         assert!(error.unwrap_err().contains("took longer"));

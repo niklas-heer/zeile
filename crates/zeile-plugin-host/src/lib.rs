@@ -64,7 +64,7 @@ pub use live::{
     ROLLBACK_WINDOW, eval_live,
 };
 pub use outline::{MAX_OUTLINE_BYTES, MAX_OUTLINE_NODES, outline_view};
-pub use popup::{POPUP_FUEL, POPUP_TIME, PopupRunner, missing_popup_export};
+pub use popup::{POPUP_FUEL, POPUP_TIME, PopupRunner};
 pub use prepare::{PrepareError, PrepareJob, Prepared, prepare};
 pub use profiling::{
     FunctionHotspot, MAX_PROFILE_HOTSPOTS, PROFILE_FUEL_REGRESSION_PCT, PluginProfileSummary,

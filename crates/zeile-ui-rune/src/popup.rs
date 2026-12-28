@@ -461,9 +461,8 @@ fn act(s: &mut UiState, scope: String, action: Action) {
 }
 
 /// The real name and shortcut of the chosen command, above a palette a plugin draws. What
-/// Enter runs is never up to the plugin to say.
+/// Enter runs is never up to the plugin to say, so `t` has to be the theme without styles.
 pub(crate) fn chosen_command(t: &Theme, index: usize, r: &PickerRow) -> El {
-    let ink = Ink::row(t, Part::Palette, Part::PaletteRow, true, 12.5);
     let line = row()
         .key(format!("picker-row-{index}"))
         .w_full()
@@ -476,19 +475,22 @@ pub(crate) fn chosen_command(t: &Theme, index: usize, r: &PickerRow) -> El {
         .role("option")
         .a11y_selected(true)
         .on_press(move |s: &mut UiState| s.host.command(UiCommand::OverlayPick(index)))
-        .row_look(t, Part::PaletteRow, true)
-        .child(ink.icon(
-            crate::icons::glyph("chevron-right", 12.0, t.accent),
-            t.accent,
-        ))
+        .child(crate::icons::glyph("chevron-right", 12.0, t.accent))
         .child(
-            ink.label(text(r.label.clone()), TextStyle::new(12.5, 600.0), t.text)
+            text(r.label.clone())
+                .font(TextStyle::new(12.5, 600.0))
+                .color(t.text)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
         );
     let keys = (!r.hint.is_empty()).then(|| keycaps(t, &r.hint, "picker-chosen-keys"));
-    line.children(keys)
+    // The card behind it may have any colour.
+    col()
+        .w_full()
+        .radius(7.0)
+        .fill(t.float)
+        .child(line.children(keys))
 }
 
 /// What a plugin draws for the open `:` or `/` line. The field itself is always native.

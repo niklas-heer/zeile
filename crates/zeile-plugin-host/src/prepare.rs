@@ -749,11 +749,6 @@ fn compile_job(job: &PrepareJob, source: JobSource) -> Result<Option<Ready>, Box
             Failure::new(Stage::Compile, LiveErrorCode::Compile, message).of_compiled(&compiled),
         ));
     }
-    if let Err(message) = popup::check_export(&compiled.module.program) {
-        return Err(Box::new(
-            Failure::new(Stage::Compile, LiveErrorCode::Compile, message).of_compiled(&compiled),
-        ));
-    }
     Ok(Some(Ready {
         compiled,
         files: modules.files.into_inner(),

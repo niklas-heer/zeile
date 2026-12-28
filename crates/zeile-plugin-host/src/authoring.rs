@@ -471,7 +471,8 @@ fn contract_messages(
         }
     }
     if let Err(message) = crate::popup::check_export(program) {
-        messages.push(note(message, true));
+        // It only matters to someone who wants to draw a popup with it.
+        messages.push(note(message, false));
     }
     let summary = match extensions {
         Some(ext) => CapabilitySummary::for_plugin(program, PLUGIN_EXPORTS, ext),

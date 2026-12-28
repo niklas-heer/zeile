@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use zeile_plugin_host::supervisor::PluginVersion;
-use zeile_plugin_host::{LoadedPlugin, PopupRunner, missing_popup_export};
+use zeile_plugin_host::{LoadedPlugin, PopupRunner};
 use zeile_protocol::{POPUP_SURFACES, PopupData, UiDocument};
 
 use crate::controller::Controller;
@@ -64,13 +64,11 @@ impl Popups {
             .get(&data.surface)
             .is_some_and(|s| s.is_of(plugin))
         {
-            let slot = Slot::new(plugin);
-            if slot.runner.is_none() {
-                self.notices.push((
-                    format!("{} cannot draw the {name}", plugin.name),
-                    missing_popup_export(&data.surface),
-                ));
-            }
+            let runner = PopupRunner::new(plugin, &data.surface).map_err(|why| {
+                let title = format!("{} cannot draw the {name}", plugin.name);
+                self.notices.push((title, why));
+            });
+            let slot = Slot::new(plugin, runner.ok());
             self.slots.insert(data.surface.clone(), slot);
         }
         let slot = self.slots.get_mut(&data.surface)?;
@@ -104,11 +102,11 @@ impl Popups {
 }
 
 impl Slot {
-    fn new(plugin: &LoadedPlugin) -> Self {
+    fn new(plugin: &LoadedPlugin, runner: Option<PopupRunner>) -> Self {
         Self {
             plugin: plugin.name.clone(),
             version: plugin.version(),
-            runner: PopupRunner::new(plugin),
+            runner,
             kept: VecDeque::new(),
             faults: VecDeque::new(),
         }
@@ -363,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_without_the_export_is_named_and_an_impure_one_does_not_load() {
+    fn a_plugin_that_cannot_draw_is_named_with_the_reason() {
         let mut c = window("popup-missing", &["completion"], &plugin(""));
         assert_eq!(c.draw_popup(&data("completion", "a")), None);
         assert!(!c.draws_popup("completion"));
@@ -378,11 +376,23 @@ mod tests {
              editor.list_panel(\"sidebar\", [editor.UiNode(id: \"n\", kind: editor.NodeKind::Text, \
              text: editor.line_count().to_string())])\n}",
         );
-        let error = load(&mut c, &impure).unwrap_err();
+        load(&mut c, &impure).unwrap();
+        assert_eq!(c.draw_popup(&data("completion", "a")), None);
+        assert!(!c.draws_popup("completion"));
+        let said = warnings(&mut c);
         assert!(
-            error.contains("has to be pure") && error.contains("line_count"),
-            "{error}"
+            said.iter()
+                .any(|s| s.contains("has to be pure") && s.contains("line_count")),
+            "{said:?}"
         );
+    }
+
+    #[test]
+    fn an_older_plugin_with_a_helper_named_popup_still_loads() {
+        let helper = plugin("pub fn popup() -> Int { editor.buffer_id() }");
+        let mut c = window("popup-legacy", &["hover"], &helper);
+        assert!(c.plugins.plugin("mine").unwrap().is_runnable());
+        assert!(!c.draws_popup("completion") && warnings(&mut c).is_empty());
     }
 
     #[test]
