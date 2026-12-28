@@ -17,8 +17,7 @@ use zeile_core::DiskState;
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, CommandOutcome, DocumentText, Edit,
     HostRequest, ImePreedit, KeyInput, Keymap, KeymapPreset, LanguageId, LineIdx, LogicalKey, Mode,
-    PaneId, ProjectionKind, Revision, SelectionSet, Severity, TextDocument, Transaction, Utf16Pos,
-    Workspace,
+    PaneId, ProjectionKind, Revision, Severity, TextDocument, Transaction, Utf16Pos, Workspace,
 };
 use zeile_display::{BufferDecorations, RulerMark, ThemeCatalog};
 use zeile_plugin_host::{
@@ -1770,29 +1769,17 @@ impl Controller {
 
     /// Replaces a buffer's text with the file on disk.
     pub(crate) fn reload_buffer(&mut self, id: BufferId) {
-        let selection = self
-            .pane_showing(id)
-            .and_then(|p| self.ws.pane(p))
-            .map_or_else(
-                || SelectionSet::single(ByteOffset(0)),
-                |p| p.selections.clone(),
-            );
-        let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) else {
+        let Some(BufferKind::Text(doc)) = self.ws.buffer(id) else {
             return;
         };
+        let name = doc
+            .path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         let mut reloaded_lines = None;
-        match doc.reload_from_disk(&selection) {
-            Ok(applied) => {
-                reloaded_lines = Some(doc.text().line_count());
-                let name = doc
-                    .path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                if let Some(p) = self.pane_showing(id).and_then(|p| self.ws.pane_mut(p)) {
-                    p.selections = applied.selection;
-                }
-                // Line-indexed folds no longer describe the reloaded text.
-                self.ws.clear_folds(id);
+        match self.ws.reload_buffer(id) {
+            Ok(()) => {
+                reloaded_lines = self.text_doc(id).map(|doc| doc.text().line_count());
                 self.ws
                     .set_status(Severity::Info, format!("reloaded {name} from disk"));
             }

@@ -2320,6 +2320,7 @@ dependencies = [
  "encoding_rs",
  "ropey",
  "serde",
+ "similar",
  "unicode-segmentation",
 ]
 

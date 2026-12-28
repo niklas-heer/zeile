@@ -74,6 +74,7 @@ pub use live::{
 pub use metrics::code_font_features;
 pub use settings::{settings_key, settings_text, visible_settings};
 pub use simple::SimpleHost;
+use state::Restored;
 pub use state::UiState;
 pub use terminal::{
     AgentFollowBanner, TERMINAL_DRAWER_H, TerminalDrawer, TerminalDrawerError, TerminalDrawerLine,
@@ -184,11 +185,14 @@ fn follow_caret(s: &UiState, tx: &mut Tx) {
 
 /// Connects each pane's Rune scroll with the pane's `scroll_top_line`, both ways.
 ///
-/// The first time a pane is laid out, its saved scroll (from a restored session) is applied
-/// once by landing the row of that line at the top. Rune places that row from its real
-/// layout, mounting it first when it is a virtual row far from the estimated top, so this
-/// holds for variable-height rich rows too. Later the core's value is never pushed again, so
-/// caret reveals, buffer switches, and the user's own scrolling stay in charge.
+/// The saved scroll is applied once when a pane is first laid out (a restored session) and
+/// once whenever it shows another buffer, by landing the row of that line at the top. Rune
+/// places that row from its real layout, mounting it first when it is a virtual row far from
+/// the estimated top, so this holds for variable-height rich rows too. In between, the core's
+/// value is never pushed, so caret reveals and the user's own scrolling stay in charge.
+///
+/// A jump into another buffer moves the caret as well. If it is out of the saved view, the
+/// caret's reveal wins.
 ///
 /// After that, every time the viewport reports a new offset, the source line of the row at
 /// its top goes back to the host. Fixed-height rows map the offset to a row exactly. Rich
@@ -201,25 +205,36 @@ fn sync_pane_scroll(s: &mut UiState, tx: &mut Tx) {
         .host
         .workspace()
         .panes()
-        .map(|p| (p.id, p.scroll_top_line))
+        .map(|p| (p.id, p.buffer_id, p.scroll_top_line, p.is_as_left()))
         .collect();
+    let active = s.host.workspace().active_pane_id();
     let mut reports = Vec::new();
-    for (pane, saved) in panes {
+    for (pane, buffer, saved, as_left) in panes {
         // Not laid out yet: an offset now would be measured against nothing.
         if s.pane_height(pane).is_none() {
             continue;
         }
         let meta = s.pane_meta(pane);
-        if s.mark_scroll_restored(pane) {
-            // A report from before the restore describes the default top, not the user.
+        let restored = s.mark_scroll_restored(pane, buffer);
+        if restored != Restored::Already {
+            // A report from before the restore describes the default top or the buffer shown
+            // before, not the user.
             s.take_scroll(pane);
+            let switched = restored == Restored::Switched;
+            let jumped = switched && !as_left && pane == active;
             if meta.row_count > 0
-                && saved > 0
+                && (saved > 0 || switched)
                 && let Some(row) = s.row_of_line(pane, saved)
+                && (!jumped || caret_in_view(s, pane, row, line_h))
             {
                 // Drops a caret reveal queued this poll, so it can't nudge the view.
                 tx.stop_scroll(scroll_key(pane));
                 tx.scroll_key_to(row_key(pane, row), 0.0);
+                if jumped {
+                    // Rich rows are taller than a line, so look again once they are laid out.
+                    s.followed.set(None);
+                    tx.wake_after(std::time::Duration::from_millis(16));
+                }
             }
             continue;
         }
@@ -273,17 +288,21 @@ fn keep_place_at_new_size(s: &UiState, line_h: f32, tx: &mut Tx) {
     }
     let pane = s.host.workspace().active_pane();
     let top = s.row_of_line(pane.id, pane.scroll_top_line);
-    let rows = s.pane_height(pane.id).unwrap_or_default() / old;
-    let in_view = s
-        .pane_meta(pane.id)
-        .active_row
-        .zip(top)
-        .is_some_and(|(caret, top)| caret >= top && ((caret - top) as f32) < rows);
+    let in_view = top.is_some_and(|top| caret_in_view(s, pane.id, top, old));
     s.restore_scroll_again();
     if in_view {
         s.followed.set(None);
         tx.wake_after(std::time::Duration::from_millis(16));
     }
+}
+
+/// True when the caret's row shows in a view of `pane` that starts with row `top`, counting
+/// every row as `line_h` high.
+fn caret_in_view(s: &UiState, pane: PaneId, top: usize, line_h: f32) -> bool {
+    let rows = s.pane_height(pane).unwrap_or_default() / line_h;
+    s.pane_meta(pane)
+        .active_row
+        .is_some_and(|caret| caret >= top && ((caret - top) as f32) < rows)
 }
 
 /// Points of a rich row that may still show at the viewport's top edge without it counting

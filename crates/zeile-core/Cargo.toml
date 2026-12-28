@@ -9,6 +9,7 @@ license.workspace = true
 encoding_rs.workspace = true
 ropey.workspace = true
 serde.workspace = true
+similar.workspace = true
 unicode-segmentation.workspace = true
 
 [lints]

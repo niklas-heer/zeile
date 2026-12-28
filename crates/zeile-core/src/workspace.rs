@@ -283,21 +283,26 @@ impl TextDocument {
         self.text.check_disk_conflict()
     }
 
-    /// Replaces the text with the file's current contents as one undoable
-    /// change and marks the document as saved.
+    /// Takes over the lines that differ in the file as one undoable change
+    /// and marks the document as saved. [`Workspace::reload_buffer`] also
+    /// keeps the place of every view.
     pub fn reload_from_disk(
         &mut self,
         selection: &SelectionSet,
     ) -> Result<AppliedTransaction, ReloadError> {
         let path = self.text.path().ok_or(ReloadError::NoPath)?.to_path_buf();
         let fresh = DocumentText::load(&path).map_err(ReloadError::Load)?;
-        let edit = crate::transaction::Edit::new(
-            ByteOffset(0),
-            ByteOffset(self.text.len_bytes()),
-            fresh.to_string(),
-        );
-        let changes = ChangeSet::new(vec![edit]).map_err(TransactionError::from)?;
-        let applied = self.apply_transaction(&Transaction::new(changes), selection)?;
+        let changes = ChangeSet::between(&self.text.to_string(), &fresh.to_string());
+        let applied = if changes.is_empty() {
+            AppliedTransaction {
+                revision: self.revision,
+                selection: selection.clone(),
+                changes,
+                syntax_edits: Vec::new(),
+            }
+        } else {
+            self.apply_transaction(&Transaction::new(changes), selection)?
+        };
         self.text.adopt_file_state(&fresh);
         self.saved_revision = self.revision;
         Ok(applied)
@@ -666,9 +671,21 @@ pub struct Pane {
     pub preferred_col: Option<usize>,
     /// Folded line ranges (inclusive).
     pub folds: Vec<(usize, usize)>,
+    /// The caret's position when this view came back (see [`Workspace::show_buffer`]). While
+    /// the caret is still there, nothing scrolls to it, even if it was left out of sight.
+    pub came_back_at: Option<ByteOffset>,
 }
 
 impl Pane {
+    /// True until the caret of a view that came back moves.
+    #[must_use]
+    pub fn is_as_left(&self) -> bool {
+        self.came_back_at == Some(self.selections.primary().head)
+    }
+
+    /// The id of a view no pane shows (see [`Workspace::show_buffer`]). Real ids start at 1.
+    const LEFT: PaneId = PaneId(0);
+
     #[must_use]
     pub fn new(id: PaneId, buffer_id: BufferId, projection: ProjectionKind) -> Self {
         Self {
@@ -680,6 +697,7 @@ impl Pane {
             scroll_offset_px: 0.0,
             preferred_col: None,
             folds: Vec::new(),
+            came_back_at: None,
         }
     }
 }
@@ -1155,6 +1173,9 @@ pub struct CommandLineState {
 pub struct Workspace {
     pub(crate) buffers: BTreeMap<BufferId, BufferKind>,
     pub(crate) panes: BTreeMap<PaneId, Pane>,
+    /// How each text buffer looked when a pane last left it. Edits move these views along
+    /// with the ones on screen.
+    left: BTreeMap<BufferId, Pane>,
     pub(crate) layout: SplitTree,
     pub(crate) active_pane: PaneId,
     pub(crate) mode: Mode,
@@ -1205,6 +1226,7 @@ impl Workspace {
         Self {
             buffers,
             panes,
+            left: BTreeMap::new(),
             layout: SplitTree::new(pane_id),
             active_pane: pane_id,
             mode: Mode::Normal,
@@ -1327,12 +1349,45 @@ impl Workspace {
         true
     }
 
-    /// Shows `id` in the active pane with a fresh selection, which ends Select mode. Markdown
-    /// and Org open in their rich projections.
+    /// Remembers the view of `pane` before it closes or shows something else.
+    pub(crate) fn leave(&mut self, pane: PaneId) {
+        let Some(pane) = self.panes.get(&pane) else {
+            return;
+        };
+        if let Some(BufferKind::Text(_)) = self.buffers.get(&pane.buffer_id) {
+            let view = Pane {
+                id: Pane::LEFT,
+                ..pane.clone()
+            };
+            self.left.insert(view.buffer_id, view);
+        }
+    }
+
+    /// The view `id` had when a pane last left it, with cursors for the current mode.
+    fn left_view(&self, id: BufferId) -> Option<Pane> {
+        let mut view = self.left.get(&id)?.clone();
+        let text = self.buffers.get(&id)?.text()?;
+        let caret = self.mode == Mode::Insert;
+        view.selections.transform(|r| {
+            let r = SelectionRange::new(text.snap(r.anchor), text.snap(r.head));
+            if caret {
+                SelectionRange::point(r.cursor(text))
+            } else {
+                r.min_width_1(text)
+            }
+        });
+        Some(view)
+    }
+
+    /// Shows `id` in the active pane, which ends Select mode. A text buffer comes back the
+    /// way it was left. Otherwise the cursor is at the start, and Markdown and Org open in
+    /// their rich projections.
     pub fn show_buffer(&mut self, id: BufferId) -> bool {
         if self.buffers.contains_key(&id) {
             self.end_select();
+            self.leave(self.active_pane);
         }
+        let left = self.left_view(id);
         let Some(buffer) = self.buffers.get(&id) else {
             return false;
         };
@@ -1348,10 +1403,16 @@ impl Workspace {
             _ => SelectionSet::single(ByteOffset(0)),
         };
         if let Some(pane) = self.panes.get_mut(&self.active_pane) {
-            *pane = Pane {
-                projection,
-                selections: selection,
-                ..Pane::new(pane.id, id, projection)
+            *pane = match left {
+                Some(view) => Pane {
+                    id: pane.id,
+                    came_back_at: Some(view.selections.primary().head),
+                    ..view
+                },
+                None => Pane {
+                    selections: selection,
+                    ..Pane::new(pane.id, id, projection)
+                },
             };
         }
         self.touch_mru(id);
@@ -1375,6 +1436,7 @@ impl Workspace {
         if self.buffers.remove(&id).is_none() {
             return false;
         }
+        self.left.remove(&id);
         self.mru.retain(|b| *b != id);
         let fallback = match self
             .mru
@@ -1852,10 +1914,13 @@ impl Workspace {
                 .find(|p| p.buffer_id == buffer_id)
                 .map(|p| p.id)
         };
-        let before = editing_pane.and_then(|p| self.panes.get(&p)).map_or_else(
-            || SelectionSet::single(ByteOffset(0)),
-            |p| p.selections.clone(),
-        );
+        let before = editing_pane
+            .and_then(|p| self.panes.get(&p))
+            .or_else(|| self.left.get(&buffer_id))
+            .map_or_else(
+                || SelectionSet::single(ByteOffset(0)),
+                |p| p.selections.clone(),
+            );
         let folds = self.capture_folds(buffer_id);
         let doc = match self.buffers.get_mut(&buffer_id) {
             Some(BufferKind::Text(d)) => d,
@@ -1904,29 +1969,67 @@ impl Workspace {
         let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
             return Err(TransactionError::ReadOnly);
         };
-        let tops: Vec<(PaneId, ByteOffset)> = self
-            .panes
-            .values()
-            .filter(|p| p.buffer_id == buffer_id)
-            .map(|p| {
-                let line = p
-                    .scroll_top_line
-                    .min(doc.text.line_count().saturating_sub(1));
-                (p.id, doc.text.line_start_byte(LineIdx(line)))
-            })
-            .collect();
+        let before = doc.text.clone();
         let applied = self.apply_own_step(buffer_id, &Transaction::new(changes))?;
         let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
             return Err(TransactionError::ReadOnly);
         };
         doc.saved_revision = doc.revision;
-        for (id, top) in tops {
-            let top = applied.changes.map_offset(top, Affinity::After);
-            if let Some(pane) = self.panes.get_mut(&id) {
-                pane.scroll_top_line = doc.text.byte_to_line(top).0;
-            }
-        }
+        self.map_tops(buffer_id, &before, &applied.changes);
         Ok(())
+    }
+
+    /// Replaces the text of a buffer with its file, as one step of undo. Every view keeps
+    /// its cursors, its first line and its folds where they were in the text. A cursor in a
+    /// line that changed stays in that line.
+    pub fn reload_buffer(&mut self, buffer_id: BufferId) -> Result<(), ReloadError> {
+        let folds = self.capture_folds(buffer_id);
+        let selection = self.views(buffer_id).next().map_or_else(
+            || SelectionSet::single(ByteOffset(0)),
+            |view| view.selections.clone(),
+        );
+        let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
+            return Err(TransactionError::ReadOnly.into());
+        };
+        let before = doc.text.clone();
+        let changes = doc.reload_from_disk(&selection)?.changes;
+        let after = doc.text.clone();
+        for view in self.views_mut(buffer_id) {
+            view.selections
+                .transform(|r| changes.carry(r, &before, &after));
+        }
+        self.map_tops(buffer_id, &before, &changes);
+        self.remap_folds(buffer_id, folds, &[changes]);
+        Ok(())
+    }
+
+    /// Every view of a buffer: the panes that show it and the one it was left with.
+    fn views(&self, buffer_id: BufferId) -> impl Iterator<Item = &Pane> {
+        self.panes
+            .values()
+            .filter(move |p| p.buffer_id == buffer_id)
+            .chain(self.left.get(&buffer_id))
+    }
+
+    fn views_mut(&mut self, buffer_id: BufferId) -> impl Iterator<Item = &mut Pane> {
+        self.panes
+            .values_mut()
+            .filter(move |p| p.buffer_id == buffer_id)
+            .chain(self.left.get_mut(&buffer_id))
+    }
+
+    /// Keeps the first line of every view in place. `before` is the text before `changes`.
+    fn map_tops(&mut self, buffer_id: BufferId, before: &DocumentText, changes: &ChangeSet) {
+        let Some(BufferKind::Text(doc)) = self.buffers.get(&buffer_id) else {
+            return;
+        };
+        let after = doc.text.clone();
+        for view in self.views_mut(buffer_id) {
+            let line = view.scroll_top_line.min(before.last_line().0);
+            let top = before.line_start_byte(LineIdx(line));
+            let top = changes.map_offset(top, Affinity::After);
+            view.scroll_top_line = after.byte_to_line(top).0;
+        }
     }
 
     // ----- folds -----
@@ -1938,9 +2041,8 @@ impl Workspace {
         let Some(text) = self.buffers.get(&buffer_id).and_then(BufferKind::text) else {
             return Vec::new();
         };
-        self.panes
-            .values()
-            .filter(|p| p.buffer_id == buffer_id && !p.folds.is_empty())
+        self.views(buffer_id)
+            .filter(|p| !p.folds.is_empty())
             .map(|p| PaneFolds {
                 pane: p.id,
                 folds: p
@@ -1965,27 +2067,24 @@ impl Workspace {
         if captured.is_empty() {
             return;
         }
-        let Some(text) = self.buffers.get(&buffer_id).and_then(BufferKind::text) else {
+        let Some(text) = self
+            .buffers
+            .get(&buffer_id)
+            .and_then(BufferKind::text)
+            .cloned()
+        else {
             return;
         };
         for PaneFolds { pane, folds } in captured {
             let mut mapped: Vec<(usize, usize)> = folds
                 .into_iter()
-                .filter_map(|f| f.remap(text, changes))
+                .filter_map(|f| f.remap(&text, changes))
                 .collect();
             mapped.sort_unstable();
             mapped.dedup();
-            if let Some(p) = self.panes.get_mut(&pane) {
+            if let Some(p) = self.views_mut(buffer_id).find(|p| p.id == pane) {
                 p.folds = mapped;
             }
-        }
-    }
-
-    /// Removes every fold on panes showing `buffer_id`, for example after
-    /// the whole buffer was replaced by a reload from disk.
-    pub fn clear_folds(&mut self, buffer_id: BufferId) {
-        for p in self.panes.values_mut().filter(|p| p.buffer_id == buffer_id) {
-            p.folds.clear();
         }
     }
 
@@ -2022,19 +2121,15 @@ impl Workspace {
         pane.folds.len() != before
     }
 
-    /// Maps the selections of every pane on `buffer_id` except `except`
-    /// through `changes`.
+    /// Maps the selections of every view of `buffer_id` except the pane
+    /// `except` through `changes`.
     pub(crate) fn map_other_panes(
         &mut self,
         buffer_id: BufferId,
         except: Option<PaneId>,
         changes: &[ChangeSet],
     ) {
-        for pane in self
-            .panes
-            .values_mut()
-            .filter(|p| p.buffer_id == buffer_id && Some(p.id) != except)
-        {
+        for pane in self.views_mut(buffer_id).filter(|p| Some(p.id) != except) {
             for c in changes {
                 pane.selections = pane.selections.map_through(c);
             }

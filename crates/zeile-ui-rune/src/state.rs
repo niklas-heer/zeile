@@ -29,6 +29,16 @@ const HSCROLL_MARGIN_COLS: f32 = 6.0;
 /// The caret position the view last scrolled to: pane, buffer, row, and caret byte.
 pub(crate) type FollowKey = (PaneId, BufferId, usize, usize);
 
+/// Whether a pane already had the saved scroll of the buffer it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Restored {
+    /// The pane is laid out for the first time.
+    New,
+    /// The pane showed another buffer before.
+    Switched,
+    Already,
+}
+
 /// Rows projected around a cache miss.
 const WINDOW_BEFORE: usize = 24;
 const WINDOW_AFTER: usize = 72;
@@ -175,8 +185,8 @@ pub struct UiState {
     ruler_thumbs: RefCell<HashMap<PaneId, RulerThumb>>,
     /// The vertical offset each pane's row viewport last reported, until the next poll reads it.
     scroll_probes: RefCell<HashMap<PaneId, Rc<Cell<Option<f32>>>>>,
-    /// Panes whose saved scroll was already applied (once, when first laid out).
-    scroll_restored: RefCell<HashSet<PaneId>>,
+    /// The buffer whose saved scroll was last applied to each pane.
+    scroll_restored: RefCell<HashMap<PaneId, BufferId>>,
     /// Code typography for the frame being built.
     metrics: Cell<CodeMetrics>,
     /// The `(sans, mono)` families Rune's slots hold, as last applied.
@@ -245,7 +255,7 @@ impl UiState {
             pending_since: Cell::new(None),
             ruler_thumbs: RefCell::new(HashMap::new()),
             scroll_probes: RefCell::new(HashMap::new()),
-            scroll_restored: RefCell::new(HashSet::new()),
+            scroll_restored: RefCell::new(HashMap::new()),
             metrics: Cell::new(CodeMetrics::default()),
             applied_families: RefCell::new((
                 crate::host::BUNDLED_UI_FAMILY.to_owned(),
@@ -362,9 +372,13 @@ impl UiState {
             .and_then(|c| c.take())
     }
 
-    /// Marks `pane`'s saved scroll as applied; true only the first time.
-    pub(crate) fn mark_scroll_restored(&self, pane: PaneId) -> bool {
-        self.scroll_restored.borrow_mut().insert(pane)
+    /// Notes that `pane` has the saved scroll of `buffer`, and says what it had before.
+    pub(crate) fn mark_scroll_restored(&self, pane: PaneId, buffer: BufferId) -> Restored {
+        match self.scroll_restored.borrow_mut().insert(pane, buffer) {
+            None => Restored::New,
+            Some(old) if old != buffer => Restored::Switched,
+            Some(_) => Restored::Already,
+        }
     }
 
     /// Applies every pane's saved scroll once more.
@@ -846,7 +860,7 @@ impl UiState {
             .retain(|pane, _| ws.pane(*pane).is_some());
         self.scroll_restored
             .borrow_mut()
-            .retain(|pane| ws.pane(*pane).is_some());
+            .retain(|pane, _| ws.pane(*pane).is_some());
         self.parsed
             .borrow_mut()
             .retain(|id, _| ws.buffer(*id).is_some());
