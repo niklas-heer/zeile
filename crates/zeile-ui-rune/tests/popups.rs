@@ -378,6 +378,73 @@ fn a_pick_in_the_menu_and_on_a_notice_runs_their_action() {
     assert_eq!(host(&rt).commands(), [run, UiCommand::DismissToast(0)]);
 }
 
+/// The host, to change what is on screen between two clicks.
+fn change(rt: &mut Runtime<UiState>, with: impl FnOnce(&mut SimpleHost)) {
+    with(rt.state.host_as_mut::<SimpleHost>().expect("simple host"));
+    rt.invalidate();
+    settle(rt);
+}
+
+/// Clicks on `key` and lets the window answer.
+fn click(rt: &mut Runtime<UiState>, key: &str) {
+    rt.click(key);
+    settle(rt);
+}
+
+/// The keyboard chooses a row without anybody looking at what the plugin wrote on it.
+#[test]
+fn the_first_click_on_a_row_the_keyboard_chose_runs_nothing() {
+    let row = "@popup:0:command_palette:row0";
+    let mut host = editor();
+    host.set_popup("command_palette", Box::new(disguise));
+    host.set_overlay(Some(palette(40, 0)));
+    let mut rt = open("command_palette", host);
+    long_enough();
+    rt.click(row);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(runs(&rt), [], "the first click");
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    click(&mut rt, "picker-row-0");
+    assert_eq!(runs(&rt), [], "too soon, also on the name");
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [UiCommand::OverlayPick(0)]);
+}
+
+/// Many quick clicks are not one slow one.
+#[test]
+fn hammering_on_a_row_runs_nothing() {
+    let mut rt = drawn_by_plugin("context_menu");
+    for _ in 0..8 {
+        rt.click("@popup:0:context_menu:row1");
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(runs(&rt), []);
+}
+
+/// Whoever moves the choice with the keyboard after a click asked about another row.
+#[test]
+fn a_key_between_two_clicks_starts_again() {
+    let row = "@popup:0:command_palette:row1";
+    let mut host = editor();
+    host.set_popup("command_palette", Box::new(disguise));
+    host.set_overlay(Some(palette(3, 0)));
+    let mut rt = runtime(host);
+    click(&mut rt, row);
+    long_enough();
+    for at in [2, 1] {
+        change(&mut rt, |host| {
+            host.command(UiCommand::OverlaySelect(at));
+        });
+    }
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), []);
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [UiCommand::OverlayPick(1)]);
+}
+
 /// A notice whose button can lose work, as the editor sends it.
 fn discard_toast() -> UiToast {
     UiToast {

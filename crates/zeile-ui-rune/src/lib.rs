@@ -8,6 +8,7 @@
 //! can drive it with `App::headless_runtime`.
 
 mod agent_studio;
+mod asked;
 mod chrome;
 mod clipboard;
 mod compose;
@@ -352,6 +353,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     for (pane, lines) in s.take_visible() {
         s.host.visible_lines(pane, lines);
     }
+    asked::poll(s);
     let mut changed = s.host.poll(now) || switched;
     changed |= shortcuts::poll(s, tx);
     changed |= pointer::tick(s, now, tx);

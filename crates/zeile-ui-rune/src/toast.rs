@@ -5,6 +5,7 @@ use rune::{El, col, el, row, text};
 use zeile_core::CommandId;
 use zeile_protocol::{Part, PopupData, PopupItem, UiToast};
 
+use crate::asked;
 use crate::host::{ToastButton, UiCommand};
 use crate::icons;
 use crate::metrics::Bars;
@@ -104,12 +105,11 @@ pub(crate) fn action_name(s: &UiState, index: usize) -> Option<String> {
 /// That name, once the person clicked the button a plugin drew. It stands above the notice,
 /// which then stays under the pointer.
 fn real_name(s: &UiState, index: usize, toast: &UiToast) -> Option<El> {
-    let id = s.host.toast_button(index).id;
-    if s.chosen_toast != Some(id) || is_ours(toast) || !s.host.draws_popup("toasts") {
+    if is_ours(toast) || !s.host.draws_popup("toasts") {
         return None;
     }
-    let name = action_name(s, index)?;
-    Some(crate::popup::real_name(s, "toasts", index, id, name).w(TOAST_W))
+    let deed = asked::deed(s, asked::NOTICES, index).filter(|deed| asked::is_asked(s, deed))?;
+    Some(crate::popup::real_name(s, &deed, index).w(TOAST_W))
 }
 
 fn native_card(s: &UiState, t: &Theme, i: usize, toast: &UiToast) -> El {

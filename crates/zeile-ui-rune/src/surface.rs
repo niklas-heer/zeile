@@ -13,6 +13,7 @@ use rune::{Color, El, PointerPress, Tx, col, el, row, text};
 use zeile_core::{BufferKind, PaneId};
 use zeile_protocol::{Face, Part, PartState, PopupItem, UiNode};
 
+use crate::asked;
 use crate::host::{SurfaceItem, UiCommand};
 use crate::icons;
 use crate::motion;
@@ -50,8 +51,6 @@ pub(crate) struct SurfaceMenu {
     /// Window point of the click.
     pub x: f32,
     pub y: f32,
-    /// The row of a plugin's menu that the person clicked, which then shows its real name.
-    pub chosen: Option<usize>,
 }
 
 /// The items of `slot`, first `max` distinct ones (by plugin and node id, and line for
@@ -547,7 +546,6 @@ pub(crate) fn open_menu(s: &mut UiState, pane: PaneId, p: PointerPress) {
         pane,
         x: p.x,
         y: p.y,
-        chosen: None,
     });
 }
 
@@ -564,7 +562,6 @@ pub(crate) fn keyboard_menu(s: &mut UiState, tx: &mut Tx) -> bool {
         pane,
         x: 42.,
         y: 100.,
-        chosen: None,
     });
     tx.focus("surface-context-menu", true);
     true
@@ -666,11 +663,12 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
         // place on the other side.
         let (below, above) = (window.1 - menu.y - 6.0, menu.y - 6.0);
         let shown = |y: f32| {
-            let index = menu.chosen?;
-            let real = menu_name(s, index)?;
+            let (index, deed) = (0..items.len())
+                .filter_map(|i| Some((i, asked::deed(s, asked::MENU, i)?)))
+                .find(|(_, deed)| asked::is_asked(s, deed))?;
             let w = 320.0_f32.min(window.0 - 12.0);
             let x = menu.x.min(window.0 - w - 6.0).max(6.0);
-            let line = crate::popup::real_name(s, "context_menu", index, index as u64, real);
+            let line = crate::popup::real_name(s, &deed, index);
             Some(line.w(w).absolute(x, y))
         };
         let (card, room) = if size.1 <= below || below >= above {
