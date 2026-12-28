@@ -169,18 +169,19 @@ pub(crate) fn poll(s: &mut UiState, tx: &mut Tx) -> bool {
         return again.is_some();
     };
     let of = asked.deed.clone();
-    sight::look(tx, &[spot], move |s, clear, _| {
-        let Some(asked) = s.asked.as_ref().filter(|asked| asked.deed == of) else {
-            return;
-        };
-        if !clear {
+    sight::look(tx, &[spot], move |s, clear, tx| {
+        let same = s.asked.as_ref().filter(|asked| asked.deed == of);
+        if let Some(asked) = same.filter(|_| !clear) {
             asked.since.set(Some(Instant::now()));
-        } else if let Some(index) = again
+        } else if same.is_some()
+            && let Some(index) = again
             && deed(s, of.surface, index).is_some_and(|now| now == of)
         {
             s.asked = None;
-            run(s, &of, index);
+            return run(s, &of, index);
         }
+        // Nothing the window shows is different.
+        tx.live_only();
     });
     again.is_some()
 }

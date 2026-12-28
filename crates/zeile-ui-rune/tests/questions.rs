@@ -288,6 +288,33 @@ fn a_palette_that_fades_out_over_the_question_holds_the_answer_back() {
     }
 }
 
+/// Drawing again and again for a question that waits would cost a whole core.
+#[test]
+fn a_window_whose_question_is_covered_or_not_read_comes_to_rest() {
+    let mut long = studio();
+    let ask = long.thread.as_mut().unwrap().pending_approval.as_mut();
+    ask.unwrap().command_or_path = "echo step &&\n".repeat(60);
+    for (what, view, covered) in [
+        ("covered", studio(), true),
+        ("long", long.clone(), false),
+        ("long and covered", long, true),
+    ] {
+        let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+        host.set_agent_studio(Some(view));
+        host.set_overlay(covered.then(palette));
+        let mut rt = open(host, vec![], (750.0, 500.0));
+        rt.check_live_only(false);
+        let drawn = rt.stats.commits;
+        settle(&mut rt);
+        assert_eq!(rt.stats.commits, drawn, "{what}");
+        let wake = rt.next_wake();
+        assert!(
+            wake.is_none_or(|at| at.as_millis() > 200),
+            "{what}: {wake:?}"
+        );
+    }
+}
+
 /// The words of the agent cannot push the command away.
 #[test]
 fn a_long_summary_leaves_the_command_in_sight() {

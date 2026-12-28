@@ -356,7 +356,8 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         s.host.visible_lines(pane, lines);
     }
     // About the frame the person saw, so before anything changes.
-    let looked = asked::poll(s, tx) | agent_studio::poll_question(s, tx);
+    agent_studio::poll_question(s, tx);
+    let looked = asked::poll(s, tx);
     let mut changed = s.host.poll(now) || switched || looked;
     agent_studio::wake_question(s, tx);
     changed |= shortcuts::poll(s, tx);

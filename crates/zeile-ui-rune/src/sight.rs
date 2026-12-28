@@ -33,7 +33,8 @@ pub(crate) fn inside(cx: &Cx<UiState>, key: &str) -> Option<[f32; 4]> {
 }
 
 /// Calls `then` with whether nothing lies over any of `spots`. The answer comes after the
-/// handler that asks, about the frame the person sees.
+/// handler that asks, about the frame the person sees. Unless `then` says
+/// [`live_only`](Tx::live_only), the window is drawn again after it.
 pub(crate) fn look(
     tx: &mut Tx,
     spots: &[Spot],
@@ -49,8 +50,9 @@ pub(crate) fn look(
     };
     for ((x, y), key) in points {
         let clear = clear.clone();
-        tx.elements_at(x, y, move |_: &mut UiState, stack, _| {
+        tx.elements_at(x, y, move |_: &mut UiState, stack, tx| {
             clear.set(clear.get() && is_top(&stack, key));
+            tx.live_only();
         });
     }
     tx.elements_at(x, y, move |s: &mut UiState, stack, tx| {

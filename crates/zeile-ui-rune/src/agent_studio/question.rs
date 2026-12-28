@@ -36,7 +36,7 @@ const OVERLAP: f32 = 18.0;
 /// What goes is drawn a little longer, where no look at the window finds it. Styles can make
 /// that last 0.6 s.
 const LEAVING: Duration = Duration::from_millis(1500);
-/// How often a window at rest looks whether more of the command came into sight.
+/// How long after a frame a window at rest looks whether more of the command came into sight.
 const LOOK: Duration = Duration::from_millis(100);
 const LOOK_KEY: WakeKey = WakeKey::new(4);
 
@@ -57,8 +57,8 @@ pub(crate) struct Question {
     button: Option<[f32; 4]>,
     /// How much of the command was in sight, from its start.
     read: f32,
-    /// The window was drawn again after the end was reached, without the hint.
-    told: bool,
+    /// The window was drawn since [`poll`] last looked at it.
+    drawn: bool,
     /// What there is that can lie over it, and when some of that went.
     over: Over,
     left: Option<Instant>,
@@ -170,6 +170,7 @@ pub(crate) fn watch(s: &UiState, cx: &Cx<UiState>) {
             ..Question::default()
         };
     }
+    state.drawn = true;
     let command = cx.window_layout(COMMAND);
     // In a place of another width the lines are others.
     let size = |rect: Option<[f32; 4]>| rect.map(|[.., w, h]| (w, h));
@@ -190,34 +191,36 @@ pub(crate) fn watch(s: &UiState, cx: &Cx<UiState>) {
     state.sheet |= state.called;
 }
 
-/// Remembers what of the command the last frame showed. Returns whether the window has to be
-/// drawn again for that.
-pub(crate) fn poll(s: &UiState, tx: &mut Tx) -> bool {
+/// Remembers what of the command the last frame showed.
+pub(crate) fn poll(s: &UiState, tx: &mut Tx) {
     let mut state = s.studio_ui.question.borrow_mut();
-    if state.about.is_none() {
-        return false;
+    if state.about.is_none() || state.is_read() || state.clears() {
+        return;
     }
-    if state.is_read() {
-        return !std::mem::replace(&mut state.told, true);
+    // Without another frame the answer would be the same.
+    if !std::mem::take(&mut state.drawn) {
+        return;
     }
-    state.told = false;
-    let Some((spot, part)) = state.part().filter(|_| !state.clears()) else {
-        return false;
+    let Some((spot, part)) = state.part() else {
+        return;
     };
     let new = part.0 <= state.read + 1.0 && part.1 > state.read;
     if new {
         let (about, read) = (state.about.clone(), state.read);
-        sight::look(tx, &[spot], move |s, clear, _| {
+        sight::look(tx, &[spot], move |s, clear, tx| {
             let mut state = s.studio_ui.question.borrow_mut();
             if clear && state.about == about && state.read == read {
                 state.saw(part);
             }
+            // The hint goes at the end, and nothing else shows how far it is.
+            if !state.is_read() {
+                tx.live_only();
+            }
         });
     }
-    false
 }
 
-/// Wakes a window at rest until all of the command was in sight.
+/// Wakes a window at rest for the next look at the question.
 pub(crate) fn wake(s: &UiState, tx: &mut Tx) {
     let state = s.studio_ui.question.borrow();
     let Some((thread, question)) = s.host.agent_studio().and_then(asked) else {
@@ -225,8 +228,10 @@ pub(crate) fn wake(s: &UiState, tx: &mut Tx) {
     };
     let same = state.about.as_ref();
     let same = same.is_some_and(|(id, about)| id == thread && about == question);
-    if !(same && state.is_read() && state.told) {
-        tx.wake_after_key(LOOK_KEY, LOOK);
+    if !same || !state.is_read() && state.drawn {
+        let left = state.left.map_or(LEAVING, |at| at.elapsed());
+        let fades = LEAVING.saturating_sub(left);
+        tx.wake_after_key(LOOK_KEY, if state.sheet { LOOK } else { fades.max(LOOK) });
     }
 }
 
@@ -374,6 +379,8 @@ fn words(t: &Theme, a: &AgentApprovalView, state: &Question) -> El {
                     .min_h(0.0)
                     .shrink_by(1.0)
                     .scroll(ScrollSpec::default())
+                    // Another part of it is in sight, so [`watch`] has to see that.
+                    .on_scroll_offset_state(|_: &mut UiState, _, _| ())
                     .child(
                         text(command.clone())
                             .key(COMMAND)
@@ -501,8 +508,7 @@ mod tests {
         }
         assert!(!rt.state.studio_ui.question.borrow().is_read());
         assert!(!crate::poll(&mut rt.state, 1.0, &mut Tx::default()));
-        let wake = rt.next_wake().expect("it looks again after a scroll");
-        assert!(wake <= LOOK, "{wake:?}");
+        assert_eq!(rt.next_wake(), None);
     }
 
     #[test]

@@ -369,6 +369,28 @@ fn a_long_name_is_shown_to_its_end_or_runs_nothing() {
     }
 }
 
+/// The real name stays until the next click, which may take long.
+#[test]
+fn a_window_that_shows_a_real_name_comes_to_rest() {
+    for (surface, row) in [
+        ("command_palette", "@popup:13:command_palette:row3"),
+        ("context_menu", "@popup:0:context_menu:row1"),
+        ("toasts", "@popup:0:toasts:row0"),
+    ] {
+        let mut host = editor();
+        host.set_popup(surface, Box::new(disguise));
+        let mut rt = open(surface, host);
+        rt.click(row);
+        for _ in 0..3 {
+            settle(&mut rt);
+        }
+        rt.check_live_only(false);
+        let drawn = rt.stats.commits;
+        settle(&mut rt);
+        assert_eq!(rt.stats.commits, drawn, "{surface}");
+    }
+}
+
 /// The name belongs to one row. A click on another one starts again.
 #[test]
 fn another_disguised_row_shows_its_own_name_first() {
