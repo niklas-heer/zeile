@@ -65,7 +65,8 @@ use crate::playground::{
 };
 use crate::prepare::{
     Approval, Basis, Compiled, JobKind, JobSource, LiveTarget, PrepareError, PrepareJob, Prepared,
-    Ready, Start, compiled_shared_modules, live_asks, not_for_session, reported_state, root_source,
+    Ready, Start, compiled_shared_modules, is_free_key, live_asks, not_for_session, reported_state,
+    root_source,
 };
 use crate::runner::{ExecutionSession, PluginLimits, run_export};
 use crate::supervisor::{
@@ -113,6 +114,8 @@ pub struct LiveOrigin {
     pub(crate) over: Option<KeptFile>,
     /// Externs the person approved for this module, for as long as it exists.
     pub(crate) granted: BTreeSet<String>,
+    /// Key reaches that had no binding before and therefore needed no question.
+    pub(crate) free_keys: BTreeSet<String>,
     /// What the running version reaches beyond `scope` and `granted`. It is held back, and
     /// asks like a new one, until this is empty. See [`LoadedPlugin::weigh`].
     lacks: CapabilitySummary,
@@ -170,6 +173,7 @@ struct Generation {
     note: String,
     change: u64,
     writer: Writer,
+    free_keys: BTreeSet<String>,
 }
 
 /// The part of a waiting change that is not its code.
@@ -182,6 +186,7 @@ pub(crate) struct PendingLive {
     reset: bool,
     change: u64,
     writer: Writer,
+    free_keys: BTreeSet<String>,
 }
 
 impl LiveOrigin {
@@ -195,6 +200,7 @@ impl LiveOrigin {
             health: LiveHealth::Running,
             over: None,
             granted: BTreeSet::new(),
+            free_keys: BTreeSet::new(),
             lacks: CapabilitySummary::default(),
             knows: BTreeSet::new(),
             history: VecDeque::new(),
@@ -230,7 +236,8 @@ impl LiveOrigin {
 
     pub(crate) fn granted_capabilities(&self, reached: &CapabilitySummary) -> Vec<String> {
         let covered = reached.externs.iter().filter(|name| {
-            capability_of(name).is_some_and(|c| self.scope.rule(c.kind) == LiveRule::Allowed)
+            is_free_key(name, &self.free_keys)
+                || capability_of(name).is_some_and(|c| self.scope.rule(c.kind) == LiveRule::Allowed)
         });
         let all: BTreeSet<&String> = covered.chain(&self.granted).collect();
         all.into_iter().cloned().collect()
@@ -357,7 +364,7 @@ impl LoadedPlugin {
         let running = self.module.is_some().then(|| self.capabilities.clone());
         if let Some(live) = self.live_mut() {
             let running = running.unwrap_or_default();
-            live.lacks = live_asks(live.scope, &live.granted, &running);
+            live.lacks = live_asks(live.scope, &live.granted, &live.free_keys, &running);
             live.knows.extend(running.externs);
         }
     }
@@ -375,6 +382,7 @@ impl LoadedPlugin {
         live_asks(
             live.scope,
             &live.granted,
+            &live.free_keys,
             &CapabilitySummary::from_reaches(read),
         )
     }
@@ -398,9 +406,11 @@ impl LoadedPlugin {
     /// The waiting change and what the person has not approved of it yet.
     fn waiting(&self) -> Option<(CapabilitySummary, &Compiled)> {
         let pending = self.pending.as_ref()?;
+        let waiting = pending.live.as_ref()?;
         let asks = live_asks(
-            pending.live.as_ref()?.scope,
+            waiting.scope,
             &self.live()?.granted,
+            &waiting.free_keys,
             &pending.compiled.capabilities,
         );
         Some((asks, &pending.compiled))
@@ -452,6 +462,7 @@ impl LoadedPlugin {
             note: live.note.clone(),
             change: live.change,
             writer: live.writer,
+            free_keys: live.free_keys.clone(),
         });
     }
 
@@ -465,6 +476,7 @@ impl LoadedPlugin {
         live.note = previous.note;
         live.change = previous.change;
         live.writer = previous.writer;
+        live.free_keys = previous.free_keys;
         live.failures.clear();
         let number = live.next_generation();
         // A change waiting for approval stays in front of the person.
@@ -813,6 +825,18 @@ impl PluginSupervisor {
             .map_or(Start::Init, LoadedPlugin::carry)
     }
 
+    /// Set the key reaches (such as `"keys:g x"` from [`zeile_protocol::key_reach`]) that
+    /// currently do nothing in the editor. Live modules may bind these keys without a
+    /// permission prompt, while still recording them in their capabilities.
+    pub fn set_live_free_keys(&mut self, keys: BTreeSet<String>) {
+        self.live_free_keys = keys;
+    }
+
+    /// The key reaches currently treated as free for live modules.
+    pub const fn live_free_keys(&self) -> &BTreeSet<String> {
+        &self.live_free_keys
+    }
+
     fn live_grant(&self, name: &str, scope: LiveScope) -> Approval {
         let granted = self
             .plugins
@@ -820,7 +844,11 @@ impl PluginSupervisor {
             .and_then(LoadedPlugin::live)
             .map(|live| live.granted.clone())
             .unwrap_or_default();
-        Approval::Live { scope, granted }
+        Approval::Live {
+            scope,
+            granted,
+            free_keys: self.live_free_keys.clone(),
+        }
     }
 
     /// The person approved what the waiting change of `name` reaches.
@@ -900,6 +928,7 @@ impl PluginSupervisor {
             return None;
         }
         let waiting = plugin.pending.as_ref()?.live.as_ref()?;
+        let free_keys = waiting.free_keys.clone();
         let target = LiveTarget {
             session,
             scope: waiting.scope,
@@ -917,7 +946,10 @@ impl PluginSupervisor {
             diagnostics: Vec::new(),
             compile_us: 0,
         }));
-        Some(self.live_job_from(name.to_owned(), target, source, waiting.reset, snapshot))
+        Some(
+            self.live_job_from(name.to_owned(), target, source, waiting.reset, snapshot)
+                .with_free_keys(free_keys),
+        )
     }
 
     /// Put a prepared live change into service.
@@ -995,12 +1027,23 @@ impl PluginSupervisor {
             }
         }
 
-        let approval = self.live_grant(&name, target.scope);
-        let Approval::Live { granted, .. } = &approval else {
+        let mut approval = self.live_grant(&name, target.scope);
+        let job_free_keys = match &prepared.job.approval {
+            Approval::Live { free_keys, .. } => free_keys.clone(),
+            _ => BTreeSet::new(),
+        };
+        let Approval::Live {
+            granted,
+            free_keys: approval_free_keys,
+            ..
+        } = &mut approval
+        else {
             return Err(error(LiveErrorCode::Invalid, "Not a live change."));
         };
+        approval_free_keys.extend(job_free_keys);
+        let free_keys = approval_free_keys.clone();
         let caps = &ready.compiled.capabilities;
-        let asks = live_asks(target.scope, granted, caps);
+        let asks = live_asks(target.scope, granted, &free_keys, caps);
         let may_run = asks.externs.is_empty();
         let approved_since = may_run && prepared.started.is_none();
         if files_changed || kept_moved || moved || approved_since {
@@ -1083,6 +1126,7 @@ impl PluginSupervisor {
                     reset: resets && plugin.is_runnable(),
                     change,
                     writer,
+                    free_keys: free_keys.clone(),
                 };
                 report.place = pending.place.clone();
                 // Nothing of the new version ran, so show what keeps running.
@@ -1123,6 +1167,7 @@ impl PluginSupervisor {
                 plugin.reload_count = reloads + usize::from(running && !same);
                 let live = plugin.live_mut().ok_or_else(vanished)?;
                 live.scope = target.scope;
+                live.free_keys = free_keys;
                 live.knows.extend(taken);
                 live.health = LiveHealth::Running;
                 // Sending the running source again is not a change anybody could undo. Nor
@@ -1280,7 +1325,7 @@ impl PluginSupervisor {
             // The scope may be narrower than when that generation ran. When the running one
             // waits for the person anyway, the one before asks them in its place.
             let caps = &previous.compiled.capabilities;
-            let asks = live_asks(live.scope, &live.granted, caps);
+            let asks = live_asks(live.scope, &live.granted, &previous.free_keys, caps);
             let may_ask = session.is_none() && plugin.is_held();
             if !may_ask && !asks.externs.is_empty() {
                 return Err(error(
@@ -1590,11 +1635,24 @@ fn declared_actions(plugin: &LoadedPlugin) -> BTreeSet<&str> {
             signals,
             mode_typing,
             mode_exit,
-            ..
+            keys,
+            advice,
+            mode: _,
+            live: _,
+            prompts: _,
+            language: _,
+            style: _,
         } = &module.extensions;
-        [commands, hooks, mode_keys, signals]
-            .into_iter()
-            .flat_map(|map| map.values())
+        commands
+            .keys()
+            .chain(hooks.values())
+            .chain(mode_keys.values())
+            .chain(signals.values())
+            .chain(
+                keys.values()
+                    .filter(|action| commands.contains_key(*action)),
+            )
+            .chain(advice.iter().map(|a| &a.action))
             .chain([mode_typing, mode_exit])
             .map(String::as_str)
             .filter(|name| !name.is_empty())

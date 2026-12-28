@@ -121,10 +121,11 @@ use morrow::{
     Analysis, CompileOptions, Diagnostic, FuzzOptions, Program, Severity, SourceSet, Span, Trap,
     compile_with_sources,
 };
+use zeile_core::CommandId;
 use zeile_protocol::{
-    CapabilitySummary, CompiledModule, HostCodec, ModuleProvider, NoModules, PLUGIN_EXPORTS,
-    PluginEvent, PluginView, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, StateEnvelope, UiToast,
-    WorkReply, WorkRequest, decode_view, resolve_shared,
+    CapabilitySummary, CompiledModule, Extensions, HostCodec, ModuleProvider, NoModules,
+    PLUGIN_EXPORTS, PluginEvent, PluginView, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, StateEnvelope,
+    UiToast, WorkReply, WorkRequest, decode_view, resolve_shared,
 };
 
 use crate::bridge::{HostDataProvider, HostSnapshot, PluginBrokerPolicy, QueuedWrite, WriteAccess};
@@ -358,9 +359,16 @@ pub(crate) fn check_and_compile(
         && !has_errors(&report)
     {
         report.toggles = draft_toggles(&analysis, source);
-        let summary = contract_messages(program, &mut report.messages);
-        if let Err(error) = zeile_protocol::sources::plugin_extensions(program) {
-            report.messages.push(note(error.to_string(), true));
+        let extensions = match zeile_protocol::sources::plugin_extensions(program) {
+            Ok(extensions) => Some(extensions),
+            Err(error) => {
+                report.messages.push(note(error.to_string(), true));
+                None
+            }
+        };
+        let summary = contract_messages(program, extensions.as_ref(), &mut report.messages);
+        if let Some(extensions) = &extensions {
+            check_advice_targets(extensions, &mut report.messages);
         }
         if run_tests && !has_errors(&report) {
             tests_skipped = run_inline_tests(program, &analysis, source, &mut report);
@@ -449,7 +457,11 @@ fn diagnostic_message(
 }
 
 /// Check the plugin contract of a compiled program and describe its capabilities.
-fn contract_messages(program: &Program, messages: &mut Vec<AuthoringMessage>) -> CapabilitySummary {
+fn contract_messages(
+    program: &Program,
+    extensions: Option<&Extensions>,
+    messages: &mut Vec<AuthoringMessage>,
+) -> CapabilitySummary {
     for export in REQUIRED_PLUGIN_EXPORTS {
         if program.find_export(export).is_none() {
             messages.push(note(
@@ -458,7 +470,10 @@ fn contract_messages(program: &Program, messages: &mut Vec<AuthoringMessage>) ->
             ));
         }
     }
-    let summary = CapabilitySummary::for_exports(program, PLUGIN_EXPORTS);
+    let summary = match extensions {
+        Some(ext) => CapabilitySummary::for_plugin(program, PLUGIN_EXPORTS, ext),
+        None => CapabilitySummary::for_exports(program, PLUGIN_EXPORTS),
+    };
     for name in &summary.unknown {
         messages.push(note(
             format!(
@@ -475,6 +490,23 @@ fn contract_messages(program: &Program, messages: &mut Vec<AuthoringMessage>) ->
         messages.push(note(format!("capability: {line}"), false));
     }
     summary
+}
+
+/// Report advice entries targeting unknown or sealed built-in commands.
+fn check_advice_targets(extensions: &Extensions, messages: &mut Vec<AuthoringMessage>) {
+    for advice in &extensions.advice {
+        match CommandId::from_name(&advice.command) {
+            None => messages.push(note(
+                format!("advice targets unknown command `{}`", advice.command),
+                true,
+            )),
+            Some(cmd) if cmd.is_sealed() => messages.push(note(
+                format!("advice cannot change sealed command `{}`", advice.command),
+                true,
+            )),
+            Some(_) => {}
+        }
+    }
 }
 
 /// Run the `test` blocks of `program`; returns how many were skipped over the cap.
@@ -724,7 +756,7 @@ impl PreviewSession {
         let module = resolve_shared(source, modules)
             .and_then(|resolved| resolved.compile_plugin(false))
             .map_err(|error| error.to_string())?;
-        let capabilities = CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS);
+        let capabilities = CapabilitySummary::for_module(&module, PLUGIN_EXPORTS);
         if !capabilities.unknown.is_empty() {
             let names: Vec<&str> = capabilities.unknown.iter().map(String::as_str).collect();
             return Err(format!(

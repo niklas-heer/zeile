@@ -70,18 +70,18 @@ pub use profiling::{
 };
 pub use regression::{REGRESSION_FUEL_TOLERANCE_PCT, RegressionSummary, regression_check};
 pub use runner::{
-    PluginLimits, REPLAY_RING_CAPACITY, RUN_LOG_CAPACITY, ReplayEntry, ReplayEntrySummary,
-    ReplayRing, RunError, RunErrorKind, RunOutput, RunTelemetry, TranscriptCapture, run_export,
-    run_export_with,
+    ADVICE_FUEL, ADVICE_SLICE_FUEL, ADVICE_WALL, AdviceLimits, PluginLimits, REPLAY_RING_CAPACITY,
+    RUN_LOG_CAPACITY, ReplayEntry, ReplayEntrySummary, ReplayRing, RunError, RunErrorKind,
+    RunOutput, RunTelemetry, TranscriptCapture, run_export, run_export_with,
 };
 pub use sealed_state::{
     MAX_SEAL_KEY_ID_BYTES, SEAL_KEY_LEN, SEALED_STATE_WORKFLOW_PREFIX, SealKey, SealStateError,
     SealStatus, inspect_sealed_state, open_state, open_state_with_keys, seal_state,
 };
 pub use supervisor::{
-    ApprovalRequest, ApproveError, DenyOutcome, DispatchResult, LoadedPlugin, PluginOrigin,
-    PluginStatus, PluginSummary, PluginSupervisor, PluginTelemetry, PluginVersion, ReloadCommit,
-    ReloadOutcome, WorkDispatch,
+    ADVICE_FAULT_LIMIT, ADVICE_FAULT_WINDOW, AdviceRun, ApprovalRequest, ApproveError, DenyOutcome,
+    DispatchResult, LoadedPlugin, PluginOrigin, PluginStatus, PluginSummary, PluginSupervisor,
+    PluginTelemetry, PluginVersion, ReloadCommit, ReloadOutcome, WorkDispatch,
 };
 pub use themes::{
     LoadedTheme, MAX_THEME_DIR_ENTRIES, MAX_THEME_FILE_BYTES, MAX_THEME_FILES,

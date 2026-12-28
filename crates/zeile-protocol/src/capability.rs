@@ -593,6 +593,21 @@ impl CapabilitySummary {
         )
     }
 
+    /// Union of `export_reaches` over `exports` plus keys and advice declared in
+    /// `extensions` ([`crate::Extensions::declared_reaches`]).
+    pub fn for_plugin(program: &Program, exports: &[&str], extensions: &crate::Extensions) -> Self {
+        let calls = exports
+            .iter()
+            .filter_map(|export| export_reaches(program, export))
+            .flatten();
+        Self::from_reaches(calls.chain(extensions.declared_reaches()))
+    }
+
+    /// [`Self::for_plugin`] for a compiled plugin module.
+    pub fn for_module(module: &crate::CompiledModule, exports: &[&str]) -> Self {
+        Self::for_plugin(&module.program, exports, &module.extensions)
+    }
+
     /// No reachable host calls at all (required for `config.mr`).
     pub fn is_pure(&self) -> bool {
         self.externs.is_empty() && self.unknown.is_empty()

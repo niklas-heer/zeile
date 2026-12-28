@@ -106,6 +106,22 @@ impl LiveScope {
         }
         review
     }
+
+    /// Like [`Self::review`], leaving `free_keys` (key reaches such as `"keys:g x"` that
+    /// did nothing before) out of [`LiveReview::ask`]. Non-key reaches in `free_keys` are
+    /// ignored.
+    pub fn review_with_free_keys(
+        self,
+        caps: &CapabilitySummary,
+        free_keys: &BTreeSet<String>,
+    ) -> LiveReview {
+        let asked = CapabilitySummary::from_reaches(caps.externs.iter().filter(|name| {
+            !(free_keys.contains(*name)
+                && crate::capability_of(name)
+                    .is_some_and(|cap| cap.kind == CapabilityKind::BindKeys))
+        }));
+        self.review(&asked)
+    }
 }
 
 /// The outcome of [`LiveScope::review`].
