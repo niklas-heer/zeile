@@ -212,6 +212,7 @@ A client can bind keys for as long as its session lasts. Type this at the `zeile
 ```text
 zeile> :bind C-y toggle_zen_mode
 zeile> :bind insert:C-j move_down
+zeile> :bind g k move_up
 zeile> :bind C-y null
 ```
 
