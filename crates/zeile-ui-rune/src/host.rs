@@ -287,6 +287,14 @@ pub trait EditorHost: std::any::Any {
         &[]
     }
 
+    /// What the button of the toast at `index` stands for.
+    fn toast_button(&self, index: usize) -> ToastButton {
+        ToastButton {
+            id: index as u64,
+            about: String::new(),
+        }
+    }
+
     /// Plugin contributions to the editor surfaces (status line, toolbar, tab strip,
     /// gutter, inline, and the editor context menu), in display order. Bump
     /// [`Self::version`] when they change so cached rows redraw.
@@ -487,6 +495,15 @@ impl SurfaceItem {
     ];
 }
 
+/// The button of a toast. A command alone does not say which text it is about.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToastButton {
+    /// Tells this toast from every other one, also from one with the same words.
+    pub id: u64,
+    /// The name of the text that was in front when the toast was made, if that is still open.
+    pub about: String,
+}
+
 /// Pointer-driven actions the UI reports to the host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
@@ -582,6 +599,8 @@ pub enum UiCommand {
     },
     /// Choose the overlay row at `index`.
     OverlayPick(usize),
+    /// Move the selection of the overlay to the row at `index`, without choosing it.
+    OverlaySelect(usize),
     FilterThemes(ThemeFilter),
     OverlayClose,
     /// Approve or deny a pending plugin.
@@ -682,8 +701,8 @@ pub enum UiCommand {
     },
     /// Close the toast at `index` of [`EditorHost::toasts`].
     DismissToast(usize),
-    /// Run a toast's action command (its `action_cmd`).
-    ToastAction(String),
+    /// Press the button of the toast with this [`ToastButton::id`].
+    ToastAction(u64),
     /// Choose a keymap home by preset id (`helix`, `neovim`, `emacs`, `doom`, `vscode`,
     /// `zed`).
     SelectKeymap(String),

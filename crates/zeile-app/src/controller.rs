@@ -3329,6 +3329,7 @@ impl Controller {
             }
             UiCommand::PluginAction { plugin, action } => self.plugin_action(&plugin, action),
             UiCommand::OverlayPick(i) => self.overlay_pick(i),
+            UiCommand::OverlaySelect(i) => self.overlay_select(i),
             UiCommand::FilterThemes(f) => self.filter_themes(f),
             UiCommand::OverlayClose => self.close_overlay(),
             UiCommand::CapabilityDecision { plugin, approve } => {
@@ -3395,7 +3396,7 @@ impl Controller {
                 self.goto(line, 0);
             }
             UiCommand::DismissToast(index) => self.dismiss_toast(index),
-            UiCommand::ToastAction(cmd) => self.toast_action(&cmd),
+            UiCommand::ToastAction(id) => self.toast_action(id),
             UiCommand::SelectKeymap(name) => self.select_keymap(&name),
             UiCommand::SelectTheme(name) => self.select_theme(&name),
             UiCommand::OpenRecentProject(path) => self.open_recent_project(&path),
@@ -3542,6 +3543,10 @@ impl EditorHost for Controller {
 
     fn toasts(&self) -> &[UiToast] {
         self.toasts.items()
+    }
+
+    fn toast_button(&self, index: usize) -> zeile_ui_rune::ToastButton {
+        self.button_of_toast(index)
     }
 
     fn code_embed(&self, pane: PaneId, line: usize) -> Option<&zeile_ui_rune::CodeEmbedPreview> {

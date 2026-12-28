@@ -176,6 +176,20 @@ mod tests {
         }
     }
 
+    /// The permission question warns by this list, and it has to know every name.
+    #[test]
+    fn the_question_knows_every_command_that_loses_work() {
+        for command in CommandId::all() {
+            let listed = zeile_protocol::LOSING_COMMANDS.contains(&&*command.name());
+            assert_eq!(listed, command.can_lose_work(), "{}", command.name());
+        }
+        for (alias, _) in CommandId::aliases() {
+            let listed = zeile_protocol::LOSING_COMMANDS.contains(alias);
+            let command = CommandId::from_name(alias).unwrap();
+            assert_eq!(listed, command.can_lose_work(), "{alias}");
+        }
+    }
+
     #[test]
     fn good_keys_pass_in_every_home() {
         let good = spec(&[("insert:A-d", "stamp"), ("g x", "next_diagnostic")]);

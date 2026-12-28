@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zeile_core::{CommandId, Displaced, KeyLayer, Keymap, KeymapError, KeymapPreset, Severity};
 use zeile_plugin_host::{binding_command, binding_target, plugin_layer};
-use zeile_protocol::{Extensions, key_reach};
+use zeile_protocol::Extensions;
 
 use crate::advice::AdviceTable;
 use crate::controller::Controller;
@@ -163,7 +163,8 @@ impl Controller {
                 continue;
             };
             let owner = self.layer_owner(&name);
-            let layer = plugin_layer(&owner, &name, spec, preset);
+            let layer = plugin_layer(&owner, &name, spec, preset)
+                .map(|layer| layer.asking(|command| self.is_foreign(&name, command)));
             let result = layer.and_then(|mut layer| {
                 if !self.is_live(&name) {
                     return km.apply_layer(&layer).map(|_| ());
@@ -239,7 +240,8 @@ impl Controller {
         }
         let preset = self.ws.keymap().preset();
         // The same words as when it is put in force, or the answer would be about others.
-        let layer = plugin_layer(&self.layer_owner(name), name, spec, preset)?;
+        let layer = plugin_layer(&self.layer_owner(name), name, spec, preset)?
+            .asking(|command| self.is_foreign(name, command));
         let own = self.own_keymap(preset).0;
         let absent: Vec<&str> = without.iter().copied().chain([name]).collect();
         let below = Among {
@@ -264,8 +266,8 @@ impl Controller {
         Ok(lost)
     }
 
-    /// Keys of `spec` that do nothing without live module `name`, which may have them without
-    /// a question. As reaches, the way a declaration of the module counts.
+    /// Keys of `spec` that do nothing without live module `name`, and that run nothing that
+    /// needs a yes, so it may have them without a question. As reaches, the way a declaration of the module counts.
     pub(crate) fn free_keys(&self, name: &str, spec: &Extensions) -> BTreeSet<String> {
         let Ok(lost) = self.lost_to_plugin(name, spec, &[]) else {
             return BTreeSet::new();
@@ -273,9 +275,10 @@ impl Controller {
         let preset = self.ws.keymap().preset();
         let free = spec
             .keys
-            .keys()
-            .filter(|key| !lost.iter().any(|lost| lost.is_of(key, preset)));
-        free.map(|key| key_reach(key)).collect()
+            .iter()
+            .filter(|(key, _)| !lost.iter().any(|lost| lost.is_of(key, preset)));
+        free.map(|(key, value)| spec.key_reach(key, value))
+            .collect()
     }
 
     /// Switches to keymap home `preset` with the user's overrides on top, and the layers of

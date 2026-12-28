@@ -269,8 +269,9 @@ fn commands(words: &[&str]) -> String {
     let mut text = format!("Commands a key can run:\n{}", lines.join("\n"));
     if lines.iter().any(|line| line.ends_with(SEALED)) {
         text.push_str(
-            "\n\nA sealed command always works as it is. Another free key may run it, but no \
-             plugin and no client can put `advice` around it or take the keys it has.",
+            "\n\nA sealed command always works as it is. Another key may run it once the person \
+             agrees, but no plugin and no client can put `advice` around it or take the keys \
+             it has.",
         );
     }
     text

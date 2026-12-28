@@ -2871,7 +2871,7 @@ fn tabs_follow_open_buffers_and_close_without_losing_work() {
     let toast = c.toasts().last().cloned().expect("a toast");
     assert_eq!(toast.severity, "warning");
     assert_eq!(toast.action_cmd, "close_buffer_force");
-    c.command(UiCommand::ToastAction(toast.action_cmd));
+    press_last_toast(&mut c);
     assert_eq!(c.tabs(pane).len(), 1);
     assert!(c.toasts().is_empty());
 
@@ -2880,6 +2880,85 @@ fn tabs_follow_open_buffers_and_close_without_losing_work() {
     let plugin_tabs = c.tabs(c.ws.active_pane_id());
     assert_eq!(plugin_tabs.len(), 1);
     assert!(plugin_tabs[0].active && plugin_tabs[0].path.is_empty());
+}
+
+/// A notice is about the tab it was made for, whatever is in front when its button is pressed.
+#[test]
+fn a_notice_discards_the_tab_it_was_made_for_and_no_other() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("shell-discard")));
+    c.apply_scene("code");
+    let pane = c.ws.active_pane_id();
+    let [first, second] = [0, 1].map(|i| c.tabs(pane)[i].buffer);
+    for buffer in [first, second] {
+        c.command(UiCommand::SwitchBuffer { pane, buffer });
+        keys(&mut c, "ix\u{1b}");
+    }
+    c.command(UiCommand::CloseBuffer(first));
+    assert_eq!(c.ws.active_buffer_id(), first);
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: second,
+    });
+    press_last_toast(&mut c);
+    assert!(c.ws.buffer(first).is_none(), "the one it named is closed");
+    assert!(c.ws.is_buffer_modified(second), "the other keeps its edits");
+    assert_eq!(c.ws.active_buffer_id(), second);
+}
+
+/// Two files with one name have two notices, and each says which file it is about.
+#[test]
+fn notices_about_files_with_one_name_stay_apart() {
+    let dir = test_dir("shell-twins");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let ids = ["a", "b"].map(|sub| {
+        let path = dir.join(sub).join("mod.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "one\n").unwrap();
+        c.open_path(&path).unwrap();
+        keys(&mut c, "ix\u{1b}");
+        c.ws.active_buffer_id()
+    });
+    for id in ids {
+        c.command(UiCommand::CloseBuffer(id));
+    }
+    assert_eq!(c.toasts().len(), 2, "{:?}", c.toasts());
+    let about = [0, 1].map(|i| c.toast_button(i).about);
+    assert_eq!(about, ["a/mod.rs", "b/mod.rs"]);
+    c.command(UiCommand::ToastAction(c.toast_button(0).id));
+    assert!(c.ws.buffer(ids[0]).is_none() && c.ws.is_buffer_modified(ids[1]));
+
+    // The file went away meanwhile, so the button has nothing to discard.
+    let late = c.toast_button(0).id;
+    c.run_command(CommandId::CloseBufferForce);
+    assert!(c.ws.buffer(ids[1]).is_none());
+    keys(&mut c, "ix\u{1b}");
+    let other = c.ws.active_buffer_id();
+    c.command(UiCommand::ToastAction(late));
+    assert!(c.ws.is_buffer_modified(other), "it belongs to nobody else");
+}
+
+/// A command that works on a text goes to the text the notice was about.
+#[test]
+fn a_notice_of_a_plugin_goes_back_to_its_text() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("shell-back")));
+    c.apply_scene("code");
+    let pane = c.ws.active_pane_id();
+    let [first, second] = [0, 1].map(|i| c.tabs(pane)[i].buffer);
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: first,
+    });
+    c.push_toast(UiToast {
+        title: "One line too many".to_owned(),
+        action_cmd: "delete_line".to_owned(),
+        ..UiToast::default()
+    });
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: second,
+    });
+    press_last_toast(&mut c);
+    assert!(c.ws.is_buffer_modified(first) && !c.ws.is_buffer_modified(second));
 }
 
 #[test]
@@ -2931,6 +3010,12 @@ fn the_overview_ruler_marks_problems_changes_hits_agent_edits_and_the_caret() {
     c.apply_scene("agent");
     let marks = c.ruler_marks(c.ws.active_pane_id(), 400);
     assert!(marks.iter().any(|m| m.kind == Kind::AgentEdit), "{marks:?}");
+}
+
+/// Presses the button of the newest notice.
+pub(crate) fn press_last_toast(c: &mut Controller) {
+    let last = c.toasts().len().checked_sub(1).expect("a toast");
+    c.command(UiCommand::ToastAction(c.toast_button(last).id));
 }
 
 #[test]
@@ -2991,10 +3076,16 @@ fn toasts_queue_plugin_notifications_and_host_confirmations() {
         detail: String::new(),
         action_cmd: "open_start_page".to_owned(),
     });
-    c.command(UiCommand::ToastAction("open_start_page".to_owned()));
+    press_last_toast(&mut c);
     assert!(c.start_page().is_some());
     assert!(c.toasts().is_empty());
-    c.command(UiCommand::ToastAction("no_such_command".to_owned()));
+    c.command(UiCommand::ToastAction(99));
+    assert!(c.toasts().is_empty(), "one that is gone does nothing");
+    c.push_toast(UiToast {
+        action_cmd: "no_such_command".to_owned(),
+        ..UiToast::default()
+    });
+    press_last_toast(&mut c);
     let toast = c.toasts().last().unwrap();
     assert_eq!(
         (toast.title.as_str(), toast.detail.as_str()),

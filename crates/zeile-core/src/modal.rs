@@ -1333,6 +1333,12 @@ impl CommandId {
             .map(|(_, c, _)| c.clone())
     }
 
+    /// Other names of commands, each with the one it stands for.
+    #[must_use]
+    pub const fn aliases() -> &'static [(&'static str, &'static str)] {
+        ALIASES
+    }
+
     /// Every parameterless command, for the command palette.
     pub fn all() -> impl Iterator<Item = &'static Self> {
         COMMANDS.iter().map(|(_, c, _)| c)
@@ -1370,6 +1376,27 @@ impl CommandId {
                 | Self::OpenPluginManager
                 | Self::ChangeZeile
         )
+    }
+
+    /// Whether this throws away work that is saved nowhere, and asks nothing first.
+    #[must_use]
+    pub const fn can_lose_work(&self) -> bool {
+        matches!(self, Self::CloseBufferForce)
+    }
+
+    /// Whether this works on the text in front, so that it does something else once another
+    /// text is there.
+    #[must_use]
+    pub fn is_about_text(&self) -> bool {
+        self.category() == "Editing"
+            || matches!(
+                self,
+                Self::Save
+                    | Self::CloseBuffer
+                    | Self::CloseBufferForce
+                    | Self::FormatBuffer
+                    | Self::RenameSymbol
+            )
     }
 
     /// The command-palette group: `"Navigation"`, `"Editing"`, `"Search"`,
@@ -1930,6 +1957,9 @@ pub struct LayerKey {
     pub command: Option<CommandId>,
     /// What the owner calls the command, for hints.
     pub label: Option<String>,
+    /// The command itself needs a yes, even when the key did nothing before. True for one
+    /// that is sealed or can lose work.
+    pub asks: bool,
 }
 
 /// The keys one plugin or live session binds on top of everything below it.
@@ -1964,18 +1994,32 @@ impl KeyLayer {
                 })?;
                 (Some(command), label)
             };
+            let asks = command
+                .as_ref()
+                .is_some_and(|c| c.is_sealed() || c.can_lose_work());
             layer.keys.push(LayerKey {
                 mode,
                 keys,
                 command,
                 label,
+                asks,
             });
         }
         Ok(layer)
     }
+
+    /// The same layer, where commands that `asks` names need a yes as well.
+    #[must_use]
+    pub fn asking(mut self, asks: impl Fn(&CommandId) -> bool) -> Self {
+        for key in &mut self.keys {
+            key.asks |= key.command.as_ref().is_some_and(&asks);
+        }
+        self
+    }
 }
 
-/// A binding that a layer took away or gave another meaning.
+/// A binding that a layer took away or gave another meaning, or a key that did nothing and now
+/// runs a command that [asks](LayerKey::asks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Displaced {
     pub mode: Mode,
@@ -1984,13 +2028,28 @@ pub struct Displaced {
     /// The binding that no longer works. Longer or shorter than `key` when one hides the
     /// other.
     pub lost: String,
-    /// The command that key ran.
+    /// The command that key ran. Empty when it did nothing.
     pub was: String,
     /// The command `key` runs now, or `None` when it does nothing.
     pub now: Option<CommandId>,
 }
 
 impl Displaced {
+    /// Whether nothing is lost, and the question is only about what the key runs now.
+    #[must_use]
+    pub const fn is_new_key(&self) -> bool {
+        self.was.is_empty()
+    }
+
+    /// Whether a yes to `self` is one to `other` too. Who agreed to a command on a key that
+    /// did something also agreed to it on the free key.
+    #[must_use]
+    pub fn covers(&self, other: &Self) -> bool {
+        self == other
+            || other.is_new_key()
+                && (self.mode, &self.key, &self.now) == (other.mode, &other.key, &other.now)
+    }
+
     /// Whether the layer took this away with `keys` in `mode`.
     #[must_use]
     pub fn is_about(&self, mode: Mode, keys: &[KeyInput], preset: KeymapPreset) -> bool {
@@ -3326,9 +3385,11 @@ impl Keymap {
             keys,
             command,
             label,
+            asks,
         } in &layer.keys
         {
             let shown = self.preset.format_keys(keys);
+            let (known, mut same) = (lost.len(), false);
             let refuse = |message: String| KeymapError {
                 input: shown.clone(),
                 message,
@@ -3374,6 +3435,8 @@ impl Keymap {
                         was,
                         now: Some(command.clone()),
                     });
+                } else {
+                    same = true;
                 }
             }
             // Against what is beneath, so that no key of the layer hides what another takes.
@@ -3383,6 +3446,7 @@ impl Keymap {
                         return Err(always(&hidden, &c.name()));
                     }
                     KeyAction::Command(c) if Some(c) == command.as_ref() && hidden == *keys => {
+                        same = true;
                         continue;
                     }
                     KeyAction::Command(c) => c.name(),
@@ -3394,6 +3458,15 @@ impl Keymap {
                     key: shown.clone(),
                     lost: self.preset.format_keys(&hidden),
                     was,
+                    now: command.clone(),
+                });
+            }
+            if *asks && !same && lost.len() == known {
+                lost.push(Displaced {
+                    mode: *mode,
+                    key: shown.clone(),
+                    lost: shown.clone(),
+                    was: String::new(),
                     now: command.clone(),
                 });
             }

@@ -208,9 +208,18 @@ pub struct UiState {
     /// The chosen row of the popup a plugin drew this frame, and the one last scrolled to.
     pub(crate) popup_row: RefCell<Option<String>>,
     pub(crate) followed_popup_row: Option<String>,
+    /// The rows of plugins' popups that Zeile shows by their real name, now and in the frame
+    /// before.
+    pub(crate) named_rows: RefCell<[Vec<crate::popup::Named>; 2]>,
+    /// The row the person clicked in the palette of a plugin, whose page stays where it is.
+    pub(crate) popup_page: Option<crate::popup::Page>,
+    /// The notice of a plugin whose button the person clicked once.
+    pub(crate) chosen_toast: Option<u64>,
     /// The version of the host after which a poll last looked for that row.
     pub(crate) popup_look: u64,
     pub(crate) studio_ui: crate::agent_studio::StudioUi,
+    /// The Git Workbench has no room for the question before a discard.
+    pub(crate) git_crowded: Cell<bool>,
     pub(crate) surface_menu: Option<crate::surface::SurfaceMenu>,
     /// Inspect mode: the hover highlight and the keyboard's region cursor.
     pub(crate) guide: crate::shortcuts::Guide,
@@ -278,9 +287,13 @@ impl UiState {
             settings_source_open: false,
             panel_inputs: Default::default(),
             studio_ui: Default::default(),
+            git_crowded: Cell::new(false),
             surface_menu: None,
             popup_row: RefCell::default(),
             followed_popup_row: None,
+            named_rows: RefCell::default(),
+            popup_page: None,
+            chosen_toast: None,
             popup_look: 0,
             inspect: Default::default(),
             guide: Default::default(),
@@ -470,6 +483,16 @@ impl UiState {
         pos
     }
 
+    /// `e` drawn with [`Self::plain_theme`], on the plain canvas when a style may have changed
+    /// what lies under it.
+    pub(crate) fn on_plain_ground(&self, e: rune::El) -> rune::El {
+        if self.host.style().layers.is_empty() {
+            return e;
+        }
+        let ground = rune::el().shrink_by(0.0).fill(self.plain_theme().bg);
+        ground.child(e)
+    }
+
     /// The host's palette with every style layer applied.
     pub(crate) fn theme(&self) -> Rc<Theme> {
         let (palette, stack) = (self.host.theme(), self.host.style());
@@ -484,8 +507,8 @@ impl UiState {
         theme
     }
 
-    /// The host's palette alone. Permission, quit and live prompts draw with it, so nothing
-    /// that was restyled can hide or disguise them.
+    /// The host's palette alone. Every question that can lose work or allow something draws with
+    /// it, so nothing that was restyled can hide or disguise them.
     pub(crate) fn plain_theme(&self) -> Rc<Theme> {
         let palette = self.host.theme();
         let mut held = self.plain_theme.borrow_mut();

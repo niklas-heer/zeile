@@ -1225,8 +1225,13 @@ impl Controller {
         let held = self.extensions.layers.held().get(name);
         for lost in held.into_iter().flatten() {
             let what = keys::spoken_loss(lost);
+            let why = if lost.is_new_key() {
+                "the person decides about this command"
+            } else {
+                "something else has the key"
+            };
             advice.push(warning(format!(
-                "Off until the person allows it, because something else has the key: {what}."
+                "Off until the person allows it, because {why}: {what}."
             )));
         }
         let live = self

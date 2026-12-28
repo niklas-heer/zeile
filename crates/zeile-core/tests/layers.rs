@@ -99,6 +99,7 @@ fn keys_that_run_sealed_commands_cannot_be_taken_in_any_home() {
                             keys: take.clone(),
                             command: Some(CommandId::MoveDown),
                             label: None,
+                            asks: false,
                         }],
                     };
                     assert!(
@@ -331,4 +332,19 @@ fn a_paused_step_never_takes_back_what_happened_meanwhile() {
     ws.end_step(step);
     ws.execute_command(CommandId::Undo);
     assert_eq!(text(&ws), "aone");
+}
+
+#[test]
+fn a_free_key_says_so_when_its_command_needs_a_yes() {
+    let nothing = |key: &str| Ok(vec![(key.to_owned(), String::new())]);
+    let mut km = Keymap::helix();
+    for command in ["undo", "close_buffer_force", "quit", "insert_text:x"] {
+        let lost = put(&mut km.clone(), &[("C-y", command)]);
+        assert_eq!(lost, nothing("C-y"), "{command}");
+    }
+    // Once, and by what it takes away when it takes something.
+    let lost = put(&mut km.clone(), &[("d", "close_buffer_force")]);
+    assert_eq!(lost.unwrap().len(), 1);
+    assert_eq!(put(&mut km.clone(), &[("C-y", "move_down")]), Ok(vec![]));
+    assert_eq!(put(&mut km, &[("C-y", "close_buffer")]), Ok(vec![]));
 }

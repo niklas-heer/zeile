@@ -50,6 +50,8 @@ pub(crate) struct SurfaceMenu {
     /// Window point of the click.
     pub x: f32,
     pub y: f32,
+    /// The row of a plugin's menu that the person clicked, which then shows its real name.
+    pub chosen: Option<usize>,
 }
 
 /// The items of `slot`, first `max` distinct ones (by plugin and node id, and line for
@@ -545,6 +547,7 @@ pub(crate) fn open_menu(s: &mut UiState, pane: PaneId, p: PointerPress) {
         pane,
         x: p.x,
         y: p.y,
+        chosen: None,
     });
 }
 
@@ -561,6 +564,7 @@ pub(crate) fn keyboard_menu(s: &mut UiState, tx: &mut Tx) -> bool {
         pane,
         x: 42.,
         y: 100.,
+        chosen: None,
     });
     tx.focus("surface-context-menu", true);
     true
@@ -576,6 +580,19 @@ pub(crate) fn pick_menu(s: &mut UiState, i: usize) {
     {
         run(s);
     }
+}
+
+/// What row `i` of the context menu really is: whose, and what its owner calls it. `None` for
+/// a row that does nothing.
+pub(crate) fn menu_name(s: &UiState, i: usize) -> Option<String> {
+    let items = slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT);
+    let item = items.get(i).filter(|item| item.node.action.is_some())?;
+    let plain = |text: &str| crate::live::plain(text, 80);
+    Some(format!(
+        "{}: {}",
+        plain(&item.plugin),
+        plain(&item.node.text)
+    ))
 }
 
 /// Width and height of a menu with `rows` rows, as styled.
@@ -642,15 +659,28 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
         .shadow(12.0, 30.0, t.shadow)
         .on_background_press(|_: &mut UiState| {})
         .dress(t.part(Part::ContextMenu));
+    let mut name = None;
     card = if let Some(doc) = &doc {
         // How tall the plugin's rows are is known after layout only, so the menu hangs from
-        // the pointer on the side with room and scrolls there.
+        // the pointer on the side with room and scrolls there. The real name of a row has its
+        // place on the other side.
         let (below, above) = (window.1 - menu.y - 6.0, menu.y - 6.0);
+        let shown = |y: f32| {
+            let index = menu.chosen?;
+            let real = menu_name(s, index)?;
+            let w = 320.0_f32.min(window.0 - 12.0);
+            let x = menu.x.min(window.0 - w - 6.0).max(6.0);
+            let line = crate::popup::real_name(s, "context_menu", index, index as u64, real);
+            Some(line.w(w).absolute(x, y))
+        };
         let (card, room) = if size.1 <= below || below >= above {
-            (card.absolute(x, menu.y), below)
+            let y = menu.y.max(crate::popup::NAME_H + 10.0);
+            name = shown(y - crate::popup::NAME_H - 4.0);
+            (card.absolute(x, y), window.1 - y - 6.0)
         } else {
-            let bottom = Some(window.1 - menu.y);
-            (card.pin(Some(x), None, None, bottom), above)
+            let y = menu.y.min(window.1 - crate::popup::NAME_H - 10.0);
+            name = shown(y + 4.0);
+            (card.pin(Some(x), None, None, Some(window.1 - y)), y - 6.0)
         };
         card.child(document(
             s,
@@ -726,7 +756,8 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
                 motion::quick(card),
                 t.part(Part::ContextMenu),
                 motion::QUICK,
-            )),
+            ))
+            .children(name),
     )
 }
 

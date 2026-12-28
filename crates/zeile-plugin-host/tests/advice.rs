@@ -16,7 +16,7 @@ use zeile_plugin_host::{
     ReloadCommit, ReloadOutcome, diff_plugin_capabilities, eval_live, prepare,
 };
 use zeile_protocol::live::{LiveHealth, LiveScope};
-use zeile_protocol::{Action, CapabilityKind, CapabilitySummary, PluginEvent, key_reach};
+use zeile_protocol::{Action, CapabilityKind, CapabilitySummary, PluginEvent};
 
 const ADVICE_SRC: &str = r#"
 import editor
@@ -450,7 +450,10 @@ pub pure fn extensions() -> editor.Extensions {{
     let ReloadOutcome::PendingApproval(added) = sup.reload_plugin("p").unwrap() else {
         panic!("expected PendingApproval after adding a key");
     };
-    assert_eq!(added.externs, BTreeSet::from([key_reach("insert:C-j")]));
+    assert_eq!(
+        added.externs,
+        BTreeSet::from(["keys:insert:C-j => move_down".to_owned()])
+    );
     assert!(added.has(CapabilityKind::BindKeys));
     let req = sup.pending_approval("p").unwrap();
     sup.approve_pending_checked("p", &req.source_hash, &req.added_capabilities)
@@ -465,12 +468,21 @@ pub pure fn extensions() -> editor.Extensions {{
     let ReloadOutcome::PendingApproval(added) = sup.reload_plugin("p").unwrap() else {
         panic!("expected PendingApproval after adding second key");
     };
-    assert_eq!(added.externs, BTreeSet::from([key_reach("g x")]));
+    assert_eq!(
+        added.externs,
+        BTreeSet::from(["keys:g x => undo".to_owned()])
+    );
 
     // Capability diff (ReachSnapshot) also reports declared reaches.
     let diff = diff_plugin_capabilities(&one_key, &two_keys).unwrap();
-    assert_eq!(diff.added_externs, [key_reach("g x")]);
+    assert_eq!(diff.added_externs, ["keys:g x => undo".to_owned()]);
     assert!(diff.needs_approval() && diff.widens);
+
+    // A key that runs another command of Zeile than the person agreed to asks again.
+    let closes = two_keys.replace(r#""g x": "undo""#, r#""g x": "close_buffer_force""#);
+    let diff = diff_plugin_capabilities(&two_keys, &closes).unwrap();
+    assert_eq!(diff.added_externs, ["keys:g x => close_buffer_force"]);
+    assert!(diff.needs_approval());
 
     // Lockfile round-trips declared reaches cleanly.
     let saved = sup.lockfile().to_json();
@@ -479,7 +491,7 @@ pub pure fn extensions() -> editor.Extensions {{
         reloaded.check(
             "p",
             "any",
-            &CapabilitySummary::from_reaches(["editor.set_status", "keys:insert:C-j"])
+            &CapabilitySummary::from_reaches(["editor.set_status", "keys:insert:C-j => move_down"])
         ),
         ApprovalStatus::Approved
     );
@@ -532,12 +544,12 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
     assert!(matches!(module.health, LiveHealth::NeedsApproval { .. }));
     assert_eq!(
         sup.pending_approval("live_k").unwrap().added_capabilities,
-        BTreeSet::from([key_reach("g x")])
+        BTreeSet::from(["keys:g x".to_owned()])
     );
 
     // With `keys:g x` marked free, no prompt is shown, yet capabilities still record it.
     let mut sup = supervisor();
-    sup.set_live_free_keys(BTreeSet::from([key_reach("g x")]));
+    sup.set_live_free_keys(BTreeSet::from(["keys:g x".to_owned()]));
     let job = sup
         .live_job(
             "s",
@@ -559,9 +571,9 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
     let plugin = sup.plugin("live_k").unwrap();
     assert!(plugin.is_runnable());
     assert!(!plugin.is_held());
-    assert!(plugin.capabilities.reaches(&key_reach("g x")));
+    assert!(plugin.capabilities.reaches("keys:g x"));
     assert!(plugin.capabilities.has(CapabilityKind::BindKeys));
-    assert!(plugin.live().unwrap().knows.contains(&key_reach("g x")));
+    assert!(plugin.live().unwrap().knows.contains("keys:g x"));
 
     // `declared_actions` knows the command named by `keys`, so `send_live` accepts it.
     sup.send_live("s", "k", Action::new("hi"), &snap).unwrap();
@@ -581,16 +593,19 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
             snap.clone(),
         )
         .unwrap()
-        .with_free_keys(BTreeSet::from([key_reach("g x")]));
+        .with_free_keys(BTreeSet::from(["keys:g x".to_owned()]));
     let prepared = prepare(job).unwrap();
     assert!(prepared.needs_approval());
     let LiveCommit::Done(_) = sup.commit_live(prepared, None, String::new()).unwrap() else {
         panic!("expected Done");
     };
     let req = sup.pending_approval("live_m").unwrap();
-    assert_eq!(req.added_capabilities, BTreeSet::from([key_reach("j")]));
-    assert!(req.capabilities.reaches(&key_reach("g x")));
-    assert!(req.capabilities.reaches(&key_reach("j")));
+    assert_eq!(
+        req.added_capabilities,
+        BTreeSet::from(["keys:j => move_down".to_owned()])
+    );
+    assert!(req.capabilities.reaches("keys:g x"));
+    assert!(req.capabilities.reaches("keys:j => move_down"));
     // Non-command built-in target `move_down` is not a plugin action; `send_live` rejects it.
     let start_job = sup
         .approve_pending_job(
@@ -612,11 +627,13 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
     assert!(sup.send_live("s", "m", Action::new("hi"), &snap).is_ok());
 
     // LiveScope::review_with_free_keys leaves out free keys but keeps non-key reaches.
-    let caps =
-        CapabilitySummary::from_reaches([key_reach("g x"), "advice:before:delete_line".into()]);
+    let caps = CapabilitySummary::from_reaches([
+        "keys:g x".to_owned(),
+        "advice:before:delete_line".into(),
+    ]);
     let review = LiveScope::Interface.review_with_free_keys(
         &caps,
-        &BTreeSet::from([key_reach("g x"), "advice:before:delete_line".into()]),
+        &BTreeSet::from(["keys:g x".to_owned(), "advice:before:delete_line".into()]),
     );
     assert!(!review.ask.contains(&CapabilityKind::BindKeys));
     assert!(review.ask.contains(&CapabilityKind::AdviseCommands));
@@ -645,7 +662,7 @@ fn authoring_reports_declared_capabilities_and_unknown_or_sealed_advice() {
 
     // PreviewSession also includes declared reaches in its capabilities.
     let preview = PreviewSession::start(ADVICE_SRC).unwrap();
-    assert!(preview.capabilities().reaches(&key_reach("g a")));
+    assert!(preview.capabilities().reaches("keys:g a"));
     assert!(preview.capabilities().reaches("advice:instead:delete_line"));
 
     // Unknown command target is an error.

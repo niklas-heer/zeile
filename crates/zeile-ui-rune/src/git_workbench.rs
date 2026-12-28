@@ -521,7 +521,13 @@ pub(crate) fn git_workbench(s: &UiState, t: &Theme, g: &GitWorkbenchView, window
     if let Some(c) = &g.composer {
         root = root.child(composer_modal(t, c));
     } else if let Some(p) = &g.prompt {
-        root = root.child(prompt_modal(t, p));
+        if !is_discard(p) {
+            root = root.child(prompt_modal(t, p));
+        } else if !s.git_crowded.get() {
+            let t = &s.plain_theme();
+            let card = discard_card(t, p, DISCARD_W);
+            root = root.child(discard_scrim(t).pt(120.0).child(card));
+        }
     } else if let Some(c) = &g.create_review {
         root = root.child(create_review_modal(t, g, c));
     } else if let Some(c) = &g.submit_review {
@@ -1808,6 +1814,8 @@ fn stash_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, st: &GitSta
             .truncate(),
     );
     if hovered(s, g, i) {
+        // A dropped stash is gone, so no style makes this look like another button.
+        let plain = &s.plain_theme();
         r = r
             .child(small_button(
                 t,
@@ -1825,14 +1833,14 @@ fn stash_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, st: &GitSta
                 ButtonTone::Quiet,
                 git(GitWorkbenchCmd::StashPop(index)),
             ))
-            .child(icon_button(
-                t,
+            .child(s.on_plain_ground(icon_button(
+                plain,
                 format!("git-stash-drop-{i}"),
                 "trash",
                 "Drop stash",
-                t.error,
+                plain.error,
                 git(GitWorkbenchCmd::StashDrop(index)),
-            ));
+            )));
     }
     r
 }
@@ -4398,120 +4406,163 @@ pub(crate) fn toggle_switch(t: &Theme, on: bool) -> El {
     })
 }
 
-fn prompt_modal(t: &Theme, p: &GitPromptState) -> El {
-    let card = match &p.kind {
-        GitPromptKind::ConfirmDiscard { label, is_hunk } => {
-            let what = if *is_hunk {
-                format!("Discard this hunk of {label}?")
-            } else {
-                format!("Discard all changes to {label}?")
-            };
-            frosted_card(t, "git-prompt", 500.0)
-                .padding(18.0)
-                .gap(10.0)
-                .border(1.0, t.error.alpha(0.55))
-                .child(
-                    row()
-                        .gap(9.0)
-                        .center_y()
-                        .child(icons::glyph("undo", 16.0, t.error))
-                        .child(
-                            text(what)
-                                .key("git-prompt-title")
-                                .font(TextStyle::new(14.5, 700.0))
-                                .color(t.text)
-                                .min_w(0.0)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    text("The working tree copy is lost. This cannot be undone.")
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(t.muted)
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .pt(4.0)
-                        .gap(10.0)
-                        .justify_end()
-                        .child(small_button(
-                            t,
-                            "git-prompt-cancel".to_owned(),
-                            "Keep",
-                            Some("n"),
-                            ButtonTone::Quiet,
-                            git(GitWorkbenchCmd::PromptCancel),
-                        ))
-                        .child(small_button(
-                            t,
-                            "git-prompt-confirm".to_owned(),
-                            "Discard",
-                            Some("y"),
-                            ButtonTone::Danger,
-                            git(GitWorkbenchCmd::ConfirmDiscard),
-                        )),
-                )
+/// The least room the question before a discard takes.
+const DISCARD_ROOM: (f32, f32) = (524.0, 380.0);
+const DISCARD_W: f32 = 500.0;
+
+/// Whether the question before a discard has room in the workbench, as `room` says.
+pub(crate) fn question_fits(room: Option<[f32; 4]>, window: (f32, f32)) -> bool {
+    room.is_none_or(|[_, y, w, h]| {
+        w >= DISCARD_ROOM.0 && h >= DISCARD_ROOM.1 && y + h <= window.1 + 0.5
+    })
+}
+
+/// The question before a discard over the whole window, when the workbench has no room for it.
+pub(crate) fn discard_question(s: &UiState, window: (f32, f32)) -> Option<El> {
+    let prompt = s.host.git_workbench()?.prompt.as_ref();
+    let p = prompt.filter(|p| s.git_crowded.get() && is_discard(p))?;
+    let t = &s.plain_theme();
+    let card = discard_card(t, p, (window.0 - 24.0).min(DISCARD_W))
+        .max_h((window.1 - 24.0).max(0.0))
+        .mt(12.0);
+    Some(discard_scrim(t).child(card))
+}
+
+const fn is_discard(p: &GitPromptState) -> bool {
+    matches!(p.kind, GitPromptKind::ConfirmDiscard { .. })
+}
+
+fn discard_scrim(t: &Theme) -> El {
+    let cancel = Some(git(GitWorkbenchCmd::PromptCancel));
+    modal_scrim(t, "git-prompt-scrim", cancel)
+}
+
+/// Asks before changes are lost. `t` is the plain theme, so no style hides the choices.
+fn discard_card(t: &Theme, p: &GitPromptState, width: f32) -> El {
+    let what = match &p.kind {
+        GitPromptKind::ConfirmDiscard {
+            label,
+            is_hunk: true,
+        } => format!("Discard this hunk of {label}?"),
+        GitPromptKind::ConfirmDiscard { label, .. } => {
+            format!("Discard all changes to {label}?")
         }
-        kind => {
-            let (icon, title, placeholder, action) = match kind {
-                GitPromptKind::NewBranch => (
-                    "git-branch",
-                    "New branch",
-                    "feature/name",
-                    "Create & check out",
-                ),
-                _ => ("archive", "Stash changes", "Message (optional)", "Stash"),
-            };
-            frosted_card(t, "git-prompt", 500.0)
-                .padding(18.0)
-                .gap(10.0)
-                .child(
-                    row()
-                        .gap(9.0)
-                        .center_y()
-                        .child(icons::glyph(icon, 15.0, t.accent))
-                        .child(
-                            text(title)
-                                .key("git-prompt-title")
-                                .font(TextStyle::new(14.5, 700.0))
-                                .color(t.text),
-                        ),
-                )
-                .child(line_field(
-                    t,
-                    "git-prompt-input",
-                    &p.input,
-                    placeholder,
-                    true,
-                    None,
-                ))
-                .child(
-                    row()
-                        .w_full()
-                        .pt(4.0)
-                        .gap(10.0)
-                        .justify_end()
-                        .child(small_button(
-                            t,
-                            "git-prompt-cancel".to_owned(),
-                            "Cancel",
-                            Some("esc"),
-                            ButtonTone::Quiet,
-                            git(GitWorkbenchCmd::PromptCancel),
-                        ))
-                        .child(small_button(
-                            t,
-                            "git-prompt-confirm".to_owned(),
-                            action,
-                            Some("⏎"),
-                            ButtonTone::Accent,
-                            git(GitWorkbenchCmd::PromptSubmit),
-                        )),
-                )
-        }
+        _ => String::new(),
     };
+    let narrow = width < DISCARD_W;
+    let title = text(what)
+        .key("git-prompt-title")
+        .font(TextStyle::new(14.5, 700.0))
+        .color(t.text)
+        .min_w(0.0)
+        .wrap();
+    let title = if narrow {
+        title.w(0.0).grow(1.0)
+    } else {
+        title
+    };
+    let title = row()
+        .gap(9.0)
+        .center_y()
+        .child(icons::glyph("undo", 16.0, t.error))
+        .child(title);
+    let words = text("The working tree copy is lost. This cannot be undone.")
+        .font(TextStyle::new(12.0, 400.0))
+        .color(t.muted)
+        .wrap();
+    let card = frosted_card(t, "git-prompt", width)
+        .padding(18.0)
+        .gap(10.0)
+        .border(1.0, t.error.alpha(0.55));
+    let card = if narrow {
+        let body = col().w_full().min_w(0.0).min_h(0.0).shrink_by(1.0);
+        let body = body.gap(10.0).scroll(ScrollSpec::default());
+        card.child(body.child(title.w_full().min_w(0.0)).child(words))
+    } else {
+        card.child(title).child(words)
+    };
+    card.child(
+        row()
+            .w_full()
+            .shrink_by(0.0)
+            .pt(4.0)
+            .gap(10.0)
+            .justify_end()
+            .child(small_button(
+                t,
+                "git-prompt-cancel".to_owned(),
+                "Keep",
+                Some("n"),
+                ButtonTone::Quiet,
+                git(GitWorkbenchCmd::PromptCancel),
+            ))
+            .child(small_button(
+                t,
+                "git-prompt-confirm".to_owned(),
+                "Discard",
+                Some("y"),
+                ButtonTone::Danger,
+                git(GitWorkbenchCmd::ConfirmDiscard),
+            )),
+    )
+}
+
+fn prompt_modal(t: &Theme, p: &GitPromptState) -> El {
+    let (icon, title, placeholder, action) = match p.kind {
+        GitPromptKind::NewBranch => (
+            "git-branch",
+            "New branch",
+            "feature/name",
+            "Create & check out",
+        ),
+        _ => ("archive", "Stash changes", "Message (optional)", "Stash"),
+    };
+    let card = frosted_card(t, "git-prompt", 500.0)
+        .padding(18.0)
+        .gap(10.0)
+        .child(
+            row()
+                .gap(9.0)
+                .center_y()
+                .child(icons::glyph(icon, 15.0, t.accent))
+                .child(
+                    text(title)
+                        .key("git-prompt-title")
+                        .font(TextStyle::new(14.5, 700.0))
+                        .color(t.text),
+                ),
+        )
+        .child(line_field(
+            t,
+            "git-prompt-input",
+            &p.input,
+            placeholder,
+            true,
+            None,
+        ))
+        .child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .gap(10.0)
+                .justify_end()
+                .child(small_button(
+                    t,
+                    "git-prompt-cancel".to_owned(),
+                    "Cancel",
+                    Some("esc"),
+                    ButtonTone::Quiet,
+                    git(GitWorkbenchCmd::PromptCancel),
+                ))
+                .child(small_button(
+                    t,
+                    "git-prompt-confirm".to_owned(),
+                    action,
+                    Some("⏎"),
+                    ButtonTone::Accent,
+                    git(GitWorkbenchCmd::PromptSubmit),
+                )),
+        );
     modal_scrim(
         t,
         "git-prompt-scrim",

@@ -118,6 +118,13 @@ pub struct PopupData {
 record_codec!(PopupData, type_names::POPUP_DATA, [0 => surface, 1 => title, 2 => query, 3 => text, 4 => items, 5 => selected, 6 => first, 7 => total]);
 
 const KEYS: &str = "keys:";
+/// Between a key and a command that is not the plugin's own.
+const RUNS: &str = " => ";
+/// Commands that throw work away without a question, by every name they have. The plugin host
+/// checks the list against the commands of Zeile.
+pub const LOSING_COMMANDS: [&str; 2] = ["close_buffer_force", "buffer_close_force"];
+/// What a permission question adds to the name of one.
+pub const LOSES_WORK: &str = ", which throws unsaved changes away";
 const ADVICE: &str = "advice:";
 const POPUP: &str = "popup:";
 
@@ -163,11 +170,17 @@ pub(crate) fn declared_capability(name: &str) -> Option<&'static ExternCapabilit
 /// calls.
 #[must_use]
 pub fn describe_declared(name: &str) -> Option<String> {
-    if let Some(keys) = name.strip_prefix(KEYS) {
-        let (mode, keys) = split_layer_key(keys);
-        return Some(match mode {
-            Some(mode) => format!("change what `{keys}` does in {mode} mode"),
-            None => format!("change what `{keys}` does"),
+    if let Some(key) = reach_key(name) {
+        let (mode, keys) = split_layer_key(key);
+        let mode = mode.map(|mode| format!(" in {mode} mode"));
+        let mode = mode.unwrap_or_default();
+        return Some(match name.split_once(RUNS) {
+            Some((_, command)) => {
+                let loses = LOSING_COMMANDS.contains(&command);
+                let loses = if loses { LOSES_WORK } else { "" };
+                format!("run `{command}` with `{keys}`{mode}{loses}")
+            }
+            None => format!("change what `{keys}` does{mode}"),
         });
     }
     if let Some(advice) = name.strip_prefix(ADVICE) {
@@ -189,10 +202,11 @@ pub fn popup_reach(surface: &str) -> Option<String> {
         .then(|| format!("{POPUP}{surface}"))
 }
 
-/// The reach that stands for binding `key` of a layer.
+/// The key of a reach that stands for a binding, such as `insert:C-j`.
 #[must_use]
-pub fn key_reach(key: &str) -> String {
-    format!("{KEYS}{key}")
+pub fn reach_key(name: &str) -> Option<&str> {
+    let key = name.strip_prefix(KEYS)?;
+    Some(key.split_once(RUNS).map_or(key, |(key, _)| key))
 }
 
 /// `"insert:C-j"` as its mode and its keys. Without a known mode the binding counts in
@@ -211,12 +225,28 @@ impl Extensions {
     /// Keys and commands this plugin takes over, one string each. They join the reachable
     /// host calls in a [`crate::CapabilitySummary`].
     pub fn declared_reaches(&self) -> impl Iterator<Item = String> {
-        let keys = self.keys.keys().map(|key| key_reach(key));
+        let keys = self
+            .keys
+            .iter()
+            .map(|(key, value)| self.key_reach(key, value));
         let advice = self
             .advice
             .iter()
             .map(|a| format!("{ADVICE}{}:{}", a.kind.word(), a.command));
         keys.chain(advice)
+    }
+
+    /// The reach that stands for binding `key` to `value`: `keys:g x`, or
+    /// `keys:g x => delete_line` for a command that is not the plugin's own. The command is
+    /// part of it, so the question names it and another one is a new question.
+    #[must_use]
+    pub fn key_reach(&self, key: &str, value: &str) -> String {
+        let command = value.trim();
+        if self.commands.contains_key(value) || command == "no_op" {
+            format!("{KEYS}{key}")
+        } else {
+            format!("{KEYS}{key}{RUNS}{command}")
+        }
     }
 
     pub(crate) fn validate_overrides(&self) -> Result<(), String> {
@@ -294,7 +324,7 @@ mod tests {
         assert!(before.has(CapabilityKind::BindKeys) && before.has(CapabilityKind::AdviseCommands));
         let words = before.describe().join("\n");
         assert!(
-            words.contains("change what `C-j` does in insert mode"),
+            words.contains("run `move_down` with `C-j` in insert mode"),
             "{words}"
         );
         assert!(
@@ -304,8 +334,26 @@ mod tests {
 
         plugin.keys.insert("g x".to_owned(), "undo".to_owned());
         let after = CapabilitySummary::from_reaches(plugin.declared_reaches());
-        assert_eq!(after.added_since(&before), ["keys:g x".to_owned()].into());
+        let undo = "keys:g x => undo".to_owned();
+        assert_eq!(after.added_since(&before), [undo.clone()].into());
         assert_eq!(before.added_since(&after), [].into());
+
+        // The person agreed to a command, not to a key with any command.
+        let close = "close_buffer_force".to_owned();
+        plugin.keys.insert("g x".to_owned(), close);
+        let other = CapabilitySummary::from_reaches(plugin.declared_reaches());
+        assert_eq!(other.added_since(&after).len(), 1);
+        let words = other.describe().join("\n");
+        let says = "run `close_buffer_force` with `g x`, which throws unsaved changes away";
+        assert!(words.contains(says), "{words}");
+
+        // What its own commands do is in the other permissions.
+        plugin.commands.insert("mark".into(), "Mark it".into());
+        plugin.keys.insert("g x".to_owned(), "mark".to_owned());
+        let own: Vec<_> = plugin.declared_reaches().collect();
+        assert!(own.contains(&"keys:g x".to_owned()), "{own:?}");
+        assert_eq!(reach_key(&undo), Some("g x"));
+        assert_eq!(reach_key("keys:insert:C-j"), Some("insert:C-j"));
     }
 
     #[test]

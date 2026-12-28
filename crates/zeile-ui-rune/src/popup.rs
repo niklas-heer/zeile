@@ -4,7 +4,9 @@
 //! helpers here only read them. A plugin's popup is a document inside the native card: the
 //! card, its place, the keyboard and the text field stay with the editor.
 
+use std::ops::Range;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use rune::tok::TextStyle;
 use rune::{Color, El, ScrollSpec, Span, Spring, Tx, col, el, row, text};
@@ -15,7 +17,7 @@ use zeile_protocol::{
 };
 
 use crate::chrome::{keycap, keycaps};
-use crate::host::{PickerRow, UiCommand};
+use crate::host::{PickerOverlay, PickerRow, UiCommand, UiOverlay};
 use crate::motion;
 use crate::parts::{LetterTag, PartTag};
 use crate::state::UiState;
@@ -455,7 +457,150 @@ pub(crate) fn follow_row(s: &mut UiState, tx: &mut Tx) {
     }
 }
 
-/// Does what a click on the native row does. The document only says which row it was.
+/// How long a real name has to stand there before a click counts. The second half of a
+/// double click comes sooner.
+const READ: Duration = Duration::from_millis(500);
+
+/// A row of a plugin's popup that Zeile shows by its real name.
+pub(crate) struct Named {
+    surface: &'static str,
+    row: u64,
+    name: String,
+    since: Instant,
+}
+
+/// The page of a palette that stays while the row clicked on it is chosen, so that the next
+/// click hits the same row.
+pub(crate) struct Page {
+    first: usize,
+    chosen: usize,
+    query: String,
+}
+
+/// Names shown before this frame count only if it shows them again.
+pub(crate) fn begin_frame(s: &UiState) {
+    let mut named = s.named_rows.borrow_mut();
+    named.swap(0, 1);
+    named[0].clear();
+}
+
+/// Zeile shows in this frame that `row` of a plugin's popup is really `name`.
+fn show_name(s: &UiState, surface: &'static str, row: u64, name: String) {
+    let mut named = s.named_rows.borrow_mut();
+    let before = named[1]
+        .iter()
+        .find(|n| (n.surface, n.row, &n.name) == (surface, row, &name));
+    let since = before.map_or_else(Instant::now, |n| n.since);
+    named[0].push(Named {
+        surface,
+        row,
+        name,
+        since,
+    });
+}
+
+/// Whether a click may run `row`, because its real `name` stood there long enough to be read.
+/// What a plugin writes on a row may be anything.
+fn was_named(s: &UiState, surface: &str, row: u64, name: &str) -> bool {
+    s.named_rows.borrow()[0].iter().any(|n| {
+        (n.surface, n.row, n.name.as_str()) == (surface, row, name) && n.since.elapsed() >= READ
+    })
+}
+
+/// The first row of the palette's page, while a click keeps it in place.
+pub(crate) fn held_page(s: &UiState, p: &PickerOverlay, visible: usize) -> Option<Range<usize>> {
+    let page = s.popup_page.as_ref()?;
+    let same = page.chosen == p.selected && page.query == p.query;
+    let rows = page.first..(page.first + visible).min(p.rows.len());
+    (same && rows.contains(&p.selected)).then_some(rows)
+}
+
+fn pick_command(s: &mut UiState, first: usize, index: usize) {
+    let Some(UiOverlay::Picker(p)) = s.host.overlay() else {
+        return;
+    };
+    let Some(row) = p.rows.get(index) else {
+        return;
+    };
+    if p.selected != index {
+        s.popup_page = Some(Page {
+            first,
+            chosen: index,
+            query: p.query.clone(),
+        });
+        s.host.command(UiCommand::OverlaySelect(index));
+    } else if was_named(s, "command_palette", index as u64, &row.label) {
+        s.host.command(UiCommand::OverlayPick(index));
+    }
+}
+
+fn pick_in_menu(s: &mut UiState, index: usize) {
+    let Some(name) = crate::surface::menu_name(s, index) else {
+        return;
+    };
+    if was_named(s, "context_menu", index as u64, &name) {
+        crate::surface::pick_menu(s, index);
+    } else if let Some(menu) = &mut s.surface_menu {
+        menu.chosen = Some(index);
+    }
+}
+
+fn pick_toast(s: &mut UiState, index: usize) {
+    let Some(name) = crate::toast::action_name(s, index) else {
+        return;
+    };
+    let id = s.host.toast_button(index).id;
+    if was_named(s, "toasts", id, &name) {
+        s.host.command(UiCommand::ToastAction(id));
+    } else {
+        s.chosen_toast = Some(id);
+    }
+}
+
+/// The real `name` of row `row` of a plugin's popup, for a click that is about to run it. It
+/// stands outside of whatever the plugin draws, and a click on it does the same as another one
+/// on the row.
+pub(crate) fn real_name(
+    s: &UiState,
+    surface: &'static str,
+    index: usize,
+    row_id: u64,
+    name: String,
+) -> El {
+    let t = &s.plain_theme();
+    show_name(s, surface, row_id, name.clone());
+    let press = move |s: &mut UiState| match surface {
+        "context_menu" => pick_in_menu(s, index),
+        _ => pick_toast(s, index),
+    };
+    let line = row()
+        .key(format!("popup-real-name-{surface}-{index}"))
+        .w_full()
+        .h(NAME_H)
+        .px(10.0)
+        .gap(8.0)
+        .radius(7.0)
+        .center_y()
+        .fill(t.accent_soft)
+        .border(1.0, t.hairline_strong)
+        .label(name.clone())
+        .on_press(press)
+        .child(
+            text(name)
+                .font(TextStyle::new(12.0, 600.0))
+                .color(t.text)
+                .min_w(0.0)
+                .truncate(),
+        );
+    el().shrink_by(0.0).radius(7.0).fill(t.float).child(line)
+}
+
+/// How tall [`real_name`] is.
+pub(crate) const NAME_H: f32 = 28.0;
+
+/// Does what a click on the native row does. The document only says which row it was, and
+/// may have shown it as something else. So a row that runs a command first gets its real name
+/// from Zeile, and runs when it is clicked again. A completion only inserts text.
 fn act(s: &mut UiState, scope: String, action: Action) {
     let Some((first, surface)) = scope
         .strip_prefix(crate::panel::POPUP_SCOPE)
@@ -470,23 +615,14 @@ fn act(s: &mut UiState, scope: String, action: Action) {
         _ => return,
     };
     match (surface, picked) {
-        ("completion" | "command_palette", Some(i)) => {
-            s.host.command(UiCommand::OverlayPick(first + i));
-        }
+        ("completion", Some(i)) => s.host.command(UiCommand::OverlayPick(first + i)),
+        ("command_palette", Some(i)) => pick_command(s, first, first + i),
         ("completion" | "command_palette" | "hover" | "prompt", None) => {
             s.host.command(UiCommand::OverlayClose);
         }
-        ("context_menu", Some(i)) => crate::surface::pick_menu(s, i),
+        ("context_menu", Some(i)) => pick_in_menu(s, i),
         ("context_menu", None) => s.surface_menu = None,
-        ("toasts", Some(_)) => {
-            let toast = s.host.toasts().get(first);
-            if let Some(cmd) = toast
-                .map(|n| n.action_cmd.clone())
-                .filter(|c| !c.is_empty())
-            {
-                s.host.command(UiCommand::ToastAction(cmd));
-            }
-        }
+        ("toasts", Some(_)) => pick_toast(s, first),
         ("toasts", None) => s.host.command(UiCommand::DismissToast(first)),
         ("which_key" | "command_line", None) => {
             s.host.handle_key(KeyInput::new(LogicalKey::Escape));
@@ -497,9 +633,11 @@ fn act(s: &mut UiState, scope: String, action: Action) {
 }
 
 /// The real name and shortcut of the chosen command, above a palette a plugin draws. What
-/// Enter runs is never up to the plugin to say, so `t` has to be the theme without styles, and
-/// it stands outside the card, where no size of anything can move it.
-pub(crate) fn chosen_command(t: &Theme, index: usize, r: &PickerRow) -> El {
+/// Enter runs is never up to the plugin to say, so it has the theme without styles, and stands
+/// outside the card, where no size of anything can move it.
+pub(crate) fn chosen_command(s: &UiState, index: usize, r: &PickerRow) -> El {
+    let t = &s.plain_theme();
+    show_name(s, "command_palette", index as u64, r.label.clone());
     let line = row()
         .key(format!("picker-row-{index}"))
         .w_full()

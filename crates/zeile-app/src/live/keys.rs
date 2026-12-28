@@ -1,7 +1,8 @@
 //! Keys a session binds: a layer over everything else, gone when the session ends.
 //!
 //! A key that did nothing before works at once. One that takes something away waits until the
-//! person has seen which key it is and both commands. A request counts as a whole, so no
+//! person has seen which key it is and both commands. So does a free key for a command that is
+//! sealed, that can lose work, or that somebody else made. A request counts as a whole, so no
 //! question is ever about half of what the session meant.
 //!
 //! The person agrees to a loss, not to an owner of the key. When something beneath changes and
@@ -18,7 +19,7 @@ use zeile_core::{
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::live::{LiveAnswer, LiveError, LiveErrorCode, live_plugin_name};
 use zeile_protocol::overrides::{MAX_LAYER_KEY_BYTES, MAX_LAYER_KEYS};
-use zeile_protocol::{CapabilityKind, CapabilitySummary};
+use zeile_protocol::{CapabilityKind, CapabilitySummary, LOSES_WORK};
 use zeile_ui_rune::{CapabilityAsk, LIVE_KEYS, LiveChangeState, LivePulseTarget};
 
 use super::work::bare;
@@ -162,16 +163,19 @@ fn spoken_key(mode: Mode, key: &str) -> String {
 
 pub(super) fn spoken_loss(lost: &Displaced) -> String {
     let key = spoken_key(lost.mode, &lost.key);
+    let loses = lost.now.as_ref().is_some_and(CommandId::can_lose_work);
+    let loses = if loses { LOSES_WORK } else { "" };
     let now = lost.now.as_ref().map(CommandId::name);
     if lost.lost == lost.key {
         match now {
-            Some(now) => format!("{key} runs `{now}` instead of `{}`", lost.was),
+            Some(now) if lost.is_new_key() => format!("{key} runs `{now}`{loses}"),
+            Some(now) => format!("{key} runs `{now}` instead of `{}`{loses}", lost.was),
             None => format!("{key} does nothing instead of `{}`", lost.was),
         }
     } else {
         let now = now.unwrap_or_else(|| "nothing".into());
         format!(
-            "{key} runs `{now}`, and `{}` no longer runs `{}`",
+            "{key} runs `{now}`{loses}, and `{}` no longer runs `{}`",
             lost.lost, lost.was
         )
     }
@@ -277,7 +281,25 @@ impl Controller {
         let preset = self.ws.keymap().preset();
         let mut keymap = self.keymap_under(&self.key_layers_without(Some(session)), preset);
         let owner = self.live.sessions.client(session);
-        keymap.apply_layer(&KeyLayer::parse(&owner, keys, preset, live_binding)?)
+        let layer = KeyLayer::parse(&owner, keys, preset, live_binding)?;
+        keymap.apply_layer(&layer.asking(|command| self.is_foreign(session, command)))
+    }
+
+    /// Whether `command` is an action that neither `of`, a session or a plugin, nor a module
+    /// of the same session made. It has permissions of its own, which `of` may not have.
+    pub(crate) fn is_foreign(&self, of: &str, command: &CommandId) -> bool {
+        let CommandId::PluginCommand { plugin, .. } = command else {
+            return false;
+        };
+        let plugin = plugin_name(plugin);
+        let session = |name: &str| {
+            let live = self.plugins.plugin(name).and_then(|p| p.live());
+            live.map(|live| live.session.as_str())
+        };
+        // A key for something that is gone does nothing until it comes back.
+        plugin != of
+            && self.plugins.plugin(&plugin).is_some()
+            && session(&plugin).is_none_or(|its| its != session(of).unwrap_or(of))
     }
 
     /// The command a session means by `value`, written so that it means the same later.
@@ -457,14 +479,14 @@ impl Controller {
             };
             let lay = |km: &mut Keymap, keys| {
                 let layer = KeyLayer::parse(&own.client, keys, preset, live_binding)?;
-                km.apply_layer(&layer)
+                km.apply_layer(&layer.asking(|command| self.is_foreign(&session, command)))
             };
             let mut with = km.clone();
             let Ok(mut lost) = lay(&mut with, &own.keys) else {
                 // All of its keys are off, and the person learns why.
                 continue;
             };
-            lost.retain(|lost| !own.allowed.contains(lost));
+            lost.retain(|lost| !own.allowed.iter().any(|yes| yes.covers(lost)));
             if lost.is_empty() {
                 km = with;
                 continue;
@@ -547,7 +569,7 @@ impl Controller {
             wanted
                 .iter()
                 .any(|(mode, key)| *mode == lost.mode && *key == lost.key)
-                && own.is_some_and(|own| !own.allowed.contains(lost))
+                && own.is_some_and(|own| !own.allowed.iter().any(|yes| yes.covers(lost)))
         });
         lost
     }
@@ -562,9 +584,11 @@ impl Controller {
         let keys = self.live.keys.modules.get(name);
         keys.is_some_and(|keys| {
             keys.agreed.iter().any(|yes| {
-                (yes.mode, &yes.key, &yes.lost, &yes.was)
-                    == (lost.mode, &lost.key, &lost.lost, &lost.was)
-                    && (yes.now == lost.now || own(&yes.now) && own(&lost.now))
+                yes.covers(lost)
+                    || (yes.mode, &yes.key, &yes.lost, &yes.was)
+                        == (lost.mode, &lost.key, &lost.lost, &lost.was)
+                        && own(&yes.now)
+                        && own(&lost.now)
             })
         })
     }
@@ -1072,13 +1096,30 @@ impl Controller {
                 *written = command.name();
             }
         };
+        let preset = self.ws.keymap().preset();
         let follow_loss = |lost: &mut Displaced| {
             follow(&mut lost.was);
             lost.now.as_mut().map(rename);
         };
         for own in &mut self.live.sessions.list {
-            own.keys.values_mut().for_each(follow);
             own.allowed.iter_mut().for_each(follow_loss);
+            for (key, command) in &mut own.keys {
+                let was = command.clone();
+                follow(command);
+                // The person's yes to the plugin keeps the keys its session had for it.
+                if *command != was
+                    && let Ok((mode, keys)) = parse_binding(key, preset)
+                {
+                    let key = preset.format_keys(&keys);
+                    own.allowed.push(Displaced {
+                        mode,
+                        lost: key.clone(),
+                        key,
+                        was: String::new(),
+                        now: CommandId::from_name(command),
+                    });
+                }
+            }
         }
         for change in self.live.keys.changes.values_mut() {
             let all = change.wants.values_mut().chain(change.before.values_mut());

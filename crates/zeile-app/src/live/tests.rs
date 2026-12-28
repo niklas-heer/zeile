@@ -2159,7 +2159,8 @@ fn keep_says_what_it_leaves_out_and_offers_to_keep_the_look() {
     assert_ne!(w.c.config.config().layout.sidebar_width, 560);
     let told = w.c.toasts().last().unwrap().clone();
     assert_eq!(told.detail, "You kept tally, but not the sidebar width.");
-    w.c.toast_action(&told.action_cmd);
+    let last = w.c.toasts().len() - 1;
+    w.c.toast_action(w.c.button_of_toast(last).id);
     assert_eq!(w.c.config.config().layout.sidebar_width, 560);
     assert!(w.ui().changes.is_empty());
     assert_eq!(w.c.toasts().last().unwrap().title, "Kept the look");

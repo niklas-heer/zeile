@@ -231,7 +231,8 @@ fn picker(
         .width
         .map_or(if preview.is_some() { 1060.0 } else { 640.0 }, f32::from);
     let list_w = (card_w - edges - beside).max(120.0);
-    let rows = window_of(p.rows.len(), p.selected, VISIBLE_ROWS);
+    let rows = crate::popup::held_page(s, p, VISIBLE_ROWS)
+        .unwrap_or_else(|| window_of(p.rows.len(), p.selected, VISIBLE_ROWS));
     let doc = matches!(p.kind, PickerKind::Commands)
         .then(|| {
             drawn(s, "command_palette", || PopupData {
@@ -336,7 +337,7 @@ fn picker(
     // and not in it.
     let named = doc.is_some().then(|| p.rows.get(p.selected)).flatten();
     let named = named.map(|r| {
-        crate::popup::chosen_command(&s.plain_theme(), p.selected, r)
+        crate::popup::chosen_command(s, p.selected, r)
             .w(640.0_f32.min(window.0 - 24.0))
             .shrink_by(0.0)
     });
@@ -1056,7 +1057,10 @@ pub(crate) fn render_overlay(
         UiOverlay::ThemePicker(p) => theme_picker(t, p, cx.window_size().1),
         UiOverlay::KeymapPicker(p) => keymap_picker(t, p),
         UiOverlay::EnvironmentChooser(p) => environment_chooser(t, p, cx.window_size().0),
-        UiOverlay::EnvironmentImport(p) => environment_import(t, p, cx.window_size().0),
+        // It says what a file from somewhere else may do.
+        UiOverlay::EnvironmentImport(p) => {
+            environment_import(&s.plain_theme(), p, cx.window_size().0)
+        }
     }
 }
 

@@ -66,8 +66,8 @@ pub use host::{
     PalettePreview, PasteRequest, PickerKind, PickerOverlay, PickerRow, PreviewLine, PromptOverlay,
     QuitConfirm, RecentProject, SearchOverlay, SearchRow, SettingsCategoryTab, SettingsCmd,
     SettingsView, SidebarPanel, StartPage, StyleLayer, StyleOwner, StyleStack, SurfaceItem,
-    ThemeFilter, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay, UiWaker, ViewPrefs,
-    VmTelemetry,
+    ThemeFilter, ThemePickerOverlay, ThemeRow, ToastButton, UiCommand, UiOverlay, UiWaker,
+    ViewPrefs, VmTelemetry,
 };
 pub use icons::{icon_exists, icon_names};
 pub use keys::{key_inputs, mac_command_as_ctrl};
@@ -631,6 +631,7 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         s.host.command(cmd);
                         tx.focus("agent-composer-text", true);
                     }
+                    Some(UiCommand::Agent(AgentStudioCmd::Approve)) => agent_studio::approve(s, tx),
                     Some(cmd) => s.host.command(cmd),
                     // Unclaimed Ctrl or Super chords reach the editor, which runs only its
                     // global commands (the palette, pickers, quit) while the studio is open.
