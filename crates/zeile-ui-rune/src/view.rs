@@ -314,6 +314,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         question = crate::live::prompt(s, &s.plain_theme(), window);
     }
     root = root.children(crate::live::question(s, cx, question));
+    crate::consent::watch(s);
     s.panel_inputs.end_frame();
     crate::swell::end(s);
     root
@@ -637,12 +638,16 @@ fn conflict_banner(s: &UiState, c: &ConflictBanner, win_w: f32) -> El {
             .border(1.0, if primary { t.warning } else { t.border })
             .label(label.to_owned())
             .on_press(move |s: &mut UiState, tx: &mut Tx| {
-                if tx.focus_within("conflict-banner") {
-                    tx.blur();
-                }
-                s.host.command(UiCommand::ConflictDecision {
-                    reload_from_disk: reload,
-                });
+                let focused = tx.focus_within("conflict-banner");
+                let decide = move |s: &mut UiState, tx: &mut Tx| {
+                    if focused {
+                        tx.blur();
+                    }
+                    s.host.command(UiCommand::ConflictDecision {
+                        reload_from_disk: reload,
+                    });
+                };
+                crate::consent::click(s, tx, decide);
             })
             .child(
                 text(label)

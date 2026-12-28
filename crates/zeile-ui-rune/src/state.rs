@@ -214,6 +214,8 @@ pub struct UiState {
     pub(crate) followed_popup_row: Option<String>,
     /// What the person clicked once in a popup that a plugin draws.
     pub(crate) asked: Option<crate::asked::Asked>,
+    /// The question in front, and since when ([`crate::consent`]).
+    pub(crate) question: RefCell<Option<(crate::consent::Question, std::time::Instant)>>,
     /// A plugin draws the open palette in this frame, or the context menu.
     pub(crate) palette_drawn: Cell<bool>,
     pub(crate) menu_drawn: Cell<bool>,
@@ -297,6 +299,7 @@ impl UiState {
             popup_row: RefCell::default(),
             followed_popup_row: None,
             asked: None,
+            question: RefCell::default(),
             palette_drawn: Cell::new(false),
             menu_drawn: Cell::new(false),
             popup_page: None,

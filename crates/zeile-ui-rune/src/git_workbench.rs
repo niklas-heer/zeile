@@ -17,6 +17,7 @@ use zeile_core::{KeyInput, LogicalKey};
 use zeile_protocol::{Part, PartState};
 
 use crate::chrome::{keycap, keycaps};
+use crate::consent;
 use crate::host::{
     GitBranchView, GitCheckOutcome, GitCommitComposer, GitCreateReviewComposer, GitDiffHunkView,
     GitDiffLine, GitDiffLineKind, GitLogView, GitPromptKind, GitPromptState, GitReviewCheckView,
@@ -28,7 +29,6 @@ use crate::icons;
 use crate::metrics::CodeMetrics;
 use crate::motion;
 use crate::option_key::meta;
-use crate::sight::{self, Seen, Spot};
 use crate::state::UiState;
 use crate::style::{Look, Wear};
 use crate::theme::Theme;
@@ -287,27 +287,14 @@ fn composer_key(c: &GitCommitComposer, key: KeyInput) -> Option<UiCommand> {
     }
 }
 
-/// Runs what a key or a button of the workbench stands for. A yes to a discard only counts
-/// while the person sees what it is about.
+/// Runs what a key of the workbench stands for. A yes to a discard only counts while the
+/// person sees what it is about.
 pub(crate) fn run(s: &mut UiState, tx: &mut Tx, cmd: UiCommand) {
-    let prompt = |s: &UiState| s.host.git_workbench().and_then(|g| g.prompt.clone());
-    let Some(asked) = prompt(s).filter(|_| cmd == git(GitWorkbenchCmd::ConfirmDiscard)) else {
-        return s.host.command(cmd);
-    };
-    tx.read_layout(DISCARD, move |s: &mut UiState, rect, tx| {
-        let (w, h) = s.window.get();
-        let Some(rect) = rect.filter(|at| sight::within(*at, (w, h))) else {
-            return;
-        };
-        let card = Spot { rect, key: DISCARD };
-        sight::look(tx, &[card], move |s, seen, _| {
-            if seen == Seen::Clear && prompt(s).is_some_and(|now| now == asked) {
-                s.host.command(cmd);
-            }
-        });
-        // A window at rest looks as well.
-        tx.wake_after(std::time::Duration::ZERO);
-    });
+    if cmd == git(GitWorkbenchCmd::ConfirmDiscard) {
+        consent::yes(s, tx, move |s, _| s.host.command(cmd));
+    } else {
+        s.host.command(cmd);
+    }
 }
 
 /// Keys while a prompt is open: confirm or cancel, or type its input.
@@ -2826,7 +2813,14 @@ fn small_button(
         .press_scale(0.96)
         .wear(&look)
         .label(label)
-        .on_press(move |s: &mut UiState, tx: &mut Tx| run(s, tx, cmd.clone()))
+        .on_press(move |s: &mut UiState, tx: &mut Tx| {
+            let cmd = cmd.clone();
+            if cmd == git(GitWorkbenchCmd::ConfirmDiscard) {
+                consent::click(s, tx, move |s, _| s.host.command(cmd));
+            } else {
+                s.host.command(cmd);
+            }
+        })
         .child(
             text(label)
                 .font(look.font(TextStyle::new(11.5, 600.0)))
@@ -4462,8 +4456,6 @@ pub(crate) fn toggle_switch(t: &Theme, on: bool) -> El {
 /// The least room the question before a discard takes.
 const DISCARD_ROOM: (f32, f32) = (524.0, 380.0);
 const DISCARD_W: f32 = 500.0;
-/// The card of the question.
-const DISCARD: &str = "git-prompt";
 
 /// The question before a discard. It lies over the window and its notices, because Enter says
 /// yes to it. It hangs in the workbench, `room`, where that is large enough.
@@ -4531,7 +4523,7 @@ fn discard_card(t: &Theme, p: &GitPromptState, width: f32) -> El {
         .font(TextStyle::new(12.0, 400.0))
         .color(t.muted)
         .wrap();
-    let card = frosted_card(t, DISCARD, width)
+    let card = frosted_card(t, "git-prompt", width)
         .padding(18.0)
         .gap(10.0)
         .border(1.0, t.error.alpha(0.55));

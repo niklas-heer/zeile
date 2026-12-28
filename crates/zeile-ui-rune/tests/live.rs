@@ -679,6 +679,7 @@ fn a_permission_for_a_live_module_shows_its_question_and_no_letters() {
         let right = last.map(|e| e.rect[0] + e.rect[2]).next().unwrap();
         assert!(right <= hint[0] + hint[2] + 0.5, "the hint is whole");
         click(&mut rt, "capability-approve");
+        wait(&mut rt, 0.1);
         assert!(host(&rt).commands().iter().any(|c| matches!(
             c,
             UiCommand::CapabilityDecision { approve: true, plugin } if plugin == "live_timer"
@@ -966,9 +967,15 @@ fn the_person_picks_a_version_with_mouse_or_keyboard() {
             Some("Claude Code changed timer while you edited it")
         );
         click(&mut rt, key);
+        wait(&mut rt, 0.1);
+        assert!(answered(&rt).is_empty(), "nobody has read it yet");
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        click(&mut rt, key);
+        wait(&mut rt, 0.1);
         assert_eq!(answered(&rt), [reload]);
 
         let mut rt = runtime_at(connected(1), SIZE, show);
+        std::thread::sleep(std::time::Duration::from_millis(550));
         press(&mut rt, Key::Function(6));
         wait(&mut rt, 0.1);
         while focused(&rt).as_deref() != Some(key) {

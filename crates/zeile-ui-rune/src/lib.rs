@@ -12,6 +12,7 @@ mod asked;
 mod chrome;
 mod clipboard;
 mod compose;
+mod consent;
 mod dock;
 mod fit;
 mod git_workbench;
@@ -533,7 +534,16 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.blur();
         }
         for k in keys {
-            s.host.handle_key(k);
+            if consent::is_yes(s, k) {
+                consent::yes(s, tx, move |s, tx| {
+                    s.host.handle_key(k);
+                    if s.host.quit_requested() {
+                        tx.quit();
+                    }
+                });
+            } else {
+                s.host.handle_key(k);
+            }
         }
         if s.host.quit_requested() {
             tx.quit();

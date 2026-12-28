@@ -11,7 +11,8 @@ use zeile_ui_rune::{
     AgentApprovalView, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadState,
     ConflictBanner, EditorHost, GitPromptKind, GitPromptState, GitWorkbenchCmd, GitWorkbenchView,
     LaunchSpec, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveUi, PickerKind,
-    PickerOverlay, PickerRow, SimpleHost, StyleLayer, StyleOwner, UiCommand, UiOverlay, UiState,
+    PickerOverlay, PickerRow, QuitConfirm, SimpleHost, StyleLayer, StyleOwner, UiCommand,
+    UiOverlay, UiState,
 };
 
 const WINDOW: (f32, f32) = (1280.0, 800.0);
@@ -351,6 +352,76 @@ fn a_palette_that_fades_out_holds_a_discard_back() {
     }
 }
 
+fn long_enough() {
+    std::thread::sleep(std::time::Duration::from_millis(550));
+}
+
+/// A click that lets no animation end first, as `Runtime::click` does.
+fn press(rt: &mut Runtime<UiState>, key: &str) {
+    let [x, y, w, h] = el(rt, key).rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+}
+
+/// The second half of a double click on what closed lands on the button behind it.
+#[test]
+fn a_click_that_goes_through_what_closed_loses_nothing() {
+    let quit = || {
+        let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+        host.set_quit_confirm(Some(QuitConfirm {
+            dirty: 1,
+            live: Vec::new(),
+        }));
+        host
+    };
+    for button in ["conflict-reload", "git-prompt-confirm", "quit-discard"] {
+        let mut host = match button {
+            "conflict-reload" => conflict(None),
+            "quit-discard" => quit(),
+            _ => discard(),
+        };
+        host.set_overlay(Some(palette()));
+        let mut rt = open(host, vec![], (750.0, 500.0));
+        let answers = |rt: &Runtime<UiState>| {
+            let yes = |c: &&UiCommand| {
+                matches!(
+                    c,
+                    UiCommand::ConflictDecision { .. }
+                        | UiCommand::Git(GitWorkbenchCmd::ConfirmDiscard)
+                        | UiCommand::QuitDecision { discard: true }
+                )
+            };
+            commands(rt).iter().filter(yes).count()
+        };
+        // A question that lies over the palette is no part of what a click closes.
+        if button == "quit-discard" {
+            let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+            host.set_quit_confirm(None);
+            rt.invalidate();
+            settle(&mut rt);
+            click_away(&mut rt);
+            let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+            host.set_quit_confirm(quit().quit_confirm().cloned());
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+        } else {
+            click_away(&mut rt);
+        }
+        press(&mut rt, button);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(answers(&rt), 0, "{button}: under what fades out");
+        // Also when the window draws nothing for a while.
+        long_enough();
+        press(&mut rt, button);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(answers(&rt), 0, "{button}: it still fades out");
+        settle(&mut rt);
+        rt.click(button);
+        settle(&mut rt);
+        assert_eq!(answers(&rt), 1, "{button}");
+    }
+}
+
 /// The button is no way around it, and one press is enough when all is in sight.
 #[test]
 fn a_discard_in_sight_is_confirmed_at_once() {
@@ -360,6 +431,7 @@ fn a_discard_in_sight_is_confirmed_at_once() {
             if key {
                 enter(&mut rt);
             } else {
+                long_enough();
                 rt.click("git-prompt-confirm");
                 settle(&mut rt);
             }

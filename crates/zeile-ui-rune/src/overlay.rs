@@ -1888,7 +1888,10 @@ fn modal_button(t: &Theme, key: &str, label: &str, tone: Option<Color>, cmd: UiC
         .fill(tone.unwrap_or(t.raised))
         .border(1.0, tone.unwrap_or(t.hairline_strong))
         .press_scale(0.96)
-        .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
+        .on_press(move |s: &mut UiState, tx: &mut Tx| {
+            let cmd = cmd.clone();
+            answer(s, tx, cmd);
+        })
         .child(
             text(label)
                 .font(TextStyle::new(
@@ -1901,6 +1904,22 @@ fn modal_button(t: &Theme, key: &str, label: &str, tone: Option<Color>, cmd: UiC
                     None => t.text,
                 }),
         )
+}
+
+/// Runs what a button stands for. A yes to a question only counts while the person sees it.
+fn answer(s: &mut UiState, tx: &mut Tx, cmd: UiCommand) {
+    match cmd {
+        UiCommand::QuitDecision { discard: true }
+        | UiCommand::CapabilityDecision { approve: true, .. } => {
+            crate::consent::click(s, tx, move |s, tx| {
+                s.host.command(cmd);
+                if s.host.quit_requested() {
+                    tx.quit();
+                }
+            });
+        }
+        _ => s.host.command(cmd),
+    }
 }
 
 /// Confirmation after a vetoed window close while buffers have unsaved changes.
@@ -2240,7 +2259,7 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
             .hover_fill(t.surface_alt)
             .role("button")
             .label(label.to_owned())
-            .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
+            .on_press(move |s: &mut UiState, tx: &mut Tx| answer(s, tx, cmd.clone()))
             .child(
                 text(label.to_owned())
                     .font(TextStyle::new(13.0, 650.0))
