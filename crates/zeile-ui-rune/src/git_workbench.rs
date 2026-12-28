@@ -530,12 +530,9 @@ pub(crate) fn git_workbench(
     if let Some(c) = &g.composer {
         root = root.child(composer_modal(t, c));
     } else if let Some(p) = &g.prompt {
+        // The question before a discard is in [`discard_question`].
         if !is_discard(p) {
             root = root.child(prompt_modal(t, p));
-        } else if !s.git_crowded.get() {
-            let t = &s.plain_theme();
-            let card = discard_card(t, p, DISCARD_W);
-            root = root.child(discard_scrim(t).pt(120.0).child(card));
         }
     } else if let Some(c) = &g.create_review {
         root = root.child(create_review_modal(t, g, c));
@@ -4442,18 +4439,24 @@ pub(crate) fn toggle_switch(t: &Theme, on: bool) -> El {
 const DISCARD_ROOM: (f32, f32) = (524.0, 380.0);
 const DISCARD_W: f32 = 500.0;
 
-/// Whether the question before a discard has room in the workbench, as `room` says.
-pub(crate) fn question_fits(room: Option<[f32; 4]>, window: (f32, f32)) -> bool {
-    room.is_none_or(|[_, y, w, h]| {
-        w >= DISCARD_ROOM.0 && h >= DISCARD_ROOM.1 && y + h <= window.1 + 0.5
-    })
-}
-
-/// The question before a discard over the whole window, when the workbench has no room for it.
-pub(crate) fn discard_question(s: &UiState, window: (f32, f32)) -> Option<El> {
+/// The question before a discard. It lies over the window and its notices, because Enter says
+/// yes to it. It hangs in the workbench, `room`, where that is large enough.
+pub(crate) fn discard_question(
+    s: &UiState,
+    room: Option<[f32; 4]>,
+    window: (f32, f32),
+) -> Option<El> {
     let prompt = s.host.git_workbench()?.prompt.as_ref();
-    let p = prompt.filter(|p| s.git_crowded.get() && is_discard(p))?;
+    let p = prompt.filter(|p| is_discard(p))?;
     let t = &s.plain_theme();
+    let roomy = room.filter(|[_, y, w, h]| {
+        *w >= DISCARD_ROOM.0 && *h >= DISCARD_ROOM.1 && y + h <= window.1 + 0.5
+    });
+    if let Some([x, y, w, h]) = roomy {
+        let card = discard_card(t, p, DISCARD_W);
+        let scrim = discard_scrim(t).absolute(x, y).w(w).h(h);
+        return Some(scrim.pt(120.0).child(card));
+    }
     let card = discard_card(t, p, (window.0 - 24.0).min(DISCARD_W))
         .max_h((window.1 - 24.0).max(0.0))
         .mt(12.0);

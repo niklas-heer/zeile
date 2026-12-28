@@ -8,7 +8,7 @@ use zeile_protocol::{BarPosition, PanelLayout, Part, PartState};
 
 use crate::agent_studio::{agent_studio, question_sheet, watch_question};
 use crate::chrome::command_strip;
-use crate::git_workbench::{discard_question, git_workbench, question_fits};
+use crate::git_workbench::{discard_question, git_workbench};
 use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
 use crate::host::{ChromeInfo, ConflictBanner, UiCommand};
 use crate::icons;
@@ -137,8 +137,6 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             cx.window_size(),
         ))
     } else if let Some(g) = s.host.git_workbench() {
-        let room = cx.window_layout("git-workbench");
-        s.git_crowded.set(!question_fits(room, cx.window_size()));
         Some(git_workbench(s, &t, g, cx.window_size()))
     } else {
         s.host
@@ -266,10 +264,11 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     root = root.children(crate::live::bar_layer(s, &t, cx, hud));
     let overlay = s.host.overlay();
     let modal = s.trusted_prompt();
-    // What the person opened lies over a question that has no room of its own, and nothing
-    // else does.
-    let mut question =
-        question_sheet(s, cx.window_size()).or_else(|| discard_question(s, cx.window_size()));
+    // What the person opened lies over such a question, and nothing else does.
+    let mut question = question_sheet(s, cx.window_size()).or_else(|| {
+        let room = cx.window_layout("git-workbench");
+        discard_question(s, room, cx.window_size())
+    });
     if overlay.is_some() || modal {
         root = root.children(question.take());
     }

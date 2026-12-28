@@ -453,6 +453,33 @@ fn no_style_hides_the_choices_of_a_question() {
     }
 }
 
+/// Enter throws the changes away, so no notice may lie over what it says yes to.
+#[test]
+fn no_notice_lies_over_the_question_before_a_discard() {
+    let wide = || vec![rule("toast", |r| (r.width, r.pad_y) = (1100, 60))];
+    for (rules, size) in [
+        (wide(), WINDOW),
+        (vec![], WINDOW),
+        (vec![], (545.0, 450.0)),
+        (wide(), (240.0, 200.0)),
+    ] {
+        let mut host = discard();
+        host.set_toasts(vec![notice("Saved"); 4]);
+        let rt = open(host, rules, size);
+        for key in ["git-prompt-cancel", "git-prompt-confirm"] {
+            let [x, y, w, h] = el(&rt, key).rect;
+            let inside = x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1;
+            assert!(inside && !covered(&rt, key), "{size:?}: {key}");
+        }
+        let [x, y, w, h] = el(&rt, "git-prompt").rect;
+        for (dx, dy) in [(0.02, 0.05), (0.5, 0.3), (0.98, 0.5), (0.5, 0.95)] {
+            let top = rt.elements_at(x + w * dx, y + h * dy);
+            let top = top.first().map(|e| e.path()).unwrap_or_default();
+            assert!(top.contains("git-prompt"), "{size:?}: under {top}");
+        }
+    }
+}
+
 #[test]
 fn the_choices_of_a_question_stay_in_the_window() {
     let tall = || vec![rule("button", |r| r.height = 400)];

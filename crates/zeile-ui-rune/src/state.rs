@@ -224,8 +224,6 @@ pub struct UiState {
     /// The version of the host after which a poll last looked for that row.
     pub(crate) popup_look: u64,
     pub(crate) studio_ui: crate::agent_studio::StudioUi,
-    /// The Git Workbench has no room for the question before a discard.
-    pub(crate) git_crowded: Cell<bool>,
     pub(crate) surface_menu: Option<crate::surface::SurfaceMenu>,
     /// Inspect mode: the hover highlight and the keyboard's region cursor.
     pub(crate) guide: crate::shortcuts::Guide,
@@ -295,7 +293,6 @@ impl UiState {
             settings_source_open: false,
             panel_inputs: Default::default(),
             studio_ui: Default::default(),
-            git_crowded: Cell::new(false),
             surface_menu: None,
             popup_row: RefCell::default(),
             followed_popup_row: None,
