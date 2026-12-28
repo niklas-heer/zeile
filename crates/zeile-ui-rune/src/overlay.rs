@@ -70,7 +70,7 @@ const LIST: &str = "list-rows";
 
 /// How far below the top of a window `height` points tall a card hangs that has `built`
 /// points of room there. A low window needs that room for the card.
-fn drop_of(built: f32, height: f32) -> f32 {
+pub(crate) fn drop_of(built: f32, height: f32) -> f32 {
     built * (height / 480.0).min(1.0)
 }
 
@@ -419,14 +419,15 @@ fn picker(
         .card_look(t, Part::Palette, motion::MORPH)
         .child(header);
     // Whatever a rule or a plugin does to the card, the name of what Enter runs is above it
-    // and not in it.
-    let named = doc.is_some().then(|| p.rows.get(p.selected)).flatten();
-    let named = named.map(|r| {
-        crate::popup::chosen_command(s, p.selected, r)
-            .w(640.0_f32.min(window.0 - 24.0))
-            .shrink_by(0.0)
-    });
-    let top = if named.is_some() { 48.0 } else { 84.0 };
+    // and not in it. It is drawn over everything else, and here is only its place.
+    s.palette_drawn.set(doc.is_some());
+    let named = doc.is_some() && p.selected < p.rows.len();
+    let named = named.then(|| el().h(crate::popup::NAME_H).shrink_by(0.0));
+    let top = if named.is_some() {
+        crate::popup::NAME_TOP
+    } else {
+        84.0
+    };
     // As tall as the taller of the two, and both give way together.
     let body = bounded(row().w_full().gap(PREVIEW_GAP)).child(list);
     card = card.child(match preview {

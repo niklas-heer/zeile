@@ -8,6 +8,7 @@
 //! can drive it with `App::headless_runtime`.
 
 mod agent_studio;
+mod asked;
 mod chrome;
 mod clipboard;
 mod compose;
@@ -33,6 +34,7 @@ mod reader;
 mod ruler;
 mod settings;
 mod shortcuts;
+mod sight;
 mod simple;
 mod start;
 mod state;
@@ -353,7 +355,10 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     for (pane, lines) in s.take_visible() {
         s.host.visible_lines(pane, lines);
     }
-    let mut changed = s.host.poll(now) || switched;
+    // About the frame the person saw, so before anything changes.
+    let looked = asked::poll(s, tx) | agent_studio::poll_question(s, tx);
+    let mut changed = s.host.poll(now) || switched || looked;
+    agent_studio::wake_question(s, tx);
     changed |= shortcuts::poll(s, tx);
     changed |= pointer::tick(s, now, tx);
     changed |= live::poll(s, now, tx);

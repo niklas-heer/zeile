@@ -17,7 +17,8 @@ Styles, popups and live keys may change nearly everything. Each of them could hi
 
 ## Consequences
 
-- The first click on a row that a plugin draws shows the real name. The next one runs it.
+- The first click on a row that a plugin draws runs nothing and shows the real name. A second click on the same exact action, at least half a second later, runs it if the name stayed inside the window with nothing over it.
+- A notice's button works on the text the notice was made for, or on nothing if that text is closed.
 - A free key for a sealed or losing command, or for an action of somebody else, waits for a yes that names it.
-- A question with no room of its own opens over the window, and an agent's approval counts only while the question can be seen.
+- A question with no room of its own opens over the window, and an agent's approval counts only once all of the command was in sight and while nothing covers it.
 - These questions do not follow the look a person chose with a style.

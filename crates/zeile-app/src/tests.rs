@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use zeile_core::{BufferKind, ByteOffset, CommandId, KeyInput, LogicalKey, Mode, Revision};
-use zeile_core::{KeymapPreset, Severity, SplitAxis, SplitNode};
+use zeile_core::{KeymapPreset, Reach, Severity, SplitAxis, SplitNode};
 use zeile_protocol::{Action, PanelLayout, UiToast};
 use zeile_protocol::{NodeKind, UiDocument};
 use zeile_services::ServiceReply;
@@ -2961,6 +2961,113 @@ fn a_notice_of_a_plugin_goes_back_to_its_text() {
     assert!(c.ws.is_buffer_modified(first) && !c.ws.is_buffer_modified(second));
 }
 
+/// A plugin with the command `go`, which runs `body`.
+fn commanding(body: &str) -> String {
+    format!(
+        r#"
+import editor
+pub pure fn extensions() -> editor.Extensions {{ editor.Extensions(commands: ["go": "Go"]) }}
+pub fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{
+    match ev {{
+        editor.Event::Action(a) => {{
+            {body}
+            state
+        }},
+        _ => state,
+    }}
+}}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {{ editor.PluginView(title: "board") }}
+"#
+    )
+}
+
+/// The same for the action of a plugin, however the notice writes it. An action that cannot
+/// touch a text, or that opens a view, works from anywhere.
+#[test]
+fn a_notice_runs_an_action_of_a_plugin_on_the_text_it_was_made_for() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("shell-action")));
+    let edit = r#"let _ = editor.propose_edit(editor.buffer_id(), 0, 0, "!")"#;
+    let say = r#"let _ = editor.set_status("said")"#;
+    for (name, body) in [("board", edit), ("quiet", say)] {
+        c.plugins.load_from_source(name, &commanding(body)).unwrap();
+        c.plugins.approve_plugin(name).unwrap();
+    }
+    c.poll_extensions();
+    let notice = |c: &mut Controller, cmd: &str| {
+        c.push_toast(UiToast {
+            title: cmd.to_owned(),
+            action_cmd: cmd.to_owned(),
+            ..UiToast::default()
+        });
+    };
+    let plain = zeile_core::LanguageId::Plain;
+    let other = c.open_scratch("other.txt", "other", plain);
+    let mut marks = String::new();
+    let note = c.open_scratch("note.txt", "note", plain);
+    for cmd in [
+        "plugin_command:board:go",
+        ":plugin_command:board:go",
+        "run board:go",
+    ] {
+        c.show_text_buffer(note);
+        notice(&mut c, cmd);
+        c.show_text_buffer(other);
+        c.run_command(CommandId::OpenSettings);
+        press_last_toast(&mut c);
+        marks.push('!');
+        assert_eq!(text_of(&c, note), format!("{marks}note"), "{cmd}");
+        assert_eq!(text_of(&c, other), "other", "{cmd}");
+        assert_eq!(c.ws.active_buffer_id(), note, "{cmd}: it is in front");
+        assert!(c.settings_view().is_none(), "{cmd}: and nothing covers it");
+    }
+
+    // A notice that comes while a view of a plugin is in front is about the text before it.
+    c.open_plugin_buffer("board");
+    assert_ne!(c.ws.active_buffer_id(), note);
+    notice(&mut c, "plugin_command:board:go");
+    c.show_text_buffer(other);
+    press_last_toast(&mut c);
+    assert_eq!(text_of(&c, note), format!("{marks}!note"));
+
+    // Once the text is gone, nothing happens to another one, and the person hears why.
+    let works = CommandId::every("board:go")
+        .filter(|cmd| !matches!(cmd.reach(), Reach::Window | Reach::View(_)))
+        .map(|cmd| cmd.name());
+    for cmd in works.chain(["run board:go", "rename x", "plugin-mode board"].map(String::from)) {
+        let gone = c.open_scratch("gone.txt", "gone", plain);
+        notice(&mut c, &cmd);
+        c.ws.close_buffer(gone);
+        c.show_text_buffer(other);
+        press_last_toast(&mut c);
+        assert_eq!(text_of(&c, other), "other", "{cmd}");
+        assert_eq!(c.toasts().last().unwrap().title, "Nothing changed", "{cmd}");
+    }
+
+    let gone = c.open_scratch("gone.txt", "gone", plain);
+    let views = [
+        "plugin_command:quiet:go",
+        "plugin.board",
+        "open_plugin_buffer:board",
+        "open_settings",
+    ];
+    for cmd in views {
+        notice(&mut c, cmd);
+    }
+    let ids: Vec<_> = (0..views.len()).map(|i| c.toast_button(i).id).collect();
+    c.ws.close_buffer(gone);
+    c.show_text_buffer(other);
+    c.command(UiCommand::ToastAction(ids[0]));
+    assert_eq!(c.ws.status().unwrap().text, "said");
+    for id in [ids[1], ids[2]] {
+        c.show_text_buffer(other);
+        c.command(UiCommand::ToastAction(id));
+        assert!(c.ws.active_document().is_none(), "the view is in front");
+    }
+    c.command(UiCommand::ToastAction(ids[3]));
+    assert!(c.settings_view().is_some());
+}
+
 #[test]
 fn the_overview_ruler_marks_problems_changes_hits_agent_edits_and_the_caret() {
     use zeile_display::{RulerMark, RulerMarkKind as Kind};
@@ -5290,6 +5397,10 @@ mod wave6c {
             .iter()
             .position(|r| r.detail == "relative_numbers")
             .expect("the setting row");
+        // The window tells rows with the same words apart by what they run.
+        let runs = c.row_action(at);
+        assert!(runs.contains("relative_numbers"), "{runs}");
+        assert_ne!(runs, c.row_action(at + 1));
         c.command(UiCommand::OverlayPick(at));
         assert!(c.view_prefs().relative_numbers);
         assert!(config_on_disk(&config).relative_numbers);

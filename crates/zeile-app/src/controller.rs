@@ -3590,6 +3590,10 @@ impl EditorHost for Controller {
         self.overlay_ui()
     }
 
+    fn row_action(&self, index: usize) -> String {
+        self.overlay_row_action(index)
+    }
+
     fn preview_chips(&self, slot: &str) -> Vec<zeile_ui_rune::SurfaceItem> {
         Controller::preview_chips(self, slot)
     }

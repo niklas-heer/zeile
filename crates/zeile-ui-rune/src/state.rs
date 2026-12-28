@@ -212,13 +212,13 @@ pub struct UiState {
     /// The chosen row of the popup a plugin drew this frame, and the one last scrolled to.
     pub(crate) popup_row: RefCell<Option<String>>,
     pub(crate) followed_popup_row: Option<String>,
-    /// The rows of plugins' popups that Zeile shows by their real name, now and in the frame
-    /// before.
-    pub(crate) named_rows: RefCell<[Vec<crate::popup::Named>; 2]>,
+    /// What the person clicked once in a popup that a plugin draws.
+    pub(crate) asked: Option<crate::asked::Asked>,
+    /// A plugin draws the open palette in this frame, or the context menu.
+    pub(crate) palette_drawn: Cell<bool>,
+    pub(crate) menu_drawn: Cell<bool>,
     /// The row the person clicked in the palette of a plugin, whose page stays where it is.
     pub(crate) popup_page: Option<crate::popup::Page>,
-    /// The notice of a plugin whose button the person clicked once.
-    pub(crate) chosen_toast: Option<u64>,
     /// The chosen row of the native list that is open, as last scrolled to.
     pub(crate) followed_choice: Option<crate::overlay::Choice>,
     /// The version of the host after which a poll last looked for that row.
@@ -299,9 +299,10 @@ impl UiState {
             surface_menu: None,
             popup_row: RefCell::default(),
             followed_popup_row: None,
-            named_rows: RefCell::default(),
+            asked: None,
+            palette_drawn: Cell::new(false),
+            menu_drawn: Cell::new(false),
             popup_page: None,
-            chosen_toast: None,
             followed_choice: None,
             popup_look: 0,
             inspect: Default::default(),

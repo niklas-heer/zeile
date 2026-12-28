@@ -2,13 +2,17 @@
 //!
 //! The question lies above the message field. When it has no room there, because the window is
 //! small or a style makes what surrounds it large, it lies over the window instead. Nobody can
-//! approve what Zeile does not show, so [`approve`] looks at the window first.
+//! approve a command that Zeile does not show, so [`approve`] looks at the window first: all of
+//! the command was in sight for this question, and nothing lies over it or over the button.
+
+use std::time::{Duration, Instant};
 
 use rune::tok::TextStyle;
-use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Cx, El, ScrollSpec, Tx, WakeKey, col, el, row, text};
 
 use super::{AgentApprovalView, AgentStudioCmd, AgentStudioView, StudioUi};
 use crate::host::UiCommand;
+use crate::sight::{self, Spot};
 use crate::state::UiState;
 use crate::theme::Theme;
 use crate::{icons, motion};
@@ -17,51 +21,117 @@ use crate::{icons, motion};
 const SPOT: &str = "agent-approval";
 /// The question over the window.
 const SHEET: &str = "agent-approval-sheet";
+/// The place of the command, the command in it, and the button that runs it.
+const PLACE: &str = "agent-approval-text";
+const COMMAND: &str = "agent-approval-command";
+const APPROVE: &str = "agent-approve";
 /// Narrower than this, the text beside the buttons is no longer readable.
 const LEAST_W: f32 = 420.0;
 /// How far the sheet stays away from the edges of the window.
 const INSET: f32 = 12.0;
+/// How much of what was read stays in sight when the key goes on through a long command.
+const OVERLAP: f32 = 18.0;
+/// A notice that goes is drawn a little longer, where no look at the window finds it. Styles
+/// can make that last 0.6 s.
+const LEAVING: Duration = Duration::from_millis(1500);
+/// How often a window at rest looks whether more of the command came into sight.
+const LOOK: Duration = Duration::from_millis(100);
+const LOOK_KEY: WakeKey = WakeKey::new(4);
 
 /// Where the question on screen is.
 #[derive(Default)]
 pub(crate) struct Question {
-    /// The thread and the question.
-    about: (String, String),
+    /// The thread and the question, with its words.
+    about: Option<(String, AgentApprovalView)>,
     /// It lies over the window.
     sheet: bool,
     /// The person wanted to approve it and could not see it, so it stays over the window.
     called: bool,
     /// The place it had above the message field.
     tall: f32,
-    /// Where its words are.
-    words: Option<[f32; 4]>,
+    /// Where the command has its place, and where all of it would be.
+    place: Option<[f32; 4]>,
+    command: Option<[f32; 4]>,
+    button: Option<[f32; 4]>,
+    /// How much of the command was in sight, from its start.
+    read: f32,
+    /// The window was drawn again after the end was reached, without the hint.
+    told: bool,
+    /// How many notices there are, and when one went.
+    notices: usize,
+    left: Option<Instant>,
 }
 
-fn asked(v: &AgentStudioView) -> Option<((String, String), &AgentApprovalView)> {
+impl Question {
+    /// The part of the command in sight, and what it covers of the whole.
+    fn part(&self) -> Option<(Spot, (f32, f32))> {
+        let ([x, y, w, h], [_, top, _, all]) = (self.place?, self.command?);
+        let (from, to) = (y.max(top), (y + h).min(top + all));
+        // Room for less than a line shows nothing.
+        let enough = w > 80.0 && to - from >= all.min(12.0);
+        let rect = [x, from, w, to - from];
+        enough.then_some((Spot { rect, key: PLACE }, (from - top, to - top)))
+    }
+
+    /// Whether all of the command was in sight.
+    fn is_read(&self) -> bool {
+        self.command.is_some_and(|[.., h]| self.read >= h - 1.0)
+    }
+
+    fn saw(&mut self, (from, to): (f32, f32)) {
+        if from <= self.read + 1.0 {
+            self.read = self.read.max(to);
+        }
+    }
+
+    /// Whether something that goes may still be drawn over the question. The sheet lies above
+    /// all of that.
+    fn clears(&self) -> bool {
+        !self.sheet && self.left.is_some_and(|at| at.elapsed() < LEAVING)
+    }
+}
+
+fn asked(v: &AgentStudioView) -> Option<(&str, &AgentApprovalView)> {
     let thread = v.thread.as_ref().filter(|_| v.compare.is_none())?;
-    let question = thread.pending_approval.as_ref()?;
-    Some(((thread.id.clone(), question.id.clone()), question))
+    Some((&thread.id, thread.pending_approval.as_ref()?))
 }
 
-fn words_key(question: &AgentApprovalView) -> String {
-    format!("agent-approval-text-{}", question.id)
+fn place_key(question: &AgentApprovalView) -> String {
+    format!("{PLACE}-{}", question.id)
 }
 
-/// Finds out from the last frame whether the question has room above the message field.
+/// Finds out from the last frame where the question is, and whether it has room above the
+/// message field.
 pub(crate) fn watch(s: &UiState, cx: &Cx<UiState>) {
     let mut state = s.studio_ui.question.borrow_mut();
-    let Some((v, (about, question))) = s.host.agent_studio().and_then(|v| Some((v, asked(v)?)))
+    let Some((v, (thread, question))) = s.host.agent_studio().and_then(|v| Some((v, asked(v)?)))
     else {
         *state = Question::default();
         return;
     };
-    if state.about != about {
+    let same = state.about.as_ref();
+    if !same.is_some_and(|(id, about)| id == thread && about == question) {
         *state = Question {
-            about,
+            about: Some((thread.to_owned(), question.clone())),
+            notices: state.notices,
+            left: state.left,
             ..Question::default()
         };
     }
-    state.words = cx.window_layout(&words_key(question));
+    let notices = s.host.toasts().len();
+    if notices < state.notices {
+        state.left = Some(Instant::now());
+    }
+    state.notices = notices;
+    let command = cx.window_layout(COMMAND);
+    // In a place of another width the lines are others.
+    let size = |rect: Option<[f32; 4]>| rect.map(|[.., w, h]| (w, h));
+    if size(command) != size(state.command) {
+        state.read = 0.0;
+    }
+    state.command = command;
+    state.place = sight::inside(cx, &place_key(question));
+    state.button = sight::inside(cx, APPROVE);
     let spot = cx.window_layout(SPOT).filter(|_| !v.show_providers);
     if let (Some([_, y, w, h]), Some([_, top, _, room])) = (spot, cx.window_layout("agent-body")) {
         if !state.sheet {
@@ -73,44 +143,94 @@ pub(crate) fn watch(s: &UiState, cx: &Cx<UiState>) {
     state.sheet |= state.called;
 }
 
+/// Remembers what of the command the last frame showed. Returns whether the window has to be
+/// drawn again for that.
+pub(crate) fn poll(s: &UiState, tx: &mut Tx) -> bool {
+    let mut state = s.studio_ui.question.borrow_mut();
+    if state.about.is_none() {
+        return false;
+    }
+    if state.is_read() {
+        return !std::mem::replace(&mut state.told, true);
+    }
+    state.told = false;
+    let Some((spot, part)) = state.part().filter(|_| !state.clears()) else {
+        return false;
+    };
+    let new = part.0 <= state.read + 1.0 && part.1 > state.read;
+    if new {
+        let (about, read) = (state.about.clone(), state.read);
+        sight::look(tx, &[spot], move |s, clear, _| {
+            let mut state = s.studio_ui.question.borrow_mut();
+            if clear && state.about == about && state.read == read {
+                state.saw(part);
+            }
+        });
+    }
+    false
+}
+
+/// Wakes a window at rest until all of the command was in sight.
+pub(crate) fn wake(s: &UiState, tx: &mut Tx) {
+    let state = s.studio_ui.question.borrow();
+    let Some((thread, question)) = s.host.agent_studio().and_then(asked) else {
+        return;
+    };
+    let same = state.about.as_ref();
+    let same = same.is_some_and(|(id, about)| id == thread && about == question);
+    if !(same && state.is_read() && state.told) {
+        tx.wake_after_key(LOOK_KEY, LOOK);
+    }
+}
+
 /// Approves what the agent asks for, if the person can read it. If not, it comes to where they
-/// can, and waits for another try.
+/// can, and waits for another try. In a long command every try goes on by a page.
 pub(crate) fn approve(s: &mut UiState, tx: &mut Tx) {
     let state = s.studio_ui.question.borrow();
     let about = state.about.clone();
-    let shown = state.words.filter(|[_, _, w, h]| *w > 80.0 && *h > 10.0);
-    drop(state);
-    let Some([x, y, w, _]) = shown else {
-        return call(s, &about);
+    let (Some((spot, part)), Some(button), false) = (state.part(), state.button, state.clears())
+    else {
+        drop(state);
+        return call(s, about.as_ref());
     };
-    // Both ends of the first line. Whatever lies over them is what the person sees.
-    tx.elements_at(x + 4.0, y + 8.0, move |s: &mut UiState, stack, tx| {
-        if !on_top(&stack) {
-            return call(s, &about);
-        }
-        tx.elements_at(x + w - 4.0, y + 8.0, move |s: &mut UiState, stack, _| {
-            let now = s.host.agent_studio().and_then(asked).map(|(now, _)| now);
-            if now.as_ref() != Some(&about) {
-                return;
-            }
-            if on_top(&stack) {
-                s.host.command(UiCommand::Agent(AgentStudioCmd::Approve));
-            } else {
-                call(s, &about);
-            }
+    let button = Spot {
+        rect: button,
+        key: APPROVE,
+    };
+    drop(state);
+    sight::look(tx, &[spot, button], move |s, clear, tx| {
+        let now = s.host.agent_studio().and_then(asked);
+        let same = now.is_some_and(|(id, question)| {
+            about
+                .as_ref()
+                .is_some_and(|(was, about)| was == id && about == question)
         });
+        if !same {
+            return;
+        }
+        if !clear {
+            return call(s, about.as_ref());
+        }
+        let mut state = s.studio_ui.question.borrow_mut();
+        state.saw(part);
+        if state.is_read() {
+            drop(state);
+            s.host.command(UiCommand::Agent(AgentStudioCmd::Approve));
+        } else if state.sheet {
+            if let Some((_, question)) = &state.about {
+                tx.scroll_to_instant(place_key(question), 0.0, (state.read - OVERLAP).max(0.0));
+            }
+        } else {
+            drop(state);
+            call(s, about.as_ref());
+        }
     });
 }
 
-fn on_top(stack: &[rune::Picked]) -> bool {
-    let top = stack.first().map(|top| top.path());
-    top.is_some_and(|path| path.split('/').any(|key| key == SPOT || key == SHEET))
-}
-
 /// Lays the question over the window.
-fn call(s: &UiState, about: &(String, String)) {
+fn call(s: &UiState, about: Option<&(String, AgentApprovalView)>) {
     let mut state = s.studio_ui.question.borrow_mut();
-    if state.about == *about {
+    if state.about.is_some() && state.about.as_ref() == about {
         state.called = true;
     }
 }
@@ -146,33 +266,80 @@ fn deny(t: &Theme) -> El {
 }
 
 fn yes(t: &Theme) -> El {
-    button(t, "agent-approve", "Approve", true)
+    button(t, APPROVE, "Approve", true)
 }
 
-fn words(t: &Theme, a: &AgentApprovalView) -> El {
+/// `command` with every character that draws nothing or reorders the text written out, so
+/// that what is in sight is what runs.
+fn spelled(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    for c in command.chars() {
+        let hidden = matches!(c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}');
+        if hidden || c.is_control() && !matches!(c, '\n' | '\t') {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The words of the agent and the command. When both have too little room, the words give way
+/// first, down to one line.
+fn words(t: &Theme, a: &AgentApprovalView, state: &Question) -> El {
+    let command = spelled(&a.command_or_path);
+    let long = state.place.zip(state.command);
+    let long = long.is_some_and(|([.., room], [.., all])| all > room + 1.0);
+    let hint = (long && !state.is_read()).then(|| {
+        text("Scroll through all of it to approve.")
+            .key("agent-approval-more")
+            .shrink_by(0.0)
+            .font(TextStyle::new(11.5, 600.0))
+            .color(t.text)
+    });
     col()
-        .key(words_key(a))
         .min_w(0.0)
-        .scroll(ScrollSpec::default())
         .gap(3.0)
         .child(
-            text(a.summary.clone())
-                .key("agent-approval-summary")
-                .font(TextStyle::new(12.5, 650.0))
-                .color(t.text)
-                .min_w(0.0)
-                .wrap(),
+            col()
+                .key(format!("agent-approval-why-{}", a.id))
+                .w_full()
+                .min_h(15.0)
+                .shrink_by(100.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    text(a.summary.clone())
+                        .key("agent-approval-summary")
+                        .font(TextStyle::new(12.5, 650.0))
+                        .color(t.text)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
         )
         .child(
-            text(a.command_or_path.clone())
-                .key("agent-approval-command")
-                .font(TextStyle::new(11.5, 550.0).mono())
-                .color(t.muted)
-                .min_w(0.0)
-                .w_full()
-                .wrap()
-                .help(a.command_or_path.clone()),
+            col().key(PLACE).w_full().min_h(0.0).shrink_by(1.0).child(
+                col()
+                    .key(place_key(a))
+                    .w_full()
+                    .min_h(0.0)
+                    .shrink_by(1.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        text(command.clone())
+                            .key(COMMAND)
+                            .font(TextStyle::new(11.5, 550.0).mono())
+                            .color(t.muted)
+                            .min_w(0.0)
+                            .w_full()
+                            .wrap_anywhere()
+                            .help(command),
+                    ),
+            ),
         )
+        .children(hint)
 }
 
 /// The question above the message field, or its place while it lies over the window.
@@ -201,7 +368,7 @@ pub(super) fn card(t: &Theme, a: &AgentApprovalView, ui: &StudioUi) -> El {
                     .fill(t.warning.alpha(0.08))
                     .border(1.0, t.warning)
                     .child(icons::glyph("alert", 15.0, t.warning))
-                    .child(words(t, a).grow(1.0).w(0.).max_h(94.))
+                    .child(words(t, a, &state).grow(1.0).w(0.).max_h(94.))
                     .child(deny(t))
                     .child(yes(t)),
             ),
@@ -210,7 +377,8 @@ pub(super) fn card(t: &Theme, a: &AgentApprovalView, ui: &StudioUi) -> El {
 
 /// The question over the window, when it has no room above the message field.
 pub(crate) fn sheet(s: &UiState, window: (f32, f32)) -> Option<El> {
-    if !s.studio_ui.question.borrow().sheet {
+    let state = s.studio_ui.question.borrow();
+    if !state.sheet {
         return None;
     }
     let (_, a) = s.host.agent_studio().and_then(asked)?;
@@ -232,7 +400,7 @@ pub(crate) fn sheet(s: &UiState, window: (f32, f32)) -> Option<El> {
                 .radius(9.0)
                 .fill(t.warning.alpha(0.08))
                 .border(1.0, t.warning)
-                .child(words(t, a).w_full().min_h(0.0).shrink_by(1.0))
+                .child(words(t, a, &state).w_full().min_h(0.0).shrink_by(1.0))
                 .child(
                     row()
                         .w_full()
@@ -250,4 +418,57 @@ pub(crate) fn sheet(s: &UiState, window: (f32, f32)) -> Option<El> {
             .justify_center()
             .child(card),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_draws_nothing_is_written_out() {
+        assert_eq!(spelled("ls -l\n\tgrün"), "ls -l\n\tgrün");
+        assert_eq!(
+            spelled("rm\u{202e}x\u{200b}\r"),
+            "rm\\u{202e}x\\u{200b}\\u{d}"
+        );
+    }
+
+    /// Drawing again and again for a question that waits would cost a whole core.
+    #[test]
+    fn a_window_that_waits_for_the_end_of_a_command_rests() {
+        let mut host = crate::SimpleHost::new(zeile_core::Workspace::with_text("text\n"));
+        host.set_agent_studio(Some(AgentStudioView {
+            thread: Some(crate::AgentThreadDetail {
+                pending_approval: Some(AgentApprovalView {
+                    command_or_path: "echo step &&\n".repeat(60),
+                    ..AgentApprovalView::default()
+                }),
+                ..crate::AgentThreadDetail::default()
+            }),
+            ..AgentStudioView::default()
+        }));
+        let mut rt = crate::build_app(Box::new(host), crate::LaunchSpec::default())
+            .headless_runtime((1280.0, 800.0), rune::Env::new(true, 2.0));
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.studio_ui.question.borrow().is_read());
+        assert!(!crate::poll(&mut rt.state, 1.0, &mut Tx::default()));
+        let wake = rt.next_wake().expect("it looks again after a scroll");
+        assert!(wake <= LOOK, "{wake:?}");
+    }
+
+    #[test]
+    fn a_command_is_read_when_no_part_was_left_out() {
+        let mut q = Question {
+            command: Some([0.0, 0.0, 300.0, 100.0]),
+            ..Question::default()
+        };
+        q.saw((0.0, 40.0));
+        q.saw((60.0, 100.0));
+        assert!(!q.is_read(), "a part in the middle was skipped");
+        q.saw((38.0, 70.0));
+        q.saw((60.0, 100.0));
+        assert!(q.is_read());
+    }
 }

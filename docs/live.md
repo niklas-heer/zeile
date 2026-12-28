@@ -220,7 +220,7 @@ A key counts in normal mode unless you put `insert:` or `select:` in front. The 
 
 A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. The shortcuts for copy, cut and paste count too.
 
-Zeile also asks about a free key when its command matters more than the key. That is a command that [cannot be taken](overrides.md#what-cannot-be-taken), such as undo or quit, one that throws unsaved changes away, and a command of a plugin that the client did not make. The question names the command.
+Zeile also asks about a free key when its command matters more than the key. That is a command that [cannot be taken](overrides.md#what-cannot-be-taken), such as undo or quit, one that throws unsaved changes away, and a command that can run something of a plugin the client did not make. `plugin_mode` and `plugin_key_action` can do that as well. The question names the command.
 
 Your yes holds until you undo the change or end the session. If you hand the work to another agent, the keys go.
 

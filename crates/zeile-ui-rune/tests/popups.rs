@@ -314,8 +314,8 @@ fn a_disguised_row_shows_its_real_name_before_it_runs() {
         let mut rt = open(surface, host);
         assert!(!shows(&rt, name), "{surface}");
         let place = el(&rt, row).rect;
+        // No frame between them, so a slow machine cannot turn this into two clicks.
         rt.click(row);
-        rt.frame(1.0 / 60.0);
         rt.click(row);
         settle(&mut rt);
         assert_eq!(runs(&rt), [], "{surface}: nothing has run");
@@ -376,6 +376,308 @@ fn a_pick_in_the_menu_and_on_a_notice_runs_their_action() {
     rt.click("toast-0-close");
     let run = UiCommand::ToastAction(0);
     assert_eq!(host(&rt).commands(), [run, UiCommand::DismissToast(0)]);
+}
+
+/// The host, to change what is on screen between two clicks.
+fn change(rt: &mut Runtime<UiState>, with: impl FnOnce(&mut SimpleHost)) {
+    with(rt.state.host_as_mut::<SimpleHost>().expect("simple host"));
+    rt.invalidate();
+    settle(rt);
+}
+
+/// Clicks on `key` and lets the window answer.
+fn click(rt: &mut Runtime<UiState>, key: &str) {
+    rt.click(key);
+    settle(rt);
+}
+
+/// `name` is inside the window, and nothing lies over it.
+fn assert_on_top(rt: &Runtime<UiState>, name: &str, size: (f32, f32)) {
+    let [x, y, w, h] = text(rt, name).rect;
+    assert!(
+        x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1,
+        "{name} at {:?}",
+        [x, y, w, h]
+    );
+    for at in [0.05, 0.5, 0.95] {
+        let top = rt.elements_at(x + w * at, y + h / 2.0);
+        let top = top.first().map(|e| e.path().to_owned());
+        let top = top.unwrap_or_default();
+        assert!(top.contains("real-name"), "{name} is under {top}");
+    }
+}
+
+/// The keyboard chooses a row without anybody looking at what the plugin wrote on it.
+#[test]
+fn the_first_click_on_a_row_the_keyboard_chose_runs_nothing() {
+    let row = "@popup:0:command_palette:row0";
+    let mut host = editor();
+    host.set_popup("command_palette", Box::new(disguise));
+    host.set_overlay(Some(palette(40, 0)));
+    let mut rt = open("command_palette", host);
+    long_enough();
+    let first = std::time::Instant::now();
+    rt.click(row);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(runs(&rt), [], "the first click");
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    if first.elapsed() < std::time::Duration::from_millis(400) {
+        click(&mut rt, "picker-row-0");
+        assert_eq!(runs(&rt), [], "too soon, also on the name");
+    }
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [UiCommand::OverlayPick(0)]);
+}
+
+/// Many quick clicks are not one slow one.
+#[test]
+fn hammering_on_a_row_runs_nothing() {
+    let mut rt = drawn_by_plugin("context_menu");
+    let mut last = std::time::Instant::now();
+    for _ in 0..12 {
+        rt.click("@popup:0:context_menu:row1");
+        rt.frame(1.0 / 60.0);
+        // On a machine this slow they are not quick.
+        if last.elapsed() > std::time::Duration::from_millis(400) {
+            return;
+        }
+        last = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+    assert_eq!(runs(&rt), []);
+}
+
+/// The person agrees to one action with its arguments, not to a place or a label.
+#[test]
+fn another_action_under_the_same_name_is_asked_about_again() {
+    let other = |action: &str| UiCommand::PluginAction {
+        plugin: "acme".into(),
+        action: Action {
+            text_arg: action.into(),
+            ..Action::new("second")
+        },
+    };
+    let row = "@popup:0:context_menu:row1";
+    let mut rt = drawn_by_plugin("context_menu");
+    click(&mut rt, row);
+    long_enough();
+    change(&mut rt, |host| {
+        let mut items = menu_items();
+        if let UiCommand::PluginAction { action, .. } = other("all") {
+            items[1].node.action = Some(action);
+        }
+        host.set_surface_items(items);
+    });
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [], "the arguments changed");
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [other("all")]);
+
+    let row = "@popup:0:toasts:row0";
+    let mark = |plugin: &str| UiToast {
+        action_cmd: format!("plugin_command:{plugin}:mark"),
+        ..toast()
+    };
+    let mut host = editor();
+    host.set_popup("toasts", Box::new(disguise));
+    host.set_toasts(vec![mark("one")]);
+    let mut rt = runtime(host);
+    click(&mut rt, row);
+    long_enough();
+    change(&mut rt, |host| host.set_toasts(vec![mark("two")]));
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [], "another command");
+    assert!(shows(&rt, "two: Mark"), "whose action it is");
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [UiCommand::ToastAction(0)]);
+
+    let row = "@popup:0:command_palette:row0";
+    let mut host = editor();
+    host.set_popup("command_palette", Box::new(disguise));
+    host.set_overlay(Some(palette(3, 0)));
+    host.set_row_actions(vec!["save as a".into()]);
+    let mut rt = runtime(host);
+    click(&mut rt, row);
+    long_enough();
+    change(&mut rt, |host| {
+        host.set_row_actions(vec!["save as b".into()])
+    });
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [], "the row runs something else");
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [UiCommand::OverlayPick(0)]);
+}
+
+/// Neither a notice nor a small window hides the name of what the next click runs.
+#[test]
+fn the_real_name_is_in_the_window_and_on_top() {
+    let mut host = editor();
+    host.set_popup("command_palette", Box::new(disguise));
+    host.set_toasts(vec![toast(); 4]);
+    styled(
+        &mut host,
+        vec![StyleRule {
+            width: 930,
+            pad_y: 60,
+            bg: "#ff0000".into(),
+            ..rule("toast", "")
+        }],
+    );
+    let mut rt = open("command_palette", host);
+    let row = "@popup:13:command_palette:row3";
+    let up_there = |i: usize| {
+        let [_, y, _, h] = el(&rt, &format!("toast-{i}")).rect;
+        y < 50.0 && y + h > 74.0
+    };
+    assert!((0..4).any(up_there), "a notice reaches over the name");
+    click(&mut rt, row);
+    assert_on_top(&rt, "save 16", SIZE);
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [UiCommand::OverlayPick(16)]);
+
+    // Four notices leave no room above the oldest one.
+    let mut host = editor();
+    host.set_popup("toasts", Box::new(disguise));
+    host.set_toasts(
+        [
+            "open_settings",
+            "open_reviews",
+            "open_wrapped",
+            "toggle_sidebar",
+        ]
+        .map(|cmd| UiToast {
+            action_cmd: cmd.into(),
+            ..toast()
+        })
+        .into(),
+    );
+    let mut rt = runtime(host);
+    let row = "@popup:0:toasts:row0";
+    let size = (800.0, SIZE.1 - el(&rt, row).rect[1] + 17.0);
+    rt.set_viewport(size, 2.0);
+    settle(&mut rt);
+    let [x, y, w, h] = el(&rt, row).rect;
+    assert!((y - 17.0).abs() < 1.0, "the button is at the top: {y}");
+    click(&mut rt, row);
+    assert_on_top(&rt, "Open settings", size);
+    long_enough();
+    let (x, y) = (x + w / 2.0, y + h / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(runs(&rt), [UiCommand::ToastAction(0)]);
+}
+
+/// Takes a notice away.
+type Hide = fn(&mut SimpleHost);
+
+/// What was away for a moment has to be read again.
+#[test]
+fn a_name_that_was_gone_in_between_starts_again() {
+    let row = "@popup:0:toasts:row0";
+    let ask = CapabilityPrompt {
+        plugin: "acme".into(),
+        ..CapabilityPrompt::default()
+    };
+    let away: [(&str, Hide, CapabilityPrompt); 2] = [
+        ("the notice", |host| host.set_toasts(vec![]), ask.clone()),
+        ("a question", |_| {}, ask),
+    ];
+    for (what, hide, ask) in away {
+        let mut rt = drawn_by_plugin("toasts");
+        click(&mut rt, row);
+        long_enough();
+        change(&mut rt, |host| {
+            hide(host);
+            host.set_capability_prompt((what == "a question").then_some(ask));
+        });
+        change(&mut rt, |host| {
+            host.set_toasts(vec![toast()]);
+            host.set_capability_prompt(None);
+        });
+        click(&mut rt, row);
+        assert_eq!(runs(&rt), [], "{what}");
+        long_enough();
+        click(&mut rt, row);
+        assert_eq!(runs(&rt), [UiCommand::ToastAction(0)], "{what}");
+    }
+}
+
+/// The same for a name that a tiny window cuts off for a while.
+#[test]
+fn a_name_that_had_no_room_in_between_starts_again() {
+    let row = "@popup:0:toasts:row0";
+    let mut rt = drawn_by_plugin("toasts");
+    click(&mut rt, row);
+    long_enough();
+    rt.set_viewport((300.0, 20.0), 2.0);
+    settle(&mut rt);
+    let since = std::time::Instant::now();
+    rt.set_viewport(SIZE, 2.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    rt.click(row);
+    rt.frame(1.0 / 60.0);
+    if since.elapsed() < std::time::Duration::from_millis(400) {
+        assert_eq!(runs(&rt), []);
+        long_enough();
+        click(&mut rt, row);
+    }
+    assert_eq!(runs(&rt), [UiCommand::ToastAction(0)]);
+}
+
+/// Whoever moves the choice with the keyboard after a click asked about another row.
+#[test]
+fn a_key_between_two_clicks_starts_again() {
+    let row = "@popup:0:command_palette:row1";
+    let mut host = editor();
+    host.set_popup("command_palette", Box::new(disguise));
+    host.set_overlay(Some(palette(3, 0)));
+    let mut rt = runtime(host);
+    click(&mut rt, row);
+    long_enough();
+    for at in [2, 1] {
+        change(&mut rt, |host| {
+            host.command(UiCommand::OverlaySelect(at));
+        });
+    }
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), []);
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [UiCommand::OverlayPick(1)]);
+}
+
+/// The window changes its size while the name is shown. The name stays in it.
+#[test]
+fn a_smaller_window_keeps_the_name_in_sight() {
+    for (surface, row, name) in [
+        ("toasts", "@popup:0:toasts:row0", "Open settings"),
+        ("context_menu", "@popup:0:context_menu:row1", "acme: second"),
+        (
+            "command_palette",
+            "@popup:13:command_palette:row3",
+            "save 16",
+        ),
+    ] {
+        let mut host = editor();
+        host.set_popup(surface, Box::new(disguise));
+        let mut rt = open(surface, host);
+        click(&mut rt, row);
+        for size in [(420.0, 220.0), (300.0, 120.0), (900.0, 500.0)] {
+            rt.set_viewport(size, 2.0);
+            settle(&mut rt);
+            assert_on_top(&rt, name, size);
+        }
+        long_enough();
+        click(&mut rt, row);
+        assert_eq!(runs(&rt).len(), 1, "{surface}");
+    }
 }
 
 /// A notice whose button can lose work, as the editor sends it.

@@ -34,7 +34,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.window.set(cx.window_size());
     s.panel_inputs.begin_frame();
     s.popup_row.replace(None);
-    crate::popup::begin_frame(s);
+    crate::asked::begin_frame(s);
     s.focus_zones.borrow_mut().clear();
     s.refresh_metrics();
     crate::live::keep_focus(s, cx);
@@ -298,6 +298,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     }
     root = root.children(question);
     root = root.children(crate::live::top_layer(s, &t, cx));
+    // Nothing of a plugin or a style comes after these.
+    root = root.children(crate::popup::real_names(s, &t, cx));
     let window = cx.window_size();
     let mut question = None;
     if let Some(p) = s.host.capability_prompt() {

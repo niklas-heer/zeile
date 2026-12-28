@@ -22,7 +22,7 @@ pub use document::{
 pub use modal::{
     CONFIG_OWNER, CommandId, CommandOutcome, Displaced, HostRequest, KeyAction, KeyBindingEntry,
     KeyInput, KeyLayer, KeyRun, KeyStep, KeyTrace, KeyTraceEntry, KeyTrie, KeyTrieNode, Keymap,
-    KeymapError, KeymapPreset, KeymapResult, LayerKey, LogicalKey, Mode, RegisterKind,
+    KeymapError, KeymapPreset, KeymapResult, LayerKey, LogicalKey, Mode, Reach, RegisterKind,
     bracket_pair_at, matching_bracket, parse_binding,
 };
 pub use pos::{

@@ -11,13 +11,14 @@ use std::collections::HashSet;
 use rune::tok::TextStyle;
 use rune::{Color, El, PointerPress, ScrollSpec, Tx, col, el, row, text};
 use zeile_core::{BufferKind, PaneId};
-use zeile_protocol::{Face, Part, PartState, PopupItem, UiNode};
+use zeile_protocol::{Action, Face, Part, PartState, PopupItem, UiNode};
 
+use crate::asked;
 use crate::host::{SurfaceItem, UiCommand};
 use crate::icons;
 use crate::motion;
 use crate::parts::PartTag as _;
-use crate::popup::{Ink, Popup, arriving, document, drawn, page};
+use crate::popup::{Ink, NAME_H, Popup, Side, arriving, document, drawn, page};
 use crate::state::UiState;
 use crate::style::{Dress, Wear};
 use crate::theme::Theme;
@@ -50,8 +51,6 @@ pub(crate) struct SurfaceMenu {
     /// Window point of the click.
     pub x: f32,
     pub y: f32,
-    /// The row of a plugin's menu that the person clicked, which then shows its real name.
-    pub chosen: Option<usize>,
 }
 
 /// The items of `slot`, first `max` distinct ones (by plugin and node id, and line for
@@ -547,7 +546,6 @@ pub(crate) fn open_menu(s: &mut UiState, pane: PaneId, p: PointerPress) {
         pane,
         x: p.x,
         y: p.y,
-        chosen: None,
     });
 }
 
@@ -564,7 +562,6 @@ pub(crate) fn keyboard_menu(s: &mut UiState, tx: &mut Tx) -> bool {
         pane,
         x: 42.,
         y: 100.,
-        chosen: None,
     });
     tx.focus("surface-context-menu", true);
     true
@@ -580,6 +577,13 @@ pub(crate) fn pick_menu(s: &mut UiState, i: usize) {
     {
         run(s);
     }
+}
+
+/// Whose action row `i` of the context menu runs, and which one.
+pub(crate) fn menu_action(s: &UiState, i: usize) -> Option<(String, Action)> {
+    let items = slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT);
+    let item = items.get(i)?;
+    Some((item.plugin.clone(), item.node.action.clone()?))
 }
 
 /// What row `i` of the context menu really is: whose, and what its owner calls it. `None` for
@@ -660,34 +664,20 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
         .shadow(12.0, 30.0, t.shadow)
         .on_background_press(|_: &mut UiState| {})
         .dress(t.part(Part::ContextMenu));
-    let mut name = None;
+    s.menu_drawn.set(doc.is_some());
     let styled = t.styles.touches(Part::ContextMenu) || t.styles.touches(Part::ContextMenuRow);
     card = if doc.is_some() || styled {
         // How tall a plugin's rows and restyled ones are is known after layout only, so the
-        // menu hangs from the pointer on the side with room and scrolls there. The real name of
-        // a plugin's row has its place on the other side.
-        let named = if doc.is_some() {
-            crate::popup::NAME_H + 10.0
+        // menu hangs from the pointer on the side with room and scrolls there. A plugin's one
+        // leaves room for the real name of a row.
+        let hangs = if doc.is_some() {
+            drawn_side(menu, size.1, window)
         } else {
-            0.0
+            side(menu, size.1, window, 0.0)
         };
-        let (below, above) = (window.1 - menu.y - 6.0, menu.y - 6.0);
-        let shown = |y: f32| {
-            let index = menu.chosen?;
-            let real = menu_name(s, index)?;
-            let w = 320.0_f32.min(window.0 - 12.0);
-            let x = menu.x.min(window.0 - w - 6.0).max(6.0);
-            let line = crate::popup::real_name(s, "context_menu", index, index as u64, real);
-            Some(line.w(w).absolute(x, y))
-        };
-        let (card, room) = if size.1 <= below || below >= above {
-            let y = menu.y.max(named);
-            name = shown(y - crate::popup::NAME_H - 4.0);
-            (card.absolute(x, y), window.1 - y - 6.0)
-        } else {
-            let y = menu.y.min(window.1 - named);
-            name = shown(y + 4.0);
-            (card.pin(Some(x), None, None, Some(window.1 - y)), y - 6.0)
+        let (card, room) = match hangs {
+            Side::Below(y) => (card.absolute(x, y), window.1 - y - 6.0),
+            Side::Above(y) => (card.pin(Some(x), None, None, Some(window.1 - y)), y - 6.0),
         };
         match &doc {
             Some(doc) => {
@@ -763,9 +753,44 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
                 motion::quick(card),
                 t.part(Part::ContextMenu),
                 motion::QUICK,
-            ))
-            .children(name),
+            )),
     )
+}
+
+/// Where a menu `tall` points high hangs that a plugin draws. The other side of the pointer
+/// has room for the real name of a row.
+fn drawn_side(menu: SurfaceMenu, tall: f32, window: (f32, f32)) -> Side {
+    side(menu, tall, window, NAME_H + 10.0)
+}
+
+/// The side of the pointer with room for a menu `tall` points high, with `keep` points free on
+/// the other one.
+fn side(menu: SurfaceMenu, tall: f32, window: (f32, f32), keep: f32) -> Side {
+    let (below, above) = (window.1 - menu.y - 6.0, menu.y - 6.0);
+    if tall <= below || below >= above {
+        Side::Below(menu.y.max(keep))
+    } else {
+        Side::Above(menu.y.min(window.1 - keep))
+    }
+}
+
+/// The row of the open menu, drawn by a plugin, that the person clicked once, and where its
+/// real name goes.
+pub(crate) fn asked_entry(
+    s: &UiState,
+    t: &Theme,
+    window: (f32, f32),
+) -> Option<(usize, asked::Deed, f32, Side)> {
+    let menu = s.surface_menu.filter(|_| s.menu_drawn.get())?;
+    let rows = slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT).len();
+    let (index, deed) = (0..rows)
+        .filter_map(|i| Some((i, asked::deed(s, asked::MENU, i)?)))
+        .find(|(_, deed)| asked::is_asked(s, deed))?;
+    let side = match drawn_side(menu, menu_size(t, rows).1, window) {
+        Side::Below(y) => Side::Above(y - 4.0),
+        Side::Above(y) => Side::Below(y + 4.0),
+    };
+    Some((index, deed, menu.x, side))
 }
 
 #[cfg(test)]

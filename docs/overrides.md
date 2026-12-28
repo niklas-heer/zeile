@@ -122,7 +122,11 @@ You can replace `completion`, `hover`, `which_key`, `command_palette`, `command_
 
 The function is `pure`: it gets the visible rows and nothing else about your editor. Zeile keeps the keyboard, the text field, the filter and what a choice does. In the command palette it also shows the real name and shortcut of the selected command.
 
-A row you draw may say anything, so the first click on it runs nothing. In the palette, the context menu and on a notice, Zeile then shows what the row really does, and the next click runs it. A double click counts as one click. A row of the completion list needs only one click, because it only inserts text.
+A row you draw may say anything, so the first click on it runs nothing, even if the keyboard had already selected it. This holds for the palette, the context menu and the button of a notice. Zeile then shows what the row really does, on top of everything else and inside the window. On a notice it also names the plugin whose action runs.
+
+Click the same row again after half a second to run it. The two clicks must be about the same action. If the action behind the row changed, or if the real name was covered or gone in between, the click counts as a first one again. A click on the name itself runs nothing.
+
+`Enter` in the palette runs the selected command at once, because Zeile shows its real name there. A row of the completion list needs only one click, because it only inserts text.
 
 If the function fails or takes longer than 1 ms, you see the built-in popup.
 

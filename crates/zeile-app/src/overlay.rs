@@ -2257,6 +2257,16 @@ impl Controller {
         }
     }
 
+    /// What palette row `index` opens or runs, with every argument.
+    pub(crate) fn overlay_row_action(&self, index: usize) -> String {
+        match self.overlay.as_ref().map(|state| &state.data) {
+            Some(OverlayData::Palette { entries, .. }) => entries
+                .get(index)
+                .map_or_else(String::new, |entry| format!("{entry:?}")),
+            _ => String::new(),
+        }
+    }
+
     /// Activates overlay row `index` and closes the overlay.
     pub(crate) fn overlay_pick(&mut self, index: usize) {
         let Some(state) = self.overlay.take() else {

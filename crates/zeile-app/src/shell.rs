@@ -8,11 +8,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use zeile_core::{
-    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, LanguageId, LogicalKey, PaneId,
+    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, LanguageId, LogicalKey, PaneId, Reach,
     Revision, Severity,
 };
 use zeile_display::{RulerMark, RulerSources, collect_ruler_marks};
-use zeile_protocol::{SymbolInfo, UiToast};
+use zeile_plugin_host::binding_command;
+use zeile_protocol::{CapabilityKind, SymbolInfo, UiToast, capability_of};
 use zeile_ui_rune::{BufferTab, RecentProject, StartPage, ToastButton};
 
 use crate::advice::Original;
@@ -202,6 +203,13 @@ fn when_label(modified: SystemTime) -> String {
         days @ 2..=30 => format!("{days} days ago"),
         _ => format!("{:04}-{:02}-{:02}", then.year, then.month, then.day),
     }
+}
+
+/// A command as the button of a toast has it, without its colon, and what that is when a key
+/// could run it as well.
+fn bare_command(cmd: &str) -> (&str, Option<CommandId>) {
+    let cmd = cmd.trim().trim_start_matches(':').trim();
+    (cmd, binding_command(cmd))
 }
 
 impl Controller {
@@ -398,11 +406,15 @@ impl Controller {
 
     // ----- toasts --------------------------------------------------------------------
 
+    /// A toast about the text in front. A view of a plugin has no text, and what is done there
+    /// works on the one before it.
     pub(crate) fn push_toast(&mut self, toast: UiToast) {
-        self.push_toast_about(toast, self.ws.active_buffer_id());
+        let front = self.ws.active_buffer_id();
+        let text = self.source.filter(|_| self.text_doc(front).is_none());
+        self.push_toast_about(toast, text.unwrap_or(front));
     }
 
-    fn push_toast_about(&mut self, toast: UiToast, buffer: BufferId) {
+    pub(crate) fn push_toast_about(&mut self, toast: UiToast, buffer: BufferId) {
         self.toasts
             .push(toast, Some((self.workspace_epoch, buffer)));
         self.bump();
@@ -481,31 +493,89 @@ impl Controller {
         }
     }
 
-    /// The button of toast `id`: takes the toast down and runs its command. One that works
-    /// on a text works on the text the toast was about, whatever is in front by now.
+    /// The button of toast `id`: takes the toast down and runs its command. One that can work
+    /// on a text goes back to the text the toast was about, whatever is in front by now.
     pub(crate) fn toast_action(&mut self, id: u64) {
         let Some((toast, about)) = self.toasts.take(id) else {
             return;
         };
         let cmd = &toast.action_cmd;
-        let command = CommandId::from_name(cmd.trim().trim_start_matches(':').trim());
-        if let Some(command) = command.filter(CommandId::is_about_text) {
+        if self.works_on_text(cmd) {
             let Some(buffer) = self.still_open(about) else {
-                self.toast("info", "Nothing changed", "That file is not open any more.");
+                self.toast(
+                    "info",
+                    "Nothing changed",
+                    "The file this was about is not open any more.",
+                );
                 return;
             };
-            if command == CommandId::CloseBufferForce {
+            if bare_command(cmd).1 == Some(CommandId::CloseBufferForce) {
                 self.drop_buffer(buffer);
                 return;
             }
-            if buffer != self.ws.active_buffer_id() {
-                self.show_text_buffer(buffer);
-            }
+            self.go_to_text(buffer);
         }
         if !self.run_command_text(cmd) {
             self.toast("warning", "Unknown command", cmd.trim());
         }
         self.bump();
+    }
+
+    /// Whether `cmd`, as [`Self::run_command_text`] reads it, can work on the text in front.
+    /// One that opens a view or changes the window does not.
+    fn works_on_text(&self, cmd: &str) -> bool {
+        let (line, command) = bare_command(cmd);
+        if let Some(command) = command {
+            return match command.reach() {
+                Reach::Text | Reach::Keys(_) | Reach::Front => true,
+                Reach::Window | Reach::View(_) => false,
+                Reach::Action(plugin) => self.action_works_on_text(plugin),
+            };
+        }
+        let (name, arg) = line.split_once(' ').unwrap_or((line, ""));
+        match name {
+            "rename" | "plugin-mode" => true,
+            "run" => arg
+                .split_once(':')
+                .is_some_and(|(plugin, _)| self.action_works_on_text(plugin.trim())),
+            _ => false,
+        }
+    }
+
+    /// Whether the actions of `plugin` can read or change the text in front, or move in it.
+    fn action_works_on_text(&self, plugin: &str) -> bool {
+        let Some(plugin) = self.plugins.plugin(&plugin_name(plugin)) else {
+            return false;
+        };
+        let reaches = plugin.module.as_ref().and_then(|m| m.reaches("update"));
+        let Some(reaches) = reaches else {
+            return true;
+        };
+        reaches.iter().any(|name| {
+            matches!(
+                name.as_str(),
+                "editor.symbols_json"
+                    | "editor.jump_to"
+                    | "editor.set_selections"
+                    | "editor.switch_projection"
+                    | "editor.call_original"
+            ) || capability_of(name).is_none_or(|c| {
+                matches!(
+                    c.kind,
+                    CapabilityKind::ReadBuffer | CapabilityKind::EditBuffer
+                )
+            })
+        })
+    }
+
+    /// Brings `buffer` to the front, also from under whatever covers the panes.
+    fn go_to_text(&mut self, buffer: BufferId) {
+        self.close_canvases();
+        self.close_agent_studio();
+        self.close_start_page();
+        if buffer != self.ws.active_buffer_id() || self.source != Some(buffer) {
+            self.show_text_buffer(buffer);
+        }
     }
 
     /// Closes `buffer` with whatever is in it.

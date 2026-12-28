@@ -47,6 +47,7 @@ pub struct SimpleHost {
     documents_read: std::cell::RefCell<std::collections::BTreeSet<String>>,
     canvas_export: Option<UiCommand>,
     overlay: Option<UiOverlay>,
+    row_actions: Vec<String>,
     capability: Option<CapabilityPrompt>,
     conflict: Option<ConflictBanner>,
     quit_confirm: Option<QuitConfirm>,
@@ -325,6 +326,12 @@ impl SimpleHost {
     }
     pub fn set_sidebar(&mut self, panels: Vec<SidebarPanel>) {
         self.sidebar = panels;
+        self.version += 1;
+    }
+
+    /// What the rows of the overlay run, for [`EditorHost::row_action`].
+    pub fn set_row_actions(&mut self, actions: Vec<String>) {
+        self.row_actions = actions;
         self.version += 1;
     }
 
@@ -892,6 +899,10 @@ impl EditorHost for SimpleHost {
 
     fn overlay(&self) -> Option<&UiOverlay> {
         self.overlay.as_ref()
+    }
+
+    fn row_action(&self, index: usize) -> String {
+        self.row_actions.get(index).cloned().unwrap_or_default()
     }
 
     fn canvas_export(&self, _plugin: &str) -> Option<UiCommand> {

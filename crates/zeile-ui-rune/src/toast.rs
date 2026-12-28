@@ -5,6 +5,7 @@ use rune::{El, col, el, row, text};
 use zeile_core::CommandId;
 use zeile_protocol::{Part, PopupData, PopupItem, UiToast};
 
+use crate::asked;
 use crate::host::{ToastButton, UiCommand};
 use crate::icons;
 use crate::metrics::Bars;
@@ -15,7 +16,7 @@ use crate::theme::Theme;
 
 /// Toasts beyond this many wait their turn.
 const MAX_SHOWN: usize = 4;
-const TOAST_W: f32 = 340.0;
+pub(crate) const TOAST_W: f32 = 340.0;
 
 /// The stack, newest at the bottom, or `None` with nothing to say.
 /// `lift` raises it over whatever floats in the same corner. `last` stands under the toasts,
@@ -34,7 +35,7 @@ pub(crate) fn toast_stack(s: &UiState, t: &Theme, lift: f32, last: Option<El>) -
         } else {
             toast_card(s, t, i, toast)
         };
-        stack = stack.children(real_name(s, i, toast)).child(card);
+        stack = stack.child(card);
     }
     stack = stack.children(last);
     Some(
@@ -101,15 +102,28 @@ pub(crate) fn action_name(s: &UiState, index: usize) -> Option<String> {
     (!toast.action_cmd.is_empty()).then(|| button_label(toast, &s.host.toast_button(index)))
 }
 
-/// That name, once the person clicked the button a plugin drew. It stands above the notice,
-/// which then stays under the pointer.
-fn real_name(s: &UiState, index: usize, toast: &UiToast) -> Option<El> {
-    let id = s.host.toast_button(index).id;
-    if s.chosen_toast != Some(id) || is_ours(toast) || !s.host.draws_popup("toasts") {
+/// The same name with the plugin whose action it is, as in the context menu.
+pub(crate) fn full_name(s: &UiState, index: usize) -> Option<String> {
+    let name = action_name(s, index)?;
+    let command = CommandId::from_name(command_text(&s.host.toasts()[index].action_cmd));
+    Some(match command {
+        Some(CommandId::PluginCommand { plugin, .. }) => {
+            format!("{}: {name}", crate::live::plain(&plugin, 80))
+        }
+        _ => name,
+    })
+}
+
+/// The notice whose button, drawn by a plugin, the person clicked once.
+pub(crate) fn asked_notice(s: &UiState) -> Option<(usize, asked::Deed)> {
+    if !s.host.draws_popup("toasts") {
         return None;
     }
-    let name = action_name(s, index)?;
-    Some(crate::popup::real_name(s, "toasts", index, id, name).w(TOAST_W))
+    let ours = |i: &usize| is_ours(&s.host.toasts()[*i]);
+    (0..s.host.toasts().len())
+        .filter(|i| !ours(i))
+        .filter_map(|i| Some((i, asked::deed(s, asked::NOTICES, i)?)))
+        .find(|(_, deed)| asked::is_asked(s, deed))
 }
 
 fn native_card(s: &UiState, t: &Theme, i: usize, toast: &UiToast) -> El {
