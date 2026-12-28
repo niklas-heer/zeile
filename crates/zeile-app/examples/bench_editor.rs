@@ -78,6 +78,7 @@ mod app {
     pub(crate) mod settings;
     pub(crate) mod shell;
     pub(crate) mod studio;
+    pub(crate) mod styles;
     pub(crate) mod syntax_queries;
     pub(crate) mod templates;
     pub(crate) mod themes;
