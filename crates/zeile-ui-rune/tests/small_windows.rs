@@ -6,7 +6,7 @@ use zeile_core::{KeyInput, Workspace};
 use zeile_protocol::{Action, NodeKind, PopupData, UiDocument, UiNode};
 use zeile_ui_rune::{
     CompletionOverlay, CompletionRow, EditorHost, LaunchSpec, PickerKind, PickerOverlay, PickerRow,
-    SimpleHost, UiOverlay, UiState,
+    SettingsView, SimpleHost, UiOverlay, UiState,
 };
 
 type Size = (f32, f32);
@@ -257,6 +257,51 @@ fn the_palette_and_the_file_picker_fit_the_narrowest_window() {
                 }
                 assert_apart(&texts, size);
             }
+        }
+    }
+}
+
+#[test]
+fn the_header_of_settings_never_overlaps_itself() {
+    let mut host = host();
+    host.set_settings_view(Some(SettingsView {
+        config_path: "~/.config/zeile/config.mr".into(),
+        ..SettingsView::default()
+    }));
+    let mut rt = runtime(host, SMALLEST);
+    for width in [
+        420.0, 480.0, 560.0, 640.0, 720.0, 800.0, 900.0, 1000.0, 1200.0, 1440.0,
+    ] {
+        let size = (width, 700.0);
+        resize(&mut rt, size);
+        let all = rt.elements();
+        let parts = [
+            "settings-title",
+            "settings-search",
+            "settings-edit-source",
+            "settings-reset",
+            "settings-close",
+        ]
+        .map(|key| el(&all, key));
+        assert_apart(&parts, size);
+        for part in &parts[1..] {
+            assert_seen(part, size);
+        }
+        assert!(
+            parts[1].rect[2] >= 140.0,
+            "room to search at {size:?}: {:?}",
+            parts[1].rect
+        );
+        // What the title holds stays in its place.
+        let title = el(&all, "settings-title").rect;
+        let name = all.iter().find(|e| e.text.as_deref() == Some("Settings"));
+        if let Some(name) = name {
+            assert_seen(name, size);
+            assert!(
+                name.rect[0] + name.rect[2] <= title[0] + title[2] + 0.6,
+                "{:?}",
+                name.rect
+            );
         }
     }
 }
