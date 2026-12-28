@@ -1012,7 +1012,14 @@ fn offer_copy(s: &mut UiState, source: &str) {
     }
 }
 
-pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView, ui: &StudioUi, size: (f32, f32)) -> El {
+/// `plain` is the theme without any rule, for questions of permission.
+pub(crate) fn agent_studio(
+    t: &Theme,
+    plain: &Theme,
+    v: &AgentStudioView,
+    ui: &StudioUi,
+    size: (f32, f32),
+) -> El {
     let rail_visible = ui
         .show_rail
         .unwrap_or(size.0 >= if ui.stats { 1020. } else { 800. })
@@ -1023,7 +1030,7 @@ pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView, ui: &StudioUi, size: 
     } else if let Some(c) = &v.compare {
         compare_canvas(t, c)
     } else {
-        conversation(t, v, ui, size.1)
+        conversation(t, plain, v, ui, size.1)
     };
     col()
         .key("agent-studio")
@@ -1843,7 +1850,7 @@ fn thread_row(
 
 // ----- conversation ----------------------------------------------------------------------
 
-fn conversation(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
+fn conversation(t: &Theme, plain: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
     let mut main = col()
         .key("agent-main")
         .grow(1.0)
@@ -1888,7 +1895,7 @@ fn conversation(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> E
                 );
             }
             if let Some(a) = &th.pending_approval {
-                main = main.child(approval_card(t, a));
+                main = main.child(approval_card(plain, a));
             }
         }
         None => main = main.child(empty_state(t, v)),
@@ -2531,8 +2538,9 @@ fn file_pill(t: &Theme, k: usize, f: &AgentFilePill) -> El {
     )
 }
 
+/// What the agent asks to do. It is a question of permission, so `t` is the theme without any
+/// rule ([`UiState::plain_theme`]) and nothing can hide or disguise it.
 fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
-    let look = t.look(Part::Button, None);
     let button = |key: &'static str, label: &'static str, primary: bool, cmd: AgentStudioCmd| {
         motion::quick(
             el().key(key)
@@ -2543,14 +2551,12 @@ fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
                 .fill(if primary { t.caret } else { t.raised })
                 .border(1.0, if primary { t.caret } else { t.hairline_strong })
                 .press_scale(0.97)
-                .wear(&look)
                 .label(label)
                 .on_press(move |s: &mut UiState| s.host.command(UiCommand::Agent(cmd.clone())))
                 .child(
                     text(label)
-                        .font(look.font(TextStyle::new(12.0, 650.0)))
-                        .color(if primary { t.on_caret } else { t.text })
-                        .ink(&look),
+                        .font(TextStyle::new(12.0, 650.0))
+                        .color(if primary { t.on_caret } else { t.text }),
                 ),
         )
     };
@@ -2562,53 +2568,60 @@ fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
         .px(24.0)
         .py(8.0)
         .child(
-            row()
-                .w_full()
+            // Its own ground, so the words are readable on any background of a style.
+            el().w_full()
                 .min_w(0.0)
-                .px(14.0)
-                .py(10.0)
-                .gap(12.0)
-                .radius(9.0)
-                .center_y()
                 .max_w(860.)
-                .fill(t.warning.alpha(0.08))
-                .border(1.0, t.warning)
-                .child(icons::glyph("alert", 15.0, t.warning))
+                .radius(9.0)
+                .fill(t.bg)
                 .child(
-                    col()
-                        .key(format!("agent-approval-text-{}", a.id))
-                        .grow(1.0)
-                        .w(0.)
+                    row()
+                        .w_full()
                         .min_w(0.0)
-                        .max_h(94.)
-                        .scroll(ScrollSpec::default())
-                        .gap(3.0)
+                        .px(14.0)
+                        .py(10.0)
+                        .gap(12.0)
+                        .radius(9.0)
+                        .center_y()
+                        .fill(t.warning.alpha(0.08))
+                        .border(1.0, t.warning)
+                        .child(icons::glyph("alert", 15.0, t.warning))
                         .child(
-                            text(a.summary.clone())
-                                .key("agent-approval-summary")
-                                .font(TextStyle::new(12.5, 650.0))
-                                .color(t.text)
+                            col()
+                                .key(format!("agent-approval-text-{}", a.id))
+                                .grow(1.0)
+                                .w(0.)
                                 .min_w(0.0)
-                                .truncate(),
+                                .max_h(94.)
+                                .scroll(ScrollSpec::default())
+                                .gap(3.0)
+                                .child(
+                                    text(a.summary.clone())
+                                        .key("agent-approval-summary")
+                                        .font(TextStyle::new(12.5, 650.0))
+                                        .color(t.text)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(a.command_or_path.clone())
+                                        .key("agent-approval-command")
+                                        .font(TextStyle::new(11.5, 550.0).mono())
+                                        .color(t.muted)
+                                        .min_w(0.0)
+                                        .w_full()
+                                        .wrap()
+                                        .help(a.command_or_path.clone()),
+                                ),
                         )
-                        .child(
-                            text(a.command_or_path.clone())
-                                .key("agent-approval-command")
-                                .font(TextStyle::new(11.5, 550.0).mono())
-                                .color(t.muted)
-                                .min_w(0.0)
-                                .w_full()
-                                .wrap()
-                                .help(a.command_or_path.clone()),
-                        ),
-                )
-                .child(button("agent-deny", "Deny", false, AgentStudioCmd::Deny))
-                .child(button(
-                    "agent-approve",
-                    "Approve",
-                    true,
-                    AgentStudioCmd::Approve,
-                )),
+                        .child(button("agent-deny", "Deny", false, AgentStudioCmd::Deny))
+                        .child(button(
+                            "agent-approve",
+                            "Approve",
+                            true,
+                            AgentStudioCmd::Approve,
+                        )),
+                ),
         )
 }
 

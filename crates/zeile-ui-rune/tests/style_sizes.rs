@@ -321,6 +321,22 @@ fn the_question_mark_sits_in_the_middle_of_its_button() {
 }
 
 #[test]
+fn a_question_of_the_agent_is_never_restyled() {
+    let mut rules = large();
+    rules.push(rule("button", |r| {
+        (r.bg, r.fg) = ("#101010".to_owned(), "#111111".to_owned());
+    }));
+    let look = |rt: &Runtime<UiState>| -> Vec<_> {
+        inside(rt, "agent-approval")
+            .into_iter()
+            .map(|e| (e.text, e.text_color, e.effective_fill, e.rect[2], e.rect[3]))
+            .collect()
+    };
+    let (plain, styled) = (agent(Vec::new()), agent(rules));
+    assert_eq!(look(&plain), look(&styled));
+}
+
+#[test]
 fn buttons_of_a_panel_use_more_lines_before_a_label_is_cut() {
     let node = |id: &str, kind, label: &str| UiNode {
         text: label.into(),

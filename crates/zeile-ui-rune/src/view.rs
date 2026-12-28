@@ -123,7 +123,13 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     // sidebar while open.
     let mut full_canvas: Option<El> = if let Some(a) = s.host.agent_studio() {
         s.studio_ui.bar_room.set(crate::live::bar_room(s));
-        Some(agent_studio(&t, a, &s.studio_ui, cx.window_size()))
+        Some(agent_studio(
+            &t,
+            &s.plain_theme(),
+            a,
+            &s.studio_ui,
+            cx.window_size(),
+        ))
     } else if let Some(g) = s.host.git_workbench() {
         Some(git_workbench(s, &t, g, cx.window_size().0))
     } else {

@@ -103,5 +103,5 @@ A plugin puts its sheet into `style` of its [`extensions()`](programming.md). It
 - One sheet holds up to 256 rules and 128 named colours.
 - The caret always stays visible. If its colour is too close to the background, Zeile uses the caret colour of the theme.
 - On a bar or panel you paint, Zeile adjusts the colours of warnings, errors and change counts if they would be hard to see.
-- Questions about permissions, unsaved changes and live sessions always use the plain theme, so no style can hide them.
+- Questions about permissions, unsaved changes and live sessions always use the plain theme, so no style can hide them. That includes what an agent asks in Agent Studio.
 - `Ctrl+Alt+Escape` takes back the styles of all plugins and live sessions. Press it again to bring them back. The style in `config.mr` stays.
