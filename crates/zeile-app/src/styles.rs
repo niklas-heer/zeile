@@ -1,6 +1,6 @@
 //! Where the look of the editor comes from: every style sheet in one stack, weakest first.
 //!
-//! The active theme, then `config.mr`, then plugins in the order they were loaded, then live
+//! The active theme, then `config.mr`, then plugins as `config.mr` lists them, then live
 //! sessions in the order they styled, and what the person changed in the inspector on top.
 //! [`Controller::refresh_styles`] compares the sheets there are with the stack, so nothing
 //! has to announce a change, and the number the window redraws for only moves on a real one.
@@ -155,7 +155,11 @@ impl Controller {
                 .filter_map(|p| Some((p, &p.module.as_ref()?.extensions.style)))
                 .filter(|(_, sheet)| !sheet.is_empty())
                 .collect();
-            running.sort_by_key(|(p, _)| (p.live().is_some(), p.version().loaded()));
+            if running.len() > 1 {
+                // As their keys lie on each other. A reload changes nothing about it.
+                let order = self.plugin_layer_order();
+                running.sort_by_key(|(p, _)| order.iter().position(|name| *name == p.name));
+            }
             found.extend(running.into_iter().map(|(p, sheet)| Source {
                 owner: StyleOwner::Plugin(p.name.clone()),
                 sheet,
@@ -319,6 +323,8 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{ editor.Plu
 
         let mut cfg = c.config.config().clone();
         cfg.style = sheet(&[("status", "height", "30")], &[]);
+        // The later one has a name that sorts first: the order in the config counts.
+        cfg.plugins = vec!["zz_first".into(), "aa_second".into()];
         cfg.theme = "mine".into();
         cfg.custom_themes = vec![zeile_protocol::ThemeDef {
             name: "mine".into(),
@@ -326,8 +332,7 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{ editor.Plu
             ..Default::default()
         }];
         assert!(c.use_config(&cfg));
-        // The later one has a name that sorts first: the order of loading counts.
-        for (name, height) in [("zz_first", 31), ("aa_second", 32)] {
+        for (name, height) in [("aa_second", 32), ("zz_first", 31)] {
             let rule = format!("editor.StyleRule(part: \"status\", height: {height})");
             c.plugins.load_from_source(name, &plugin(&rule)).unwrap();
             c.plugins.approve_plugin(name).unwrap();

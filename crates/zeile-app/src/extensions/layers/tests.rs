@@ -174,6 +174,26 @@ fn the_pause_key_takes_styles_away_but_leaves_those_of_the_config() {
 }
 
 #[test]
+fn a_reload_leaves_the_order_of_styles_alone() {
+    let mut e = Editor::open("style-order", "abc");
+    let sheet = |height: u32| {
+        format!(
+            r#"style: editor.StyleSheet(rules: [editor.StyleRule(part: "status", height: {height})])"#
+        )
+    };
+    let order = |e: &Editor| -> Vec<_> {
+        let layers = e.c.style().layers.iter();
+        layers.map(|l| l.owner.clone()).collect()
+    };
+    e.plugin("aa", &sheet(30));
+    e.plugin("bb", &sheet(31));
+    let before = order(&e);
+    assert_eq!(before.len(), 2);
+    e.plugin("aa", &sheet(32));
+    assert_eq!(order(&e), before);
+}
+
+#[test]
 fn the_pause_key_works_during_a_chord_a_palette_and_a_question() {
     let mut e = guarded("pause-anywhere");
     // The rest of the chord is gone with the plugin that bound it.

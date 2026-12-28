@@ -1864,3 +1864,38 @@ fn data_services_doc_example_compiles() {
         BTreeSet::from([CapabilityKind::ReadWorkspaceFiles, CapabilityKind::FetchWeb])
     );
 }
+
+/// The examples of a guide that are whole functions, ready to compile.
+fn doc_examples(doc: &str) -> Vec<String> {
+    let blocks = doc.split("```morrow\n").skip(1);
+    blocks
+        .filter_map(|block| block.split("```").next())
+        .filter(|block| block.contains("pub pure fn"))
+        .map(|block| {
+            let import = if block.contains("import editor") {
+                ""
+            } else {
+                "import editor\n"
+            };
+            format!("{import}{block}")
+        })
+        .collect()
+}
+
+#[test]
+fn the_styling_and_override_guides_compile_and_are_valid() {
+    let styling = doc_examples(include_str!("../../../docs/styling.md"));
+    let [config, theme] = &styling[..] else {
+        panic!("a config and a theme, not {styling:?}");
+    };
+    let config = eval_config(config).expect("the documented config evaluates");
+    config.style.validate().expect("its style is valid");
+    assert_eq!(config.style.rules.len(), 3);
+    compile_module(theme, false).expect("the documented theme compiles");
+
+    let overrides = doc_examples(include_str!("../../../docs/overrides.md"));
+    assert_eq!(overrides.len(), 3);
+    for source in &overrides {
+        compile_module(source, false).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    }
+}
