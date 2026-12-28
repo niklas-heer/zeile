@@ -434,6 +434,37 @@ fn a_real_name_never_covers_the_question_before_a_discard() {
     }
 }
 
+/// The name of a notice comes next to it, and that may be where the palette has its own.
+#[test]
+fn no_name_covers_the_name_of_what_enter_runs() {
+    for size in [(420.0, 461.0), (560.0, 461.0), (700.0, 461.0)] {
+        let mut host = editor();
+        host.set_popup("toasts", Box::new(disguise));
+        host.set_popup("command_palette", Box::new(disguise));
+        host.set_overlay(Some(palette(40, 20)));
+        host.set_toasts(vec![toast(); 3]);
+        let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+            .headless_runtime(size, Env::new(true, 2.0));
+        rt.frame(0.0);
+        settle(&mut rt);
+        for i in 0..3 {
+            let row = format!("@popup:{i}:toasts:row0");
+            let [_, y, _, h] = el(&rt, &row).rect;
+            if y < 0.0 || y + h > size.1 {
+                continue;
+            }
+            rt.click(&row);
+            settle(&mut rt);
+            let [x, y, w, h] = el(&rt, "real-name-chosen").rect;
+            for at in [0.02, 0.3, 0.6, 0.98] {
+                let top = rt.elements_at(x + w * at, y + h / 2.0);
+                let top = top.first().map(|e| e.path()).unwrap_or_default();
+                assert!(top.contains("real-name-chosen"), "{size:?}: under {top}");
+            }
+        }
+    }
+}
+
 /// The real name stays until the next click, which may take long.
 #[test]
 fn a_window_that_shows_a_real_name_comes_to_rest() {

@@ -516,7 +516,7 @@ pub(crate) fn real_names(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Vec<El> {
         return Vec::new();
     }
     let window = cx.window_size();
-    let mut names = Vec::new();
+    let mut chosen = None;
     if s.palette_drawn.get()
         && let Some(UiOverlay::Picker(p)) = s.host.overlay()
         && let Some(row) = p.rows.get(p.selected)
@@ -525,7 +525,7 @@ pub(crate) fn real_names(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Vec<El> {
         let line = chosen_command(s, p.selected, row);
         let x = (window.0 - 640.0) / 2.0;
         let side = Side::Below(crate::overlay::drop_of(NAME_TOP, window.1));
-        names.push(name_layer(s, cx, CHOSEN, &deed, line, (x, 640.0, side)));
+        chosen = Some(name_layer(s, cx, CHOSEN, &deed, line, (x, 640.0, side)));
     }
     let clicked = if let Some((index, deed, x, side)) = crate::surface::asked_entry(s, t, window) {
         Some((index, deed, (x, 320.0, side)))
@@ -543,11 +543,12 @@ pub(crate) fn real_names(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Vec<El> {
     } else {
         None
     };
-    if let Some((index, deed, place)) = clicked {
+    let clicked = clicked.map(|(index, deed, place)| {
         let line = clicked_name(s, &deed, index);
-        names.push(name_layer(s, cx, CLICKED, &deed, line, place));
-    }
-    names
+        name_layer(s, cx, CLICKED, &deed, line, place)
+    });
+    // What Enter runs lies over all the others.
+    clicked.into_iter().chain(chosen).collect()
 }
 
 /// Puts `line`, the name of `deed`, at `x` and `side`, `w` points wide, or as near to it as the
