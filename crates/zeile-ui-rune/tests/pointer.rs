@@ -252,17 +252,25 @@ fn a_click_ends_the_selection_where_keys_are_commands() {
 
 #[test]
 fn a_drag_from_insert_mode_takes_the_characters_it_covers() {
-    for preset in [KeymapPreset::Helix, KeymapPreset::Neovim] {
+    // One jump, and the small steps of a real mouse, which stay below the drag's start at first.
+    for (preset, steps) in [
+        (KeymapPreset::Helix, 1),
+        (KeymapPreset::Helix, 25),
+        (KeymapPreset::Neovim, 25),
+    ] {
         for (from, to) in [(4, 7), (7, 4)] {
             for half in [-0.4, 0.4] {
                 let mut rt = runtime(preset, TEXT, false);
                 type_text(&mut rt, "i");
                 assert_eq!(ws(&rt).mode(), Mode::Insert);
-                let w = column(&rt);
                 let ((x, y), (end, _)) = (cell(&rt, 1, from), cell(&rt, 1, to));
-                press(&mut rt, (x + w * half, y));
-                drag_to(&mut rt, (end, y));
-                assert_eq!(selected(&rt), "beta", "{preset:?} {from} {half}");
+                let start = x + column(&rt) * half;
+                press(&mut rt, (start, y));
+                for step in 1..=steps {
+                    let part = step as f32 / steps as f32;
+                    drag_to(&mut rt, (start + (end - start) * part, y));
+                }
+                assert_eq!(selected(&rt), "beta", "{preset:?} {steps} {from} {half}");
             }
         }
     }

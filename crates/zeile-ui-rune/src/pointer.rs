@@ -25,6 +25,8 @@ pub(crate) struct TextDrag {
     extend: bool,
     moved: bool,
     pane: PaneId,
+    /// Where the button went down.
+    pressed: Spot,
     at: Spot,
     /// When [`tick`] last scrolled.
     scrolled: Option<f64>,
@@ -58,6 +60,7 @@ pub(crate) fn drag(s: &mut UiState, pane: PaneId, d: &mut Drag, tx: &mut Tx) {
                 extend,
                 moved: false,
                 pane,
+                pressed: at,
                 at,
                 scrolled: None,
             });
@@ -76,11 +79,12 @@ pub(crate) fn drag(s: &mut UiState, pane: PaneId, d: &mut Drag, tx: &mut Tx) {
             let Some(held) = &mut s.text_drag else {
                 return;
             };
-            let pressed = std::mem::replace(&mut held.at, at);
+            held.at = at;
             let starts = !held.moved && d.dx.hypot(d.dy) >= DRAG_START;
             held.moved |= starts;
             if held.moved {
                 let plain = held.clicks == 1 && !held.extend;
+                let pressed = held.pressed;
                 if starts && plain && s.host.workspace().mode() == Mode::Insert {
                     // The click went to the nearest gap. A selection starts at the character
                     // under the pointer.
