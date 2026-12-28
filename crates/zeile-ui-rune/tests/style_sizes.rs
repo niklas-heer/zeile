@@ -10,8 +10,8 @@ use zeile_protocol::{Action, NodeKind, StyleRule, StyleSheet, UiDocument, UiNode
 use zeile_ui_rune::{
     AgentApprovalView, AgentComposer, AgentProjectGroup, AgentStudioView, AgentThreadDetail,
     AgentThreadRow, AgentThreadState, EditorHost, GitSectionKind, GitStatusItem, GitWorkbenchView,
-    LaunchSpec, PickerKind, PickerOverlay, PickerRow, SettingsView, SidebarPanel, SimpleHost,
-    StyleLayer, StyleOwner, UiOverlay, UiState,
+    LaunchSpec, PickerKind, PickerOverlay, PickerRow, RecentProject, SettingsView, SidebarPanel,
+    SimpleHost, StartPage, StyleLayer, StyleOwner, UiOverlay, UiState,
 };
 
 fn frames(rt: &mut Runtime<UiState>, n: usize) {
@@ -369,6 +369,37 @@ fn the_columns_of_key_hints_grow_with_their_text() {
 
     let rt = hints(vec![rule("which_key.row", |r| r.width = 300)]);
     assert!((hint(&rt, LONG).1.rect[2] - 300.0).abs() < 0.6);
+}
+
+#[test]
+fn the_start_page_wears_panels_badges_and_buttons() {
+    let mut host = host();
+    host.set_start_page(Some(StartPage {
+        recent: vec![RecentProject {
+            name: "zeile".into(),
+            path: "~/zeile".into(),
+            when: "today".into(),
+        }],
+        ..StartPage::default()
+    }));
+    let mut rules = large();
+    rules.push(rule("panel", |r| {
+        (r.bg, r.fg) = ("#1b2747".to_owned(), "#ffffff".to_owned());
+        r.radius = 16;
+    }));
+    let rt = runtime(host, rules, WINDOW);
+    let navy = element(&rt, "start-hero").effective_fill;
+    for key in ["start-keymap-helix", "start-keymap-zed", "start-recents"] {
+        assert_eq!(element(&rt, key).effective_fill, navy, "{key}");
+        assert_fits(&rt, key);
+    }
+    let theme = element(&rt, "start-theme-zeile-dark").rect;
+    assert!(theme[3] >= 42.0, "a theme is a button: {theme:?}");
+    assert_ne!(
+        element(&rt, "start-theme-zeile-light").effective_fill,
+        element(&rt, "start-theme-zeile-dark").effective_fill,
+        "each still shows its own colours"
+    );
 }
 
 #[test]

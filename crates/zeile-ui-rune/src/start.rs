@@ -444,26 +444,38 @@ fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, page: &StartPage, asks
             }
         }
     }
-    col()
+    let panel = t.look(Part::Panel, None);
+    let style = *panel.now();
+    let look = panel.frame();
+    let inner = &*t.inside(look.now());
+    let mut hero = col()
         .key("start-hero")
         .role("region")
         .label("Make Zeile yours")
         .w_full()
         .min_w(0.0)
-        .px(18.0)
-        .py(15.0)
-        .gap(8.0)
+        .px(style.pad_x.map_or(18.0, f32::from))
+        .py(style.pad_y.map_or(15.0, f32::from))
+        .gap(style.gap.map_or(8.0, f32::from))
         .radius(14.0)
         .fill(t.raised)
-        .radial_gradient(
+        .border(1.0, t.caret.alpha(if t.dark { 0.30 } else { 0.38 }));
+    if style.bg.is_none() {
+        hero = hero.radial_gradient(
             [0.08, 0.0],
             [420.0, 200.0],
             [
                 (0.0, t.caret.alpha(if t.dark { 0.09 } else { 0.07 })),
                 (1.0, Color::TRANSPARENT),
             ],
-        )
-        .border(1.0, t.caret.alpha(if t.dark { 0.30 } else { 0.38 }))
+        );
+    }
+    let heading = if style.fg.is_some() {
+        inner.text
+    } else {
+        look.sign(inner, t.heading)
+    };
+    hero.wear(&look)
         .child(
             col()
                 .w_full()
@@ -473,7 +485,7 @@ fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, page: &StartPage, asks
                     text(headline.to_owned())
                         .key("start-pitch")
                         .font(TextStyle::new(19.0, 720.0))
-                        .color(t.heading)
+                        .color(heading)
                         .min_w(0.0)
                         .wrap(),
                 )
@@ -481,7 +493,7 @@ fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, page: &StartPage, asks
                     text(subtitle.to_owned())
                         .key("start-subtitle")
                         .font(TextStyle::new(12.5, 450.0))
-                        .color(t.muted)
+                        .color(inner.muted)
                         .min_w(0.0)
                         .wrap(),
                 ),
@@ -657,7 +669,7 @@ fn shortcut_button(
     motion::quick(interactive(
         row()
             .key(key.to_owned())
-            .h(36.0)
+            .tall(36.0, &look)
             .px(11.0)
             .gap(7.0)
             .radius(10.0)
@@ -745,73 +757,84 @@ fn home_card(t: &Theme, home: &Home, active: &str, node: Option<&UiNode>, sandbo
     let name = node.map_or(name, |n| n.text.as_str()).to_owned();
     let tagline = node.map_or(tagline, |n| n.detail.as_str()).to_owned();
     let on = active.eq_ignore_ascii_case(id);
-    motion::quick(interactive(
-        row()
-            .key(format!("start-keymap-{id}"))
-            .w_full()
-            .min_w(0.0)
-            .px(12.0)
-            .py(8.0)
-            .gap(10.0)
-            .radius(10.0)
-            .center_y()
-            .fill(if on { t.accent_soft } else { t.raised })
-            .border(1.0, if on { t.accent } else { t.hairline })
-            .hover_border(if on { t.accent } else { t.hairline_strong })
-            .press_scale(0.98)
-            .checked(on)
-            .label(format!("Use the {name} keymap"))
-            .help(format!("{tagline}. Try {}", chords.join(", ")))
-            .on_press(move |s: &mut UiState| {
-                s.host.command(sandbox_action(
-                    sandbox,
-                    id,
-                    UiCommand::SelectKeymap(id.to_owned()),
-                ));
-            })
-            .child(
-                el().w(26.0)
-                    .h(20.0)
-                    .radius(5.0)
-                    .center()
-                    .shrink_by(0.0)
-                    .fill(if on { t.accent } else { Color::TRANSPARENT })
-                    .border(1.0, if on { t.accent } else { t.hairline_strong })
-                    .child(
-                        text(badge)
-                            .font(TextStyle::new(10.0, 750.0).mono())
-                            .color(if on { t.on_accent } else { t.muted }),
-                    ),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(1.0)
-                    .child(
-                        text(name)
-                            .font(TextStyle::new(13.5, 650.0))
-                            .color(t.text)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(
-                        text(tagline)
-                            .key(format!("start-keymap-{id}-tagline"))
-                            .font(TextStyle::new(11.0, 450.0))
-                            .color(t.muted)
-                            .min_w(0.0)
-                            .truncate(),
-                    ),
-            )
-            .child(if on {
-                icons::glyph("check", 14.0, t.accent)
-            } else {
-                el()
-            }),
-        t,
-        "radio",
-    ))
+    let look = t.look(Part::Panel, None).frame();
+    let mark = t.look(Part::Badge, None);
+    let outside = t;
+    let t = &*t.inside(look.now());
+    let mut card = row()
+        .key(format!("start-keymap-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(10.0)
+        .radius(10.0)
+        .center_y()
+        .fill(if on { t.accent_soft } else { t.raised })
+        .border(1.0, if on { t.accent } else { t.hairline })
+        .hover_border(if on { t.accent } else { t.hairline_strong })
+        .press_scale(0.98)
+        .wear(&look)
+        .checked(on)
+        .label(format!("Use the {name} keymap"))
+        .help(format!("{tagline}. Try {}", chords.join(", ")))
+        .on_press(move |s: &mut UiState| {
+            s.host.command(sandbox_action(
+                sandbox,
+                id,
+                UiCommand::SelectKeymap(id.to_owned()),
+            ));
+        })
+        .child(
+            el().min_w(26.0)
+                .px(3.0)
+                .tall(20.0, &mark)
+                .radius(5.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(if on { t.accent } else { Color::TRANSPARENT })
+                .border(1.0, if on { t.accent } else { t.hairline_strong })
+                .wear(&mark)
+                .child(
+                    text(badge)
+                        .font(mark.font(TextStyle::new(10.0, 750.0).mono()))
+                        .color(if on { t.on_accent } else { t.muted })
+                        .ink(&mark)
+                        .nowrap(),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(name)
+                        .font(TextStyle::new(13.5, 650.0))
+                        .color(t.text)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(tagline)
+                        .key(format!("start-keymap-{id}-tagline"))
+                        .font(TextStyle::new(11.0, 450.0))
+                        .color(t.muted)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+        .child(if on {
+            icons::glyph("check", 14.0, t.accent)
+        } else {
+            el()
+        });
+    if on && !look.is_plain() {
+        // The chosen card keeps its sign, whatever border every panel has.
+        let width = look.now().border_width.map_or(1.0, f32::from).max(1.5);
+        card = card.border(width, t.accent);
+    }
+    motion::quick(interactive(card, outside, "radio"))
 }
 
 fn themes(t: &Theme, page: &StartPage, nodes: Option<&[&UiNode]>) -> El {
@@ -823,6 +846,8 @@ fn themes(t: &Theme, page: &StartPage, nodes: Option<&[&UiNode]>) -> El {
         .min_w(0.0)
         .flex_wrap()
         .gaps(8.0, 8.0);
+    // Its colours show the theme, so a rule for buttons only gives the shape.
+    let look = t.look(Part::Button, None).shape_only();
     let choices: Vec<_> = match nodes {
         Some(nodes) => nodes
             .iter()
@@ -841,6 +866,7 @@ fn themes(t: &Theme, page: &StartPage, nodes: Option<&[&UiNode]>) -> El {
                 .unwrap_or_else(|| ThemePalette::named(id)),
         );
         let on = page.theme.eq_ignore_ascii_case(id);
+        let chosen = look.now().border_width.map_or(1.5, f32::from).max(1.5);
         r = r.child(motion::quick(interactive(
             row()
                 .key(format!("start-theme-{id}"))
@@ -850,10 +876,9 @@ fn themes(t: &Theme, page: &StartPage, nodes: Option<&[&UiNode]>) -> El {
                 .radius(10.0)
                 .center_y()
                 .fill(p.bg)
-                .border(
-                    if on { 1.5 } else { 1.0 },
-                    if on { t.accent } else { t.hairline_strong },
-                )
+                .border(1.0, t.hairline_strong)
+                .wear(&look)
+                .worn_border(on.then_some((chosen, t.accent)))
                 .hover_border(t.accent)
                 .press_scale(0.98)
                 .checked(on)
@@ -877,7 +902,7 @@ fn themes(t: &Theme, page: &StartPage, nodes: Option<&[&UiNode]>) -> El {
                 )
                 .child(
                     text(name)
-                        .font(TextStyle::new(12.5, 600.0))
+                        .font(look.font(TextStyle::new(12.5, 600.0)))
                         .color(p.text)
                         .nowrap(),
                 )
@@ -890,6 +915,9 @@ fn themes(t: &Theme, page: &StartPage, nodes: Option<&[&UiNode]>) -> El {
 }
 
 fn recents(t: &Theme, page: &StartPage) -> El {
+    let panel = t.look(Part::Panel, None).frame();
+    let outside = t;
+    let t = &*t.inside(panel.now());
     if page.recent.is_empty() {
         return row()
             .key("start-recents-empty")
@@ -901,6 +929,7 @@ fn recents(t: &Theme, page: &StartPage) -> El {
             .radius(10.0)
             .center_y()
             .border(1.0, t.hairline)
+            .wear(&panel)
             .child(icons::glyph("folder", 14.0, t.dim))
             .child(
                 text("No recent projects yet.")
@@ -917,13 +946,14 @@ fn recents(t: &Theme, page: &StartPage) -> El {
         .radius(10.0)
         .fill(t.raised)
         .border(1.0, t.hairline)
-        .clip_rounded(10.0);
+        .wear(&panel)
+        .clip_rounded(panel.now().radius.map_or(10.0, f32::from));
     for (i, p) in page.recent.iter().enumerate() {
         if i > 0 {
             c = c.child(el().w_full().h(1.0).fill(t.hairline));
         }
         let path = p.path.clone();
-        let look = t.row_look(false);
+        let look = outside.row_look(false);
         c = c.child(interactive(
             row()
                 .key(format!("start-recent-{i}"))
