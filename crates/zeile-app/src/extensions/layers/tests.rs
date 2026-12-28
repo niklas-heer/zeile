@@ -307,3 +307,34 @@ fn a_remapped_colon_changes_nothing_behind_the_quit_question() {
     assert_eq!(e.text(), before);
     assert!(e.c.ws.command_line().is_some() && e.c.quit_confirm().is_none());
 }
+
+#[test]
+fn the_pause_key_drops_a_paste_that_a_key_of_a_plugin_started() {
+    for presses in [1, 2] {
+        let mut e = Editor::open("pause-paste", "abc");
+        e.c.use_system_clipboard();
+        e.plugin("paster", r#"keys: ["g z": "paste_after"]"#);
+        let theirs = e.ask("gz");
+        let own = e.ask("p");
+        // The person has pasted since, and the answer to the first is late.
+        let late = theirs.clone().map(zeile_ui_rune::PasteRequest::overtaken);
+        for _ in 0..presses {
+            pause(&mut e);
+        }
+        e.c.paste(theirs, Some("X"));
+        e.c.paste(late, Some("Y"));
+        assert_eq!(e.text(), "abc", "{presses}");
+        // What the person asked for with their own key still comes.
+        e.c.paste(own, Some("Z"));
+        assert_eq!(e.text(), "aZbc", "{presses}");
+    }
+    // Without the way out it arrives, and so does one that is asked for afterwards.
+    let mut e = Editor::open("pause-paste", "abc");
+    e.c.use_system_clipboard();
+    e.plugin("paster", r#"keys: ["g z": "paste_after"]"#);
+    pause(&mut e);
+    pause(&mut e);
+    let request = e.ask("gz");
+    e.c.paste(request, Some("X"));
+    assert_eq!(e.text(), "aXbc");
+}

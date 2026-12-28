@@ -165,8 +165,8 @@ fn an_answer_that_comes_after_the_next_paste_began_is_only_text() {
     answer(&mut rt, reads[1].id, "2");
     assert_eq!(text(&rt), "a1b\n", "and takes that back");
     let host = rt.state.host_as::<SimpleHost>().unwrap();
-    let ids: Vec<u64> = host.pasted().iter().map(|r| r.id).collect();
-    assert_eq!(ids, [0, 2]);
+    let answers: Vec<_> = host.pasted().iter().map(|r| (r.id, r.overtaken)).collect();
+    assert_eq!(answers, [(1, true), (2, false)]);
 }
 
 #[test]

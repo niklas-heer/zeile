@@ -987,6 +987,8 @@ impl EditorHost for SimpleHost {
             self.paste_request = Some(PasteRequest {
                 command: req.command.clone(),
                 id: self.pastes,
+                by_others: false,
+                overtaken: false,
             });
         }
         self.version += 1;

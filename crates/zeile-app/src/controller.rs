@@ -385,6 +385,11 @@ pub struct Controller {
     paste_request: Option<PasteRequest>,
     /// Pastes that asked for the clipboard so far.
     pub(crate) pastes: u64,
+    /// The key that runs a command now belongs to a plugin or a live session.
+    pub(crate) others_key: bool,
+    /// The latest paste when the person last pressed the way out. What a key of a plugin
+    /// asked for until then is dropped.
+    pub(crate) stopped_pastes: u64,
     /// The system dialog to show next.
     pub(crate) open_dialog: Option<OpenDialog>,
     pub(crate) chosen_keymap: Option<KeymapPreset>,
@@ -576,6 +581,8 @@ impl Controller {
             shortcuts_requested: false,
             paste_request: None,
             pastes: 0,
+            others_key: false,
+            stopped_pastes: 0,
             open_dialog: None,
             chosen_keymap: None,
             outline_cursor: None,
@@ -2322,6 +2329,8 @@ impl Controller {
                 self.paste_request = Some(PasteRequest {
                     command: req.command.clone(),
                     id: self.pastes,
+                    by_others: self.others_key,
+                    overtaken: false,
                 });
                 self.extensions.advice.forget_paste();
             }
@@ -3784,11 +3793,13 @@ impl EditorHost for Controller {
         };
         if escape {
             self.extensions.advice.quiet(quiet);
+                    self.others_key = run.by_others();
         }
         // A composition belongs to Insert mode in the buffer; leaving it (or opening an
         // overlay) drops whatever the input method still showed.
         if self.ws.ime_preedit().is_some()
             && (self.ws.mode() != Mode::Insert || self.overlay.is_some())
+        self.others_key = false;
         {
             self.ws.set_ime_preedit(None);
         }
@@ -3816,7 +3827,12 @@ impl EditorHost for Controller {
 
     fn paste(&mut self, request: Option<PasteRequest>, text: Option<&str>) {
         self.note_input();
-        let rest = request.as_ref().and_then(|r| self.resume_advised(r.id));
+        let stopped = |r: &PasteRequest| r.by_others && r.id <= self.stopped_pastes;
+        if request.as_ref().is_some_and(stopped) {
+            return;
+        }
+        let latest = request.as_ref().filter(|r| !r.overtaken).map(|r| r.id);
+        let rest = latest.and_then(|id| self.resume_advised(id));
         let out = match request {
             Some(request) => self.ws.paste_clipboard(request.command, text),
             None => self.ws.paste_clipboard_at_caret(text),

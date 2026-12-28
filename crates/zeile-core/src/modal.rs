@@ -3228,6 +3228,24 @@ impl Keymap {
         self.marks.get(&(mode, keys.to_vec()))
     }
 
+    /// Whether a plugin or a live session bound the keys that `key` completes in `mode`.
+    /// Ask before [`Self::feed`], which forgets the keys before it.
+    #[must_use]
+    pub fn bound_by_others(&self, mode: Mode, key: KeyInput) -> bool {
+        if self.marks.is_empty() {
+            return false;
+        }
+        let mut keys = if self.pending_mode == mode {
+            self.pending.clone()
+        } else {
+            Vec::new()
+        };
+        keys.push(key.normalized());
+        self.marks
+            .get(&(mode, keys))
+            .is_some_and(|mark| mark.owner != CONFIG_OWNER)
+    }
+
     /// Applies user overrides from `config.mr`. Keys are `"[mode:]keys"`
     /// (mode is `normal`, `insert`, or `select`; default `normal`) in the
     /// home's notation (`M-x` is Alt+x in Emacs and Doom), values are
@@ -3523,6 +3541,8 @@ pub struct KeyRun {
     /// For the key trace.
     key: KeyInput,
     mode: Mode,
+    /// A plugin or a live session bound the key.
+    by_others: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3540,6 +3560,12 @@ impl KeyRun {
     #[must_use]
     pub const fn command(&self) -> &CommandId {
         &self.command
+    }
+
+    /// Whether a plugin or a live session gave the key this command.
+    #[must_use]
+    pub const fn by_others(&self) -> bool {
+        self.by_others
     }
 }
 
@@ -4184,6 +4210,7 @@ impl Workspace {
     /// host can step in between. Text goes straight into the buffer.
     pub fn resolve_key(&mut self, key: KeyInput, filter: impl FnOnce(String) -> String) -> KeyStep {
         let mode = self.mode;
+        let by_others = mode != Mode::CommandLine && self.keymap.bound_by_others(mode, key);
         let done = match self.key_meaning(key, filter) {
             Ok((command, by)) => {
                 return KeyStep::Run(KeyRun {
@@ -4191,6 +4218,7 @@ impl Workspace {
                     by,
                     key,
                     mode,
+                    by_others,
                 });
             }
             Err(done) => done,
@@ -4207,6 +4235,7 @@ impl Workspace {
             by,
             key,
             mode,
+            by_others: _,
         } = run;
         let mut what = None;
         let outcome = match by {

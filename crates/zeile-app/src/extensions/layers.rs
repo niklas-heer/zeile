@@ -422,6 +422,7 @@ impl Controller {
         self.settle_layers();
         self.settle_suspension(
             "Only your own setup is on",
+        self.stopped_pastes = self.pastes;
             &format!(
                 "Styles, keys, modes, commands and popups of plugins and live sessions are off. \
                  {WAY_OUT} brings them back."

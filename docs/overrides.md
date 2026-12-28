@@ -87,6 +87,8 @@ It makes no difference how the command was started: by a key, from the palette, 
 
 A paste may wait for the text from another app. If you edit the text meanwhile, your edit stays its own undo step. An `After` action then runs when the text arrives. It does not run if its plugin was changed, reloaded or switched off meanwhile, or if you pasted again.
 
+If a key of a plugin or a live session started the paste, `Ctrl+Alt+Escape` drops it. The text does not arrive, also after you bring the plugins back. A paste you started with your own key still arrives.
+
 Your action has 2 ms. If it fails or takes longer, Zeile drops what it changed and runs the built-in command, so a key press always does something. The same happens if one of its changes is not possible, such as an edit outside the text or a file that does not exist. Then Zeile makes none of them. After three failures within five seconds, Zeile switches the overrides of that plugin off and tells you. They come back when its code changes.
 
 ## Draw a popup

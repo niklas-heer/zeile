@@ -102,7 +102,7 @@ impl Editor {
     }
 
     /// Presses `keys` and takes the clipboard request they made.
-    fn ask(&mut self, keys: &str) -> Option<PasteRequest> {
+    pub(crate) fn ask(&mut self, keys: &str) -> Option<PasteRequest> {
         self.keys(keys);
         self.c.take_paste_request()
     }
