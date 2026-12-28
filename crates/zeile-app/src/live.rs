@@ -42,7 +42,7 @@ use zeile_protocol::live::{
     LiveAnswer, LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule, LiveOutcome,
     LivePlace, LiveReply, LiveRequest, LiveStatus, live_plugin_name,
 };
-use zeile_protocol::{PanelLayout, PluginView, REPLACEABLE_SURFACES, SidebarSide};
+use zeile_protocol::{POPUP_SURFACES, PanelLayout, PluginView, REPLACEABLE_SURFACES, SidebarSide};
 use zeile_services::live::{LiveConn, LiveEvent, LiveServer};
 use zeile_ui_rune::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveLayoutRequest,
@@ -405,14 +405,14 @@ fn check_place(place: Option<&LivePlace>) -> Result<(), LiveError> {
             ),
         ));
     }
-    if REPLACEABLE_SURFACES.contains(&id.as_str()) {
-        return Ok(());
-    }
-    let known: Vec<&str> = REPLACEABLE_SURFACES
-        .iter()
-        .copied()
+    let known: Vec<&str> = [REPLACEABLE_SURFACES, POPUP_SURFACES]
+        .concat()
+        .into_iter()
         .filter(|s| !own.contains(s))
         .collect();
+    if known.contains(&id.as_str()) {
+        return Ok(());
+    }
     Err(LiveError::new(
         LiveErrorCode::NotFound,
         format!(
@@ -1292,20 +1292,23 @@ impl Controller {
 
     /// The live module that stands in for `surface`: the one put there last.
     pub(crate) fn live_replacement(&self, surface: Surface) -> Option<String> {
-        self.live
-            .placed
-            .iter()
-            .rev()
-            .find(|name| {
-                self.plugins
-                    .plugin(name)
-                    .filter(|p| p.is_runnable())
-                    .and_then(|p| p.live())
-                    .is_some_and(
-                        |live| matches!(&live.place, LivePlace::Replace(id) if id == surface.id()),
-                    )
-            })
-            .cloned()
+        self.placed_at(surface.id()).cloned()
+    }
+
+    /// The same for a surface or a popup by its id.
+    pub(crate) fn placed_at(&self, id: &str) -> Option<&String> {
+        self.live.placed.iter().rev().find(|name| {
+            self.plugins
+                .plugin(name)
+                .filter(|p| p.is_runnable())
+                .and_then(|p| p.live())
+                .is_some_and(|live| matches!(&live.place, LivePlace::Replace(at) if at == id))
+        })
+    }
+
+    /// Whether a client waits for the person to let it in.
+    pub(crate) fn asks_to_connect(&self) -> bool {
+        self.live_grant_prompt().is_some()
     }
 
     /// The live module that belongs where the panel of `plugin` is open.

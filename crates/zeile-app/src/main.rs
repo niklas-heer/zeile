@@ -28,6 +28,7 @@ mod plugin_catalog;
 mod plugin_editing;
 mod plugin_storage;
 mod plugins;
+mod popup;
 mod projections;
 mod registry;
 mod replacements;

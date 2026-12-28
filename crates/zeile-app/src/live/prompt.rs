@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::live::LivePlace;
-use zeile_protocol::{CapabilityKind, CapabilitySummary, capability_of};
+use zeile_protocol::{CapabilityKind, CapabilitySummary, POPUP_SURFACES, capability_of};
 use zeile_ui_rune::{CapabilityAsk, LiveNeed, LiveNews};
 
 use super::side_of;
@@ -53,14 +53,15 @@ fn wishes(request: &ApprovalRequest) -> &'static str {
     }
 }
 
-/// `todos panel`, or `lines item` for what sits in a bar or in the text.
+/// `todos panel`, `list popup`, or `lines item` for what sits in a bar or in the text.
 pub(super) fn thing(module: &str, place: &LivePlace) -> String {
-    let panel = side_of(place).is_some() || matches!(place, LivePlace::Replace(_));
-    format!(
-        "{} {}",
-        bare(module).replace('_', " "),
-        if panel { "panel" } else { "item" }
-    )
+    let what = match place {
+        LivePlace::Replace(id) if POPUP_SURFACES.contains(&id.as_str()) => "popup",
+        LivePlace::Replace(_) => "panel",
+        _ if side_of(place).is_some() => "panel",
+        _ => "item",
+    };
+    format!("{} {what}", bare(module).replace('_', " "))
 }
 
 /// Everything `asks` reaches, one plain line each.

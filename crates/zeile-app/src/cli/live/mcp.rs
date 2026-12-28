@@ -657,7 +657,8 @@ fn tools() -> Vec<Value> {
                         "Where the panel goes: right, left, top, bottom, floating, or surfaces \
                          for modules that only add bar items, marks or commands. \
                          `replace:SURFACE` stands in for a part of the window, such as \
-                         `replace:status_line`. Leave out to keep the current place."),
+                         `replace:status_line`, or draws a popup with its pure `popup` export, \
+                         such as `replace:completion`. Leave out to keep the current place."),
                     "note": text("One line about this change for the person, such as `Bigger timer digits`."),
                     "base": {
                         "type": "integer",

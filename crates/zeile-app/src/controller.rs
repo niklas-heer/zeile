@@ -445,6 +445,8 @@ pub struct Controller {
     pub(crate) agents: AgentStudio,
     /// Live sessions and the worker that prepares plugin versions.
     pub(crate) live: LiveState,
+    /// Popups a plugin draws.
+    pub(crate) popups: RefCell<crate::popup::Popups>,
 }
 
 impl Controller {
@@ -608,6 +610,7 @@ impl Controller {
             config_studio: ConfigStudio::default(),
             agents,
             live: LiveState::default(),
+            popups: RefCell::default(),
         };
         c.live.work.reload_in_place = !c.opts.system;
         for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
@@ -3282,6 +3285,14 @@ impl EditorHost for Controller {
         self.styles.stack()
     }
 
+    fn draws_popup(&self, surface: &str) -> bool {
+        self.popup_is_drawn(surface)
+    }
+
+    fn draw_popup(&self, data: &zeile_protocol::PopupData) -> Option<Rc<UiDocument>> {
+        self.popup_document(data)
+    }
+
     fn workspace_epoch(&self) -> u64 {
         self.workspace_epoch
     }
@@ -3559,6 +3570,7 @@ impl EditorHost for Controller {
         self.poll_live();
         self.refresh_styles();
         self.poll_extensions();
+        self.poll_popups();
         self.poll_wrapped_export();
         self.expire_toasts();
         if (now_secs - self.last_branch_check).abs() >= BRANCH_INTERVAL {

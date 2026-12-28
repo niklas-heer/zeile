@@ -25,6 +25,7 @@ use crate::controller::{Controller, ControllerOptions};
 mod edit;
 mod held;
 mod kept;
+mod popup;
 mod sheet;
 
 /// A panel with a counter. `label` tells versions apart, `step` is what one press adds.

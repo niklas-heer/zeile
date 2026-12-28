@@ -411,14 +411,19 @@ fn parse_place(text: &str) -> Result<LivePlace, String> {
         "bottom" => LivePlace::Bottom,
         "floating" => LivePlace::Floating,
         _ => match text.strip_prefix("replace:") {
-            Some(surface) if zeile_protocol::REPLACEABLE_SURFACES.contains(&surface) => {
-                LivePlace::Replace(surface.to_owned())
-            }
             Some(surface) => {
-                return Err(format!(
-                    "`{surface}` cannot be replaced. Choose one of: {}",
-                    zeile_protocol::REPLACEABLE_SURFACES.join(", ")
-                ));
+                let known = [
+                    zeile_protocol::REPLACEABLE_SURFACES,
+                    zeile_protocol::POPUP_SURFACES,
+                ]
+                .concat();
+                if !known.contains(&surface) {
+                    return Err(format!(
+                        "`{surface}` cannot be replaced. Choose one of: {}",
+                        known.join(", ")
+                    ));
+                }
+                LivePlace::Replace(surface.to_owned())
             }
             None => {
                 return Err(format!(

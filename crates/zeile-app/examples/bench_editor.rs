@@ -70,6 +70,7 @@ mod app {
     pub(crate) mod plugin_editing;
     pub(crate) mod plugin_storage;
     pub(crate) mod plugins;
+    pub(crate) mod popup;
     pub(crate) mod projections;
     pub(crate) mod registry;
     pub(crate) mod replacements;
@@ -3441,6 +3442,126 @@ fn bench_style_change_frame(scale: ScaleConfig, rust_100k: &str) -> BenchResult 
     res
 }
 
+/// A frame that shows another page of a completion list: drawn natively, and by a plugin.
+/// The third measures the plugin alone.
+fn bench_popup_suite(cli: &CliConfig, scale: ScaleConfig) -> Vec<BenchResult> {
+    const ROWS: usize = 200;
+    let item = |i: usize| zeile_protocol::PopupItem {
+        label: format!("suggestion_{i}"),
+        detail: format!("fn(usize) -> Option<Item{i}>"),
+        kind: "function".into(),
+        ..Default::default()
+    };
+    let workload = |detail: &str| WorkloadSize {
+        lines: Some(ROWS),
+        ops: Some(1),
+        detail: detail.into(),
+        ..WorkloadSize::default()
+    };
+    let mut out = Vec::new();
+    for (name, replaced) in [
+        ("popup_completion_native", false),
+        ("popup_completion_replaced", true),
+        ("popup_completion_run", true),
+    ] {
+        if !matches_filter(cli, name) {
+            continue;
+        }
+        let mut e = FrameEditor::new(name);
+        if replaced {
+            let path = e.dir.path().join("plugins/calm_popups.mr");
+            let source = include_str!("../../../examples/calm_popups/src/calm_popups.mr");
+            fs::write(&path, source).expect("write the popup plugin");
+            let plugins = &mut e.c.plugins;
+            plugins.load_from_file("calm_popups", &path).expect("load");
+            if !plugins
+                .plugin("calm_popups")
+                .is_some_and(|p| p.is_runnable())
+            {
+                plugins.approve_plugin("calm_popups").expect("approve");
+            }
+            let mut config = e.c.config.config().clone();
+            let to = "calm_popups".to_owned();
+            config.replacements.insert("completion".into(), to);
+            assert!(e.c.use_config(&config));
+        }
+        let meta = |description, detail: &str| BenchMeta {
+            name,
+            category: "popup",
+            description,
+            warmups: scale.warmups,
+            samples: scale.samples.max(60),
+            workload: workload(detail),
+            assertions: vec!["the popup shows the new page".into()],
+        };
+        let mut step = 0;
+        if name == "popup_completion_run" {
+            out.push(measure_samples(
+                meta("A plugin draws a page of 14 suggestions", "the run alone"),
+                || (),
+                |()| {
+                    step += 1;
+                    let data = zeile_protocol::PopupData {
+                        surface: "completion".into(),
+                        items: (step..step + 14).map(item).collect(),
+                        selected: 3,
+                        first: step,
+                        total: ROWS,
+                        ..Default::default()
+                    };
+                    assert!(e.c.draw_popup(&data).is_some(), "the plugin drew it");
+                },
+                |()| {},
+            ));
+            continue;
+        }
+        let items = (0..ROWS)
+            .map(item)
+            .map(|i| zeile_services::LspCompletionItem {
+                insert_text: i.label.clone(),
+                label: i.label,
+                detail: Some(i.detail),
+                kind: i.kind,
+                text_edit: None,
+                additional_text_edits: Vec::new(),
+            });
+        let buffer = e.c.ws.active_buffer_id();
+        let revision = e.c.ws.active_document().expect("a text").revision();
+        let list = overlay::OverlayState::completion(items.collect(), buffer, revision);
+        e.c.set_overlay(list);
+        let FrameEditor { c, dir, .. } = e;
+        let mut rt = zeile_ui_rune::build_app(Box::new(c), LaunchSpec::default())
+            .headless_runtime((1440.0, 900.0), Default::default());
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        out.push(measure_samples(
+            meta(
+                "Move down in a list of suggestions and draw the frame",
+                "one key and one frame",
+            ),
+            || (),
+            |()| {
+                step += 1;
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Down,
+                    mods: rune::Mods::default(),
+                });
+                rt.frame(1.0 / 60.0);
+            },
+            |()| {},
+        ));
+        let drawn = rt.elements().into_iter().any(|e| {
+            e.text
+                .is_some_and(|t| t == format!("{} of {ROWS}", step % ROWS + 1))
+        });
+        assert_eq!(drawn, replaced, "who draws the list");
+        drop(rt);
+        drop(dir);
+    }
+    out
+}
+
 // ----- Display helper for human output --------------------------------------
 
 fn format_workload_short(w: &WorkloadSize) -> String {
@@ -3549,6 +3670,9 @@ const ALL_BENCHMARKS: &[(&str, &str)] = &[
     ("live_typing_frame", "live"),
     ("style_resolve", "style"),
     ("style_change_frame", "style"),
+    ("popup_completion_replaced", "popup"),
+    ("popup_completion_run", "popup"),
+    ("popup_completion_native", "popup"),
     ("ui_layout_code_100k", "ui_layout"),
     ("ui_layout_code_styled", "ui_layout"),
     ("ui_layout_markdown_rich", "ui_layout"),
@@ -3755,6 +3879,13 @@ fn main() {
                 "disabled via --no-ui".to_owned(),
             ));
         }
+    }
+
+    if ["replaced", "run", "native"]
+        .iter()
+        .any(|n| matches_filter(&cli, &format!("popup_completion_{n}")))
+    {
+        results.extend(bench_popup_suite(&cli, scale));
     }
 
     if matches_filter(&cli, "ui_layout_code_100k") {

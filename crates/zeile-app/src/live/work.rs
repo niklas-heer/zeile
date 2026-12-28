@@ -440,7 +440,8 @@ impl Controller {
                 let (snapshot, parts) = self.live_snapshot(&name, "", &reaches);
                 seen = parts;
                 let scope = self.live.sessions.scope(&put.session);
-                self.plugins.live_job(
+                let place = put.place.clone().unwrap_or_else(|| self.place_of(&name));
+                let job = self.plugins.live_job(
                     &put.session,
                     &name,
                     std::mem::take(&mut put.source),
@@ -448,7 +449,8 @@ impl Controller {
                     put.reset,
                     scope,
                     snapshot,
-                )
+                );
+                job.map(|job| job.placed(place))
             }
             Task::Edit(edit) => {
                 self.follow_live_modules();
