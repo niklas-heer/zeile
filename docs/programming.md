@@ -161,6 +161,8 @@ Use `open_plugin_buffer:task_board` for a keyboard-driven split. Use `inspect_pl
 | --- | --- |
 | Add a palette entry | Map an action name to a label in `Extensions.commands`. |
 | Define a mode | Set `mode` and `mode_keys`. Each key maps to one action. Unbound keys fall through to your keymap. |
+| Bind keys everywhere | Set `keys`. See [Change keys and built-in commands](#change-keys-and-built-in-commands). |
+| Change a built-in command | Set `advice`. See [Change keys and built-in commands](#change-keys-and-built-in-commands). |
 | Follow edits | Map `enter`, `change`, `selection`, `save`, `pane` or `mode` to an action in `hooks`. |
 | Add controls around the document | Set `live: true` and return `surfaces` from `view`. Use `status`, `toolbar`, `tab`, `breadcrumb`, `context`, `gutter` or `inline`. The last two take a zero-based source line. |
 | Build a panel | Return an `editor.UiDocument` with `layout: "sidebar"` or `layout: "canvas"`. Child and root indices refer to its flat `nodes` list. |
@@ -169,6 +171,32 @@ Use `open_plugin_buffer:task_board` for a keyboard-driven split. Use `inspect_pl
 Zeile evaluates the optional pure `extensions()` export when loading a plugin. Automatic hooks observe changes between frames, so several keystrokes may produce one change event. The action carries the event name in `text_arg` and source buffer ID in `int_arg`. A hook can update the plugin’s state. The broker refuses edits, navigation and background requests from hooks.
 
 A replacement can target `start`, `git`, `agent`, `settings`, `file_picker`, `project_picker`, `buffer_picker`, `global_search`, `theme_picker`, `keymap_picker`, `outline`, `diagnostics`, `file_tree` or `wrapped`. You can also replace `git_status`, `org_mode`, `vault_graph`, `agent_studio`, `terminal_panel`, `forge_reviews` and `editing`. These names select plugin panels. Use `status_line`, `toolbar`, `tabs` or `breadcrumb` to [replace a bar](chrome.md). Replacing the terminal panel leaves the terminal session running. Replacing a tool leaves commands you bound explicitly to the original plugin intact. A missing, unapproved or failing replacement falls back to the built-in tool. The command palette, Inspector, plugin manager and approval dialogs remain available to recover your configuration.
+
+## Change keys and built-in commands
+
+A plugin can bind keys outside of a mode, and run one of its actions around a built-in command. Declare both in `extensions()`:
+
+```morrow
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        commands: ["tidy": "Tidy up the line", "archive": "Move the line to the archive"],
+        keys: ["g z": "tidy", "insert:C-j": "move_down"],
+        advice: [
+            editor.Advice(command: "delete_line", kind: editor.AdviceKind::Instead, action: "archive"),
+        ],
+    )
+}
+```
+
+The value in `keys` is one of your own `commands`, or a command as in `keybindings`. A key counts in normal mode unless it starts with `insert:` or `select:`. Your keys lie over those of `config.mr` and of the plugins listed before yours. If one of them is wrong, Zeile uses none of them and tells the user why.
+
+`Before` and `After` run your action next to the command. `Instead` runs it in place of the command. If several plugins declare `Instead` for one command, the last one in the `plugins` list counts. The action gets the name of the command in `text_arg` and 1 in `int_arg`. It runs however the user starts the command: with a key, from the palette, on the `:` line or with a button.
+
+Call `editor.call_original()` in an `Instead` action to run the built-in command as well. It runs once, after the edits your action proposed. One undo takes back your edits and those of the command.
+
+The action runs while the user waits for the key press, so it gets 50,000 units of fuel and 2 milliseconds. If it fails or takes longer, Zeile drops its edits and the built-in command runs as usual. Zeile switches the advice of a plugin off after three failures within five seconds. In such an action you can request a timer or `zeile.compute`, but no other work.
+
+The user approves the keys and commands when they approve the plugin. No plugin can take `Escape`, or change commands that save, undo, quit, type text or open the command palette. `Ctrl+Alt+Escape` switches everything here off, and on again.
 
 ## Ask for text from a command
 

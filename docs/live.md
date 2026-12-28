@@ -186,13 +186,16 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | --- | --- | --- |
 | **Undo** | Takes back the last change: code, saved state and place. To go back further, click an older change in the bar and choose the button that undoes the newer ones. | `:live undo` |
 | **Edit code** | Opens the code of a module in a tab, so that you can [change it yourself](#edit-the-code-yourself). | `:live edit todos` |
-| **Pause** | Hides and stops all live modules and look changes, and refuses new ones. Your files are not affected. | `:live pause` |
+| **Pause** | Hides and stops all live modules, look changes and keys, and refuses new ones. Your files are not affected. | `:live pause` |
 | **Resume** | Brings them back. | `:live resume` |
 | **Keep** | Turns live modules into plugins after you approve them. Nothing is written to your plugins folder before that. If only the look changed, it writes that to `config.mr`. | `:live keep` |
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
+| **Keep the keys** | Writes the keys a client bound to `keybindings` in `config.mr`. Click a change of keys in the bar to find this button. | `:live keep keys` |
 | **End** | Stops the agents, disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
-`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click, the command, or Enter in the Ask field once you typed a wish.
+`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) works at any time and in every window, also while Zeile asks you something. It switches off the styles, keys, command changes and popups of every plugin and pauses live changes. What you set in `config.mr` stays. Use it when something gets in your way. Press it again to bring everything back. If live changes were paused before, they stay paused. If a client is just asking to connect, this also denies it.
+
+**Resume**, `:live resume`, or Enter in the Ask field once you typed a wish also bring everything back.
 
 `:live end` ends at once, without a second question.
 
@@ -201,6 +204,22 @@ If you wrote `config.mr` yourself, Zeile does not edit it. **Keep** then shows y
 To put a panel aside without removing it, [close it](layout.md#close-a-panel-and-open-it-again) with the `x` in its header or with “Close panel” in the command palette. The module keeps running, and its changes stay in the bar. Search for “Open panel” to get it back. New versions of the module do not open it. Zeile tells the agent that you closed it.
 
 A live module stays when its client disconnects. You can still undo, keep or end it.
+
+## Try a key
+
+A client can bind keys for as long as its session lasts. Type this at the `zeile live` prompt, or ask an agent for it:
+
+```text
+zeile> :bind C-y toggle_zen_mode
+zeile> :bind insert:C-j move_down
+zeile> :bind C-y null
+```
+
+A key counts in normal mode unless you put `insert:` or `select:` in front. The command is one you could write in `keybindings`, or `MODULE:COMMAND` for a command of a live module. `null` gives the key back. `:api bind` followed by a word searches the commands.
+
+A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. Your yes holds until you undo the change or end the session.
+
+A client cannot take `Escape`, or a key that saves, undoes, quits, opens the command palette or gives you back a working Zeile. If one key of a request is wrong, none of them changes.
 
 ## Change something you kept
 
@@ -236,7 +255,7 @@ Your edits last as long as the module. To have them next time, choose **Keep**. 
 
 You choose one of two answers when a client connects.
 
-- **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
+- **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, [bind keys that did nothing before](#try-a-key), move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
 - **Allow the interface and text edits.** The same, and its buttons may edit open files when you press them.
 
 You can allow a client less when it connects again, or switch a thread in Agent Studio to **Window**. That also counts for what it made before. A module that edits text then stops, and Zeile asks you whether it may go on. Until you say yes, the client does not see what the module shows either. If you say no, the version before it comes back. Your no counts for one version, even when the one before has the same code. If that one needs your permission too, Zeile asks you about it next. The module goes when there is no earlier version.
@@ -248,6 +267,7 @@ If you choose **Deny**, Zeile refuses that client for 20 seconds without asking 
 Some things need another answer from you for each module:
 
 - edit an open file, if you allowed the interface only
+- change what a key or a built-in command does
 - read other files, fetch a web page, or read a terminal, a pull request or an agent's conversation
 - run something in a terminal, change Git or a pull request, or switch the project
 - send a signal to an installed plugin
