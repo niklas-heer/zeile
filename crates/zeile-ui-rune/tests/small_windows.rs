@@ -355,3 +355,21 @@ fn studio() -> AgentStudioView {
         ..AgentStudioView::default()
     }
 }
+
+#[test]
+fn the_next_keys_stay_in_the_smallest_window_and_scroll() {
+    for plugin in [false, true] {
+        let mut host = host();
+        if plugin {
+            host.set_popup("which_key", Box::new(calm));
+        }
+        host.handle_key(KeyInput::char(' '));
+        let mut rt = runtime(host, SMALLEST);
+        for size in [SMALLEST, (420.0, 700.0), (720.0, 400.0)] {
+            resize(&mut rt, size);
+            let all = rt.elements();
+            assert_seen(&el(&all, "pending-infobox"), size);
+            assert_seen(&el(&all, "whichkey-crumb"), size);
+        }
+    }
+}
