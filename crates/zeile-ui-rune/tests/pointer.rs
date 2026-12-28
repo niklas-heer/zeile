@@ -204,3 +204,56 @@ fn rich_markdown_selects_its_source_text() {
         "X\n\n- [ ] a task\n\n\n\nThe end.\n"
     );
 }
+
+fn type_text(rt: &mut Runtime<UiState>, text: &str) {
+    rt.key(KeyEvent {
+        key: Key::Text(text.into()),
+        mods: Mods::default(),
+    });
+    frames(rt, 2);
+}
+
+#[test]
+fn a_click_ends_the_selection_and_typing_replaces_nothing() {
+    let mut rt = runtime(KeymapPreset::VsCode, TEXT, false);
+    let word = cell(&rt, 0, 5);
+    click(&mut rt, word);
+    click(&mut rt, word);
+    assert_eq!(selected(&rt), "alpha");
+    let (x, y) = cell(&rt, 0, 6);
+    let before_p = (x - column(&rt) * 0.4, y);
+    frames(&mut rt, 60);
+    click(&mut rt, before_p);
+    assert_eq!(ws(&rt).mode(), Mode::Insert);
+    type_text(&mut rt, "Q");
+    let text = ws(&rt).active_text().unwrap().to_string();
+    assert!(text.starts_with("let alQpha = 1;\n"), "{text:?}");
+}
+
+#[test]
+fn a_click_ends_the_selection_where_keys_are_commands() {
+    for preset in [KeymapPreset::Helix, KeymapPreset::Neovim] {
+        let mut rt = runtime(preset, TEXT, false);
+        let word = cell(&rt, 0, 5);
+        click(&mut rt, word);
+        click(&mut rt, word);
+        frames(&mut rt, 60);
+        let p = cell(&rt, 0, 6);
+        click(&mut rt, p);
+        assert_eq!(ws(&rt).mode(), Mode::Normal);
+        type_text(&mut rt, "l");
+        type_text(&mut rt, "l");
+        assert_eq!(selected(&rt), "a", "{preset:?}");
+    }
+}
+
+#[test]
+fn a_drag_from_insert_mode_takes_the_characters_it_covers() {
+    let mut rt = runtime(KeymapPreset::Helix, TEXT, false);
+    type_text(&mut rt, "i");
+    assert_eq!(ws(&rt).mode(), Mode::Insert);
+    let (w, (x, y)) = (column(&rt), cell(&rt, 1, 4));
+    press(&mut rt, (x - w * 0.4, y));
+    drag_to(&mut rt, (x + w * 3.4, y));
+    assert_eq!(selected(&rt), "beta");
+}

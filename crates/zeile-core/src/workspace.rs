@@ -1327,9 +1327,12 @@ impl Workspace {
         true
     }
 
-    /// Shows `id` in the active pane with a fresh selection. Markdown and Org
-    /// open in their rich projections.
+    /// Shows `id` in the active pane with a fresh selection, which ends Select mode. Markdown
+    /// and Org open in their rich projections.
     pub fn show_buffer(&mut self, id: BufferId) -> bool {
+        if self.buffers.contains_key(&id) {
+            self.end_select();
+        }
         let Some(buffer) = self.buffers.get(&id) else {
             return false;
         };

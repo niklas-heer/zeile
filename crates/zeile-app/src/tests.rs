@@ -3336,6 +3336,60 @@ fn the_start_page_lists_recent_projects_and_opens_one() {
 }
 
 #[test]
+fn a_selection_ends_when_a_tab_a_pane_or_a_jump_is_clicked() {
+    let (dir, file) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.command(UiCommand::RunCommand(CommandId::SetKeymapVsCode));
+    c.open_path(&file).unwrap();
+    let pane = c.ws.active_pane_id();
+    let first = c.ws.active_buffer_id();
+    let other = c.open_scratch("other.txt", "other text\n", zeile_core::LanguageId::Plain);
+    let text = |c: &Controller| c.ws.active_text().unwrap().to_string();
+    let select = |c: &mut Controller, pane| {
+        c.command(UiCommand::DoubleClickCell {
+            pane,
+            offset: ByteOffset(1),
+        });
+        assert_eq!(c.ws.mode(), Mode::Select);
+    };
+    let type_x = |c: &mut Controller| {
+        c.command(UiCommand::RunCommand(CommandId::InsertText("x".into())));
+    };
+
+    // Another tab.
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: first,
+    });
+    select(&mut c, pane);
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: other,
+    });
+    assert_eq!(c.ws.mode(), Mode::Insert);
+    type_x(&mut c);
+    assert_eq!(text(&c), "xother text\n");
+
+    // A line picked in the ruler.
+    select(&mut c, pane);
+    c.command(UiCommand::RulerJump { pane, line: 0 });
+    type_x(&mut c);
+    assert_eq!(text(&c), "xxother text\n");
+
+    // Another pane, and back.
+    c.command(UiCommand::RunCommand(CommandId::SplitVertical));
+    let right = c.ws.active_pane_id();
+    assert_ne!(right, pane);
+    select(&mut c, right);
+    c.command(UiCommand::FocusPane(pane));
+    assert_eq!(c.ws.mode(), Mode::Insert);
+    assert!(c.ws.pane(right).unwrap().selections.primary().is_empty());
+    let before = text(&c).len();
+    type_x(&mut c);
+    assert_eq!(text(&c).len(), before + 1);
+}
+
+#[test]
 fn pointer_gestures_select_text_and_resize_splits() {
     let (dir, file) = workspace();
     let mut c = Controller::new(ControllerOptions::isolated(&dir));

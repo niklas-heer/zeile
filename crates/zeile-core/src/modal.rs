@@ -4037,6 +4037,44 @@ impl Workspace {
         true
     }
 
+    /// Puts one cursor at `offset` and ends Select mode, as a click or a jump does.
+    pub fn place_cursor(&mut self, offset: ByteOffset) {
+        self.end_select();
+        let Some(text) = self.active_text() else {
+            return;
+        };
+        let range = SelectionRange::point(text.snap(offset));
+        let range = if self.mode == Mode::Insert {
+            range
+        } else {
+            range.min_width_1(text)
+        };
+        self.set_selections(SelectionSet::from_range(range));
+    }
+
+    /// Ends Select mode, if it is on. Where motions do not select, only the cursors stay.
+    pub fn end_select(&mut self) {
+        if self.mode != Mode::Select {
+            return;
+        }
+        self.keymap.reset_pending();
+        self.mode = self.resting_mode();
+        if !self.keymap.preset().selection_first() {
+            let caret = self.mode == Mode::Insert;
+            let _ = self.reselect(|t, s, _| {
+                let mut s = s.clone();
+                s.transform(|r| {
+                    if caret {
+                        SelectionRange::point(r.head)
+                    } else {
+                        SelectionRange::point(r.cursor(t)).min_width_1(t)
+                    }
+                });
+                Some(s)
+            });
+        }
+    }
+
     /// Selects exactly `range` and enters Select mode.
     pub fn select_range(&mut self, range: SelectionRange) -> bool {
         let Some(text) = self.active_text() else {

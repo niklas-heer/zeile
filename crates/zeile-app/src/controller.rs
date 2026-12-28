@@ -17,8 +17,8 @@ use zeile_core::DiskState;
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, CommandOutcome, DocumentText, Edit,
     HostRequest, ImePreedit, KeyInput, Keymap, KeymapPreset, LanguageId, LineIdx, LogicalKey, Mode,
-    PaneId, ProjectionKind, Revision, SelectionRange, SelectionSet, Severity, TextDocument,
-    Transaction, Utf16Pos, Workspace,
+    PaneId, ProjectionKind, Revision, SelectionSet, Severity, TextDocument, Transaction, Utf16Pos,
+    Workspace,
 };
 use zeile_display::{BufferDecorations, RulerMark, ThemeCatalog};
 use zeile_plugin_host::{
@@ -722,14 +722,7 @@ impl Controller {
         let line = line.min(text.line_count().saturating_sub(1));
         let start = text.line_start_byte(LineIdx(line)).0;
         let end = text.line_end_byte(LineIdx(line)).0;
-        let at = ByteOffset((start + col).min(end));
-        let range = SelectionRange::point(at);
-        let range = if self.ws.mode() == Mode::Insert {
-            range
-        } else {
-            range.min_width_1(&text)
-        };
-        self.ws.set_selections(SelectionSet::from_range(range));
+        self.ws.place_cursor(ByteOffset((start + col).min(end)));
         self.bump();
     }
 
@@ -2829,19 +2822,21 @@ impl Controller {
         self.set_projection(pane, next);
     }
 
+    /// Focuses `pane` because someone pointed at it. A selection in the pane they leave ends,
+    /// or the next key would act on whatever is under the cursor in the new one.
+    pub(crate) fn focus_pane_by_hand(&mut self, pane: PaneId) -> bool {
+        if pane != self.ws.active_pane_id() && self.ws.pane(pane).is_some() {
+            self.ws.end_select();
+        }
+        self.ws.focus_pane(pane)
+    }
+
     fn click(&mut self, pane: PaneId, offset: ByteOffset) {
-        self.ws.focus_pane(pane);
-        let Some(text) = self.ws.active_buffer().and_then(BufferKind::text).cloned() else {
+        self.focus_pane_by_hand(pane);
+        if self.ws.active_text().is_none() {
             return;
-        };
-        let at = ByteOffset(offset.0.min(text.len_bytes()));
-        let range = SelectionRange::point(at);
-        let range = if self.ws.mode() == Mode::Insert {
-            range
-        } else {
-            range.min_width_1(&text)
-        };
-        self.ws.set_selections(SelectionSet::from_range(range));
+        }
+        self.ws.place_cursor(offset);
         self.note_focus();
     }
 
@@ -3756,7 +3751,7 @@ impl EditorHost for Controller {
         }
         match command {
             UiCommand::FocusPane(p) => {
-                self.ws.focus_pane(p);
+                self.focus_pane_by_hand(p);
             }
             UiCommand::Click { pane, offset } => self.click(pane, offset),
             UiCommand::ActivateLine { pane, line } => {

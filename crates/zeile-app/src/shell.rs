@@ -691,7 +691,7 @@ impl Controller {
 
     /// A double-click, triple-click, or drag at `offset` of the buffer in `pane`.
     pub(crate) fn pointer_select(&mut self, pane: PaneId, offset: ByteOffset, how: PointerSelect) {
-        self.ws.focus_pane(pane);
+        self.focus_pane_by_hand(pane);
         let Some(text) = self.ws.active_text() else {
             return;
         };
@@ -707,7 +707,7 @@ impl Controller {
 
     /// Shows `buffer` in `pane` (a tab click).
     pub(crate) fn switch_buffer(&mut self, pane: PaneId, buffer: BufferId) {
-        if self.ws.focus_pane(pane) && self.ws.show_buffer(buffer) {
+        if self.focus_pane_by_hand(pane) && self.ws.show_buffer(buffer) {
             self.bump();
         }
     }

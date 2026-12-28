@@ -60,7 +60,7 @@ pub(crate) fn drag(s: &mut UiState, pane: PaneId, d: &mut Drag, tx: &mut Tx) {
             });
             let extend = d.press_mods().shift;
             let clicks = d.clicks;
-            locate(s, pane, at, tx, move |s, offset| {
+            locate(s, pane, at, extend, tx, move |s, offset| {
                 let word = !generated(s, pane);
                 s.host.command(match clicks {
                     _ if extend => UiCommand::DragSelectCell { pane, offset },
@@ -85,7 +85,7 @@ pub(crate) fn drag(s: &mut UiState, pane: PaneId, d: &mut Drag, tx: &mut Tx) {
             let held = s.text_drag.take();
             let double = held.is_some_and(|h| h.clicks == 2 && !h.moved);
             if double && !d.cancelled() && generated(s, pane) {
-                locate(s, pane, at, tx, move |s, offset| {
+                locate(s, pane, at, false, tx, move |s, offset| {
                     let ws = s.host.workspace();
                     let text = ws.pane(pane).and_then(|p| ws.buffer(p.buffer_id)?.text());
                     if let Some(line) = text.map(|t| t.byte_to_line(offset).0) {
@@ -98,7 +98,7 @@ pub(crate) fn drag(s: &mut UiState, pane: PaneId, d: &mut Drag, tx: &mut Tx) {
 }
 
 fn extend_to(s: &UiState, pane: PaneId, at: Spot, tx: &mut Tx) {
-    locate(s, pane, at, tx, move |s, offset| {
+    locate(s, pane, at, true, tx, move |s, offset| {
         s.host.command(UiCommand::DragSelectCell { pane, offset });
     });
 }
@@ -135,14 +135,16 @@ fn locate(
     s: &UiState,
     pane: PaneId,
     at: Spot,
+    extend: bool,
     tx: &mut Tx,
     f: impl FnOnce(&mut UiState, ByteOffset) + 'static,
 ) {
     let [mut x, y] = at.window;
     let left = x - at.local[0];
     let ws = s.host.workspace();
-    // A block caret sits on the character under the pointer, a bar goes to the nearest gap.
-    if !matches!(ws.mode(), Mode::Insert) && ws.resting_mode() != Mode::Insert {
+    // A block caret sits on the character under the pointer, a bar goes to the nearest gap. A
+    // selection includes that character even when it starts in Insert mode.
+    if ws.resting_mode() != Mode::Insert && (extend || ws.mode() != Mode::Insert) {
         x -= s.metrics().char_w / 2.0;
     }
     if s.pane_meta(pane).fixed_height {

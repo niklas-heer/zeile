@@ -383,18 +383,7 @@ impl SimpleHost {
 
     fn click(&mut self, pane: zeile_core::PaneId, offset: zeile_core::ByteOffset) {
         self.ws.focus_pane(pane);
-        let insert = self.ws.mode() == Mode::Insert;
-        let Some(text) = self.ws.active_text() else {
-            return;
-        };
-        let offset = text.snap(offset.min(zeile_core::ByteOffset(text.len_bytes())));
-        let range = SelectionRange::point(offset);
-        let range = if insert {
-            range
-        } else {
-            range.min_width_1(text)
-        };
-        self.ws.set_selections(SelectionSet::from_range(range));
+        self.ws.place_cursor(offset);
     }
 
     /// Selects the word (or the run of other non-space characters) around `offset`.
