@@ -519,14 +519,14 @@ fn what_keep_leaves_out_names_colours_and_parts_too() {
     let mut agent = w.granted("Agent", LiveScope::Interface);
     assert_eq!(w.c.changed_look(), None);
     let rules = [
-        rule("status", "", "height=30"),
-        rule("status", "active", "gap=4"),
+        rule("tabs.tab", "", "height=30"),
+        rule("tabs.tab", "hover", "bg=#112233"),
         rule("toolbar", "", "height=40"),
     ];
     w.call(&mut agent, restyle(&[("accent", "#ff8800")], &rules))
         .unwrap();
     let look = w.c.changed_look();
-    assert_eq!(look.as_deref(), Some("$accent, status, toolbar"));
+    assert_eq!(look.as_deref(), Some("$accent, tabs.tab, toolbar"));
 }
 
 fn unset(tokens: &[&str], rules: &[StyleRule]) -> LiveCmd {

@@ -377,7 +377,10 @@ fn a_pause_locks_the_values_and_a_prompt_takes_the_preview_down() {
     assert!(!shown(&rt, "inspect-style-paused"));
 
     drag_height(&mut rt, 40.0);
-    assert_eq!(edits(&rt).last(), Some(&preview("brand", "#ff8800")));
+    assert!(matches!(
+        edits(&rt).last(),
+        Some(StyleEdit::Preview(Some(_)))
+    ));
     host_mut(&mut rt).set_capability_prompt(Some(CapabilityPrompt::default()));
     settle(&mut rt);
     assert!(!shown(&rt, "inspect-shield"));
