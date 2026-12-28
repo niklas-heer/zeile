@@ -28,8 +28,9 @@ const PERMISSION_REST: Duration = Duration::from_millis(350);
 /// How long after a frame a window at rest looks at a question again.
 const LOOK: Duration = Duration::from_millis(100);
 const LOOK_KEY: WakeKey = WakeKey::new(5);
-/// Longer than anything takes to arrive in its place.
-const MOVES: Duration = Duration::from_secs(1);
+/// Longer than anything takes to arrive in its place, in time and in looks. A computer that
+/// is busy draws few frames in that time.
+const MOVES: (Duration, u32) = (Duration::from_secs(1), 30);
 /// How much of what was read stays in sight when a yes goes on through a long text.
 const OVERLAP: f32 = 18.0;
 
@@ -130,8 +131,10 @@ pub(crate) struct Asked {
     read: f32,
     /// When it last moved, or more of it came into sight than the first look showed.
     stirred: Option<Instant>,
-    /// When the window was drawn, and whether [`poll`] has to look since then.
+    /// When the window was drawn, how often [`poll`] looked since then, and whether it has to
+    /// look again.
     drawn: Instant,
+    looks: u32,
     look: bool,
 }
 
@@ -146,6 +149,7 @@ impl Asked {
             read: 0.0,
             stirred: None,
             drawn: Instant::now(),
+            looks: 0,
             look: true,
         }
     }
@@ -220,6 +224,7 @@ pub(crate) fn watch(s: &UiState) {
             Some(i) => Asked {
                 about,
                 drawn: Instant::now(),
+                looks: 0,
                 look: true,
                 ..was.swap_remove(i)
             },
@@ -246,7 +251,9 @@ pub(crate) fn poll(s: &UiState, tx: &mut Tx) {
             // Something still fades out over it, or it may still move to its place. What stays
             // over it for longer only goes with another frame of the view.
             let seen = found.map(|f| f.seen);
-            let moves = seen != Some(Seen::Clear) && asked.drawn.elapsed() < MOVES;
+            asked.looks += 1;
+            let settled = asked.drawn.elapsed() >= MOVES.0 && asked.looks >= MOVES.1;
+            let moves = seen != Some(Seen::Clear) && !settled;
             if moves || seen == Some(Seen::Fading) {
                 asked.look = true;
                 tx.wake_after_key(LOOK_KEY, LOOK);
@@ -367,8 +374,16 @@ fn answer(
     ready: fn(&Asked) -> bool,
     act: impl FnOnce(&mut UiState, &mut Tx) + 'static,
 ) {
-    let open = s.questions.borrow();
-    if !open.iter().any(|q| q.kind == kind && ready(q)) {
+    let mut open = s.questions.borrow_mut();
+    let Some(asked) = open.iter_mut().find(|q| q.kind == kind) else {
+        return;
+    };
+    if !ready(asked) {
+        // Whoever wants to answer sees it, or soon will, so this looks again for a while.
+        asked.drawn = Instant::now();
+        asked.looks = 0;
+        asked.look = true;
+        tx.wake_after_key(LOOK_KEY, LOOK);
         return;
     }
     drop(open);

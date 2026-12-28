@@ -1868,8 +1868,13 @@ mod wave6b {
         assert!(git_cmds(&rt).contains(&GitWorkbenchCmd::PromptSubmit));
         assert!(view(&rt).prompt.is_none());
 
-        // The file discard confirmation, answered with a click.
+        // The file discard confirmation, answered with a click. The computer is busy while the
+        // card slides in, so that takes longer than a second and must not make it deaf.
         press(&mut rt, Key::Text("x".into()));
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
         settle(&mut rt);
         assert!(matches!(
             view(&rt).prompt.map(|p| p.kind),
