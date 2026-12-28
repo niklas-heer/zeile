@@ -541,6 +541,36 @@ fn a_rapid_approve_key_is_ignored() {
     assert_eq!(plugin_sha(&c), zeile_plugin_host::source_sha256(PLUGIN_V2));
 }
 
+/// What a plugin may do is in sight before `a` allows it, also when the window is low.
+#[test]
+fn the_approve_key_reads_on_in_a_long_permission() {
+    let (mut c, path) = pending_update();
+    std::fs::write(&path, PLUGIN_V3).unwrap();
+    c.reload_plugins();
+    arm_prompt(&mut c);
+    let v3 = zeile_plugin_host::source_sha256(PLUGIN_V3);
+    let mut rt = zeile_ui_rune::build_app(Box::new(c), Default::default())
+        .headless_runtime((420.0, 230.0), rune::Env::new(true, 1.0));
+    let settle = |rt: &mut rune::Runtime<zeile_ui_rune::UiState>| {
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+    };
+    settle(&mut rt);
+    let mut pages = 0;
+    while plugin_sha(rt.state.host_as::<Controller>().unwrap()) != v3 {
+        assert!(pages < 9, "the last page allows it");
+        std::thread::sleep(Duration::from_millis(550));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("a".into()),
+            mods: rune::Mods::default(),
+        });
+        settle(&mut rt);
+        pages += 1;
+    }
+    assert!(pages > 1, "all of it was never in sight at once");
+}
+
 #[test]
 fn whoever_types_on_never_approves_an_installed_plugin() {
     let (mut c, _) = pending_update();

@@ -1,24 +1,70 @@
 //! A yes to one of Zeile's own questions, after which something is lost or allowed.
 //!
-//! It only counts while the person sees the whole question: nothing lies over it, and nothing
-//! that just closed still fades out over it. A click has to wait a little longer, because the
-//! second half of a double click lands on whatever is under the pointer by then.
+//! It only counts while the person sees the whole question: nothing lies over it, nothing that
+//! just closed still fades out over it, and all of a text that scrolls was in sight. A click
+//! has to wait a little longer, because the second half of a double click lands on whatever is
+//! under the pointer by then.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use rune::Tx;
+use rune::{Tx, WakeKey};
 use zeile_core::{KeyInput, LogicalKey};
 
-use crate::host::{ConflictBanner, GitPromptKind, GitPromptState, QuitConfirm};
+use crate::host::{
+    CapabilityPrompt, ConflictBanner, EditorHost, GitPromptKind, GitPromptState, QuitConfirm,
+};
+use crate::overlay::{PROMPT_LINES, PROMPT_TEXT, QUIT_LINES, QUIT_TEXT};
 use crate::sight::{self, Seen, Spot};
 use crate::state::UiState;
 
-/// How long a question is in sight before a click on its yes counts.
+/// How long a question is in sight before a click on its yes counts, and how long a page of it
+/// stays before the next yes.
 const REST: Duration = Duration::from_millis(500);
+/// How long after a frame a window at rest looks at a question again.
+const LOOK: Duration = Duration::from_millis(100);
+const LOOK_KEY: WakeKey = WakeKey::new(5);
+/// Longer than anything takes to arrive in its place.
+const MOVES: Duration = Duration::from_secs(1);
+/// How much of what was read stays in sight when a yes goes on through a long text.
+const OVERLAP: f32 = 18.0;
 
-/// The question that is in front, with all that a yes is about.
+/// Which question a yes is for. Two of them can be open at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Permission,
+    Quit,
+    Discard,
+    Conflict,
+}
+
+impl Kind {
+    const ALL: [Self; 4] = [Self::Permission, Self::Quit, Self::Discard, Self::Conflict];
+
+    /// The element that shows all of it.
+    const fn card(self) -> &'static str {
+        match self {
+            Self::Permission => "capability-card",
+            Self::Quit => "quit-card",
+            Self::Discard => "git-prompt",
+            Self::Conflict => "conflict-banner",
+        }
+    }
+
+    /// The place in the card where a long text scrolls, and that text.
+    const fn text(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Permission => Some((PROMPT_LINES, PROMPT_TEXT)),
+            Self::Quit => Some((QUIT_LINES, QUIT_TEXT)),
+            Self::Discard | Self::Conflict => None,
+        }
+    }
+}
+
+/// All that a yes is about.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Question {
+enum Question {
     Permission {
         plugin: String,
         lines: Vec<String>,
@@ -30,91 +76,296 @@ pub(crate) enum Question {
 }
 
 impl Question {
-    fn now(s: &UiState) -> Option<Self> {
-        if let Some(p) = s.host.capability_prompt() {
-            return Some(Self::Permission {
-                plugin: p.plugin.clone(),
-                lines: p.lines.clone(),
-                on_yes: p.ask.as_ref().is_some_and(|ask| ask.on_yes),
-            });
-        }
-        if let Some(q) = s.host.quit_confirm() {
-            return Some(Self::Quit(q.clone()));
-        }
-        let git = s.host.git_workbench().and_then(|g| g.prompt.as_ref());
-        let discard = git.filter(|p| matches!(p.kind, GitPromptKind::ConfirmDiscard { .. }));
-        if let Some(p) = discard {
-            return Some(Self::Discard(p.clone()));
-        }
-        s.host.conflict().map(|c| Self::Conflict(c.clone()))
+    fn open(host: &dyn EditorHost, kind: Kind) -> Option<Self> {
+        Some(match kind {
+            Kind::Permission => {
+                let p = host.capability_prompt()?;
+                Self::Permission {
+                    plugin: p.plugin.clone(),
+                    lines: p.lines.clone(),
+                    on_yes: p.ask.as_ref().is_some_and(|ask| ask.on_yes),
+                }
+            }
+            Kind::Quit => Self::Quit(host.quit_confirm()?.clone()),
+            Kind::Discard => {
+                let prompt = host.git_workbench()?.prompt.as_ref();
+                let discard =
+                    |p: &&GitPromptState| matches!(p.kind, GitPromptKind::ConfirmDiscard { .. });
+                Self::Discard(prompt.filter(discard)?.clone())
+            }
+            Kind::Conflict => Self::Conflict(host.conflict()?.clone()),
+        })
     }
 
-    /// The element that shows all of it.
-    const fn key(&self) -> &'static str {
-        match self {
-            Self::Permission { .. } => "capability-card",
-            Self::Quit(_) => "quit-card",
-            Self::Discard(_) => "git-prompt",
-            Self::Conflict(_) => "conflict-banner",
+    /// Whether `next` asks the same. Which answer the keys chose changes nothing about it.
+    fn is(&self, next: &Self) -> bool {
+        match (self, next) {
+            (
+                Self::Permission { plugin, lines, .. },
+                Self::Permission {
+                    plugin: p,
+                    lines: l,
+                    ..
+                },
+            ) => plugin == p && lines == l,
+            _ => self == next,
         }
     }
 }
 
-/// Notes since when the question of this frame is in front of everything the person opened.
-pub(crate) fn watch(s: &UiState) {
-    let opened = s.host.overlay().is_some() || s.surface_menu.is_some();
-    let now = Question::now(s).filter(|_| s.trusted_prompt() || !opened);
-    let mut front = s.question.borrow_mut();
-    if front.as_ref().map(|(q, _)| q) != now.as_ref() {
-        *front = now.map(|q| (q, Instant::now()));
-    }
+/// What the person saw of a question that is open.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    kind: Kind,
+    about: Question,
+    /// Where it lies, and since when all of it is in sight there.
+    at: Option<[f32; 4]>,
+    since: Option<Instant>,
+    /// The size of a text that scrolls, and how much of it was in sight, from its start.
+    text: Option<(f32, f32)>,
+    read: f32,
+    /// When a yes last went on to the next page.
+    turned: Option<Instant>,
+    /// When the window was drawn, and whether [`poll`] has to look since then.
+    drawn: Instant,
+    look: bool,
 }
 
-/// Whether `key` says yes to the question that has the keyboard.
-pub(crate) fn is_yes(s: &UiState, key: KeyInput) -> bool {
-    if key.ctrl || key.alt || key.super_key {
-        return false;
+impl Asked {
+    fn new(kind: Kind, about: Question) -> Self {
+        Self {
+            kind,
+            about,
+            at: None,
+            since: None,
+            text: None,
+            read: 0.0,
+            turned: None,
+            drawn: Instant::now(),
+            look: true,
+        }
     }
-    match s.host.capability_prompt() {
-        Some(p) => match &p.ask {
-            Some(ask) => ask.on_yes && key.key == LogicalKey::Enter,
-            None => key.printable_char() == Some('a'),
-        },
-        None => s.host.quit_confirm().is_some() && key.printable_char() == Some('q'),
-    }
-}
 
-/// Does `act` if the person sees the question it answers.
-pub(crate) fn yes(s: &UiState, tx: &mut Tx, act: impl FnOnce(&mut UiState, &mut Tx) + 'static) {
-    let Some(question) = Question::now(s) else {
-        return;
-    };
-    let key = question.key();
-    tx.read_layout(key, move |s: &mut UiState, rect, tx| {
-        let Some(rect) = rect.filter(|at| sight::within(*at, s.window.get())) else {
+    fn is_read(&self) -> bool {
+        self.text.is_none_or(|(_, h)| self.read >= h - 1.0)
+    }
+
+    /// Takes in what a look found.
+    fn saw(&mut self, found: Option<&Found>) {
+        let Some(found) = found.filter(|f| f.seen == Seen::Clear) else {
+            self.since = None;
             return;
         };
-        sight::look(tx, &[Spot { rect, key }], move |s, seen, tx| {
-            if seen == Seen::Clear && Question::now(s).as_ref() == Some(&question) {
-                act(s, tx);
+        if self.at != Some(found.at) {
+            self.at = Some(found.at);
+            self.since = None;
+        }
+        self.since.get_or_insert_with(Instant::now);
+        // In a place of another width the lines are others.
+        let size = found.text.map(|[.., w, h]| (w, h));
+        if size != self.text {
+            self.text = size;
+            self.read = 0.0;
+        }
+        if let Some((from, to)) = found.part
+            && from <= self.read + 1.0
+        {
+            self.read = self.read.max(to);
+        }
+    }
+}
+
+/// What a look at a question found.
+struct Found {
+    at: [f32; 4],
+    seen: Seen,
+    /// All of a text that scrolls, and the part of it in sight.
+    text: Option<[f32; 4]>,
+    part: Option<(f32, f32)>,
+}
+
+/// Notes in every frame which questions are open.
+pub(crate) fn watch(s: &UiState) {
+    let mut open = s.questions.borrow_mut();
+    let mut was = std::mem::take(&mut *open);
+    for kind in Kind::ALL {
+        let Some(about) = Question::open(&*s.host, kind) else {
+            continue;
+        };
+        let old = was
+            .iter()
+            .position(|q| q.kind == kind && q.about.is(&about));
+        open.push(match old {
+            Some(i) => Asked {
+                about,
+                drawn: Instant::now(),
+                look: true,
+                ..was.swap_remove(i)
+            },
+            None => Asked::new(kind, about),
+        });
+    }
+}
+
+/// Looks after a new frame what of the open questions is in sight.
+pub(crate) fn poll(s: &UiState, tx: &mut Tx) {
+    let mut open = s.questions.borrow_mut();
+    let looks = open.iter_mut().filter_map(|q| {
+        let look = std::mem::take(&mut q.look);
+        look.then_some(q.kind)
+    });
+    for kind in looks {
+        look(s.window.get(), tx, kind, move |s, found, tx| {
+            let mut open = s.questions.borrow_mut();
+            let Some(asked) = open.iter_mut().find(|q| q.kind == kind) else {
+                return tx.live_only();
+            };
+            let hint = asked.is_read();
+            asked.saw(found.as_ref());
+            // Something still fades out over it, or it may still move to its place. What stays
+            // over it for longer only goes with another frame of the view.
+            let seen = found.map(|f| f.seen);
+            let moves = seen != Some(Seen::Clear) && asked.drawn.elapsed() < MOVES;
+            if moves || seen == Some(Seen::Fading) {
+                asked.look = true;
+                tx.wake_after_key(LOOK_KEY, LOOK);
             }
+            if asked.is_read() == hint {
+                tx.live_only();
+            }
+        });
+    }
+}
+
+/// Wakes a window at rest for the first look at a question.
+pub(crate) fn wake(s: &UiState, tx: &mut Tx) {
+    let open = s.questions.borrow();
+    let is_new = |kind| {
+        Question::open(&*s.host, kind).is_some_and(|now| {
+            let same = open.iter().find(|q| q.kind == kind && q.about.is(&now));
+            same.is_none_or(|q| q.look)
+        })
+    };
+    if Kind::ALL.into_iter().any(is_new) {
+        tx.wake_after_key(LOOK_KEY, LOOK);
+    }
+}
+
+/// Whether part of the text of a question was not in sight yet.
+pub(crate) fn has_more(s: &UiState, kind: Kind) -> bool {
+    let open = s.questions.borrow();
+    open.iter().any(|q| q.kind == kind && !q.is_read())
+}
+
+/// Calls `then` with what the person sees of a question, or with nothing if it is not whole
+/// inside the window.
+fn look(
+    window: (f32, f32),
+    tx: &mut Tx,
+    kind: Kind,
+    then: impl FnOnce(&mut UiState, Option<Found>, &mut Tx) + 'static,
+) {
+    let text = Rc::new(Cell::new((None, None)));
+    if let Some((place, all)) = kind.text() {
+        let found = text.clone();
+        tx.read_layout(place, move |_: &mut UiState, rect, tx| {
+            found.set((rect, None));
+            tx.live_only();
+        });
+        let found = text.clone();
+        tx.read_layout(all, move |_: &mut UiState, rect, tx| {
+            found.set((found.get().0, rect));
+            tx.live_only();
+        });
+    }
+    let key = kind.card();
+    tx.read_layout(key, move |s: &mut UiState, rect, tx| {
+        let Some(at) = rect.filter(|at| sight::within(*at, window)) else {
+            return then(s, None, tx);
+        };
+        let (place, text) = text.get();
+        sight::look(tx, &[Spot { rect: at, key }], move |s, seen, tx| {
+            // The place may be larger than what the card leaves of it.
+            let place = place.map(|p| sight::common(p, at));
+            let found = Found {
+                at,
+                seen,
+                text,
+                part: place.zip(text).and_then(|(p, t)| sight::part(p, t)),
+            };
+            then(s, Some(found), tx);
         });
         // A window at rest looks as well.
         tx.wake_after(Duration::ZERO);
+        tx.live_only();
+    });
+}
+
+/// Which question `key` says yes to, if one has the keyboard.
+pub(crate) fn is_yes(s: &UiState, key: KeyInput) -> Option<Kind> {
+    if key.ctrl || key.alt || key.super_key {
+        return None;
+    }
+    let allows = |p: &CapabilityPrompt| match &p.ask {
+        Some(ask) => ask.on_yes && key.key == LogicalKey::Enter,
+        None => key.printable_char() == Some('a'),
+    };
+    match s.host.capability_prompt() {
+        Some(p) => allows(p).then_some(Kind::Permission),
+        None => (s.host.quit_confirm().is_some() && key.printable_char() == Some('q'))
+            .then_some(Kind::Quit),
+    }
+}
+
+/// Does `act` if the person sees the question it answers. If only a part of its text was in
+/// sight, the yes goes on to the next part.
+pub(crate) fn yes(
+    s: &UiState,
+    tx: &mut Tx,
+    kind: Kind,
+    act: impl FnOnce(&mut UiState, &mut Tx) + 'static,
+) {
+    let Some(question) = Question::open(&*s.host, kind) else {
+        return;
+    };
+    look(s.window.get(), tx, kind, move |s, found, tx| {
+        if Question::open(&*s.host, kind).as_ref() != Some(&question) {
+            return;
+        }
+        let mut open = s.questions.borrow_mut();
+        let Some(asked) = open.iter_mut().find(|q| q.kind == kind) else {
+            return;
+        };
+        asked.saw(found.as_ref());
+        if found.is_none_or(|f| f.seen != Seen::Clear)
+            || asked.turned.is_some_and(|at| at.elapsed() < REST)
+        {
+            return;
+        }
+        if asked.is_read() {
+            drop(open);
+            act(s, tx);
+        } else if let Some((place, _)) = kind.text() {
+            asked.turned = Some(Instant::now());
+            tx.scroll_to_instant(place, 0.0, (asked.read - OVERLAP).max(0.0));
+        }
     });
 }
 
 /// The same for a click on the yes.
-pub(crate) fn click(s: &UiState, tx: &mut Tx, act: impl FnOnce(&mut UiState, &mut Tx) + 'static) {
-    let rested = s
-        .question
-        .borrow()
-        .as_ref()
-        .is_some_and(|(question, since)| {
-            // A permission has a time of its own, which typing starts again.
-            matches!(question, Question::Permission { .. }) || since.elapsed() >= REST
-        });
+pub(crate) fn click(
+    s: &UiState,
+    tx: &mut Tx,
+    kind: Kind,
+    act: impl FnOnce(&mut UiState, &mut Tx) + 'static,
+) {
+    let open = s.questions.borrow();
+    let asked = open.iter().find(|q| q.kind == kind);
+    // A permission has a time of its own, which typing starts again.
+    let rested = kind == Kind::Permission
+        || asked.is_some_and(|q| q.since.is_some_and(|at| at.elapsed() >= REST));
+    drop(open);
     if rested {
-        yes(s, tx, act);
+        yes(s, tx, kind, act);
     }
 }

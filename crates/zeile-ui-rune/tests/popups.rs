@@ -1313,6 +1313,7 @@ fn the_answers_stay_inside_a_small_window() {
                 host.set_quit_confirm(Some(quit.clone()));
                 ["quit-card", "quit-cancel", "quit-discard"]
             };
+            let lines = ["quit-lines", "capability-lines"][usize::from(prompt.is_some())];
             host.set_capability_prompt(prompt);
             let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
                 .headless_runtime(size, Env::new(true, 2.0));
@@ -1325,7 +1326,7 @@ fn the_answers_stay_inside_a_small_window() {
                     [x, y, w, h]
                 );
             }
-            let text = el(&rt, "capability-lines").rect;
+            let text = el(&rt, lines).rect;
             let answer = el(&rt, keys[1]).rect;
             assert!(text[3] >= 40.0, "{name} at {size:?} shows {text:?}");
             assert!(text[1] + text[3] <= answer[1], "{name} at {size:?}");

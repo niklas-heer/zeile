@@ -21,5 +21,6 @@ Styles, popups and live keys may change nearly everything. Each of them could hi
 - A notice's button works on the text the notice was made for, or on nothing if that text is closed.
 - A free key for a sealed or losing command, or for an action of somebody else, waits for a yes that names it.
 - A question with no room of its own opens over the window, and an agent's approval counts only once all of the command was in sight and while nothing covers it.
-- A yes that loses changes or allows something counts only while nothing covers the question or still fades out over it. A click on it counts half a second after the question came into sight, so a double click on something that closes cannot answer it.
+- A yes that loses changes or allows something counts only while nothing covers the question or still fades out over it. A click on it counts half a second after the question came into sight, so a double click on something that closes cannot answer it. Every open question has a time of its own.
+- What a plugin asks to do, and what closing would lose, counts as answered only once all of it was in sight. Until then a yes goes on to the next page.
 - These questions do not follow the look a person chose with a style.

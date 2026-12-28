@@ -9,10 +9,10 @@ use zeile_core::Workspace;
 use zeile_protocol::{StyleRule, StyleSheet, UiToast};
 use zeile_ui_rune::{
     AgentApprovalView, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadState,
-    ConflictBanner, EditorHost, GitPromptKind, GitPromptState, GitWorkbenchCmd, GitWorkbenchView,
-    LaunchSpec, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveUi, PickerKind,
-    PickerOverlay, PickerRow, QuitConfirm, SimpleHost, StyleLayer, StyleOwner, UiCommand,
-    UiOverlay, UiState,
+    CapabilityPrompt, ConflictBanner, EditorHost, GitPromptKind, GitPromptState, GitWorkbenchCmd,
+    GitWorkbenchView, LaunchSpec, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveUi,
+    PickerKind, PickerOverlay, PickerRow, QuitConfirm, SimpleHost, StyleLayer, StyleOwner,
+    UiCommand, UiOverlay, UiState,
 };
 
 const WINDOW: (f32, f32) = (1280.0, 800.0);
@@ -418,8 +418,160 @@ fn a_click_that_goes_through_what_closed_loses_nothing() {
         settle(&mut rt);
         rt.click(button);
         settle(&mut rt);
+        assert_eq!(answers(&rt), 0, "{button}: it only just came into sight");
+        long_enough();
+        rt.click(button);
+        settle(&mut rt);
         assert_eq!(answers(&rt), 1, "{button}");
     }
+}
+
+fn answered(rt: &Runtime<UiState>, what: &UiCommand) -> bool {
+    commands(rt).contains(what)
+}
+
+/// A plugin that asks for much cannot hide the last line below the edge of its question.
+#[test]
+fn a_permission_out_of_sight_is_not_given() {
+    let give = UiCommand::CapabilityDecision {
+        plugin: "notes".into(),
+        approve: true,
+    };
+    let ask = |lines: usize, size| {
+        let mut host = SimpleHost::new(Workspace::with_text("text\n"));
+        host.set_capability_prompt(Some(CapabilityPrompt {
+            plugin: "notes".into(),
+            lines: (0..lines).map(|i| format!("editor.call_{i}")).collect(),
+            expanded: true,
+            ask: None,
+        }));
+        open(host, vec![], size)
+    };
+    let yes = |rt: &mut Runtime<UiState>| {
+        press(rt, "capability-approve");
+        settle(rt);
+    };
+    for size in [(420.0, 400.0), (900.0, 600.0)] {
+        let mut rt = ask(40, size);
+        el(&rt, "prompt-more");
+        yes(&mut rt);
+        assert!(!answered(&rt, &give), "{size:?}: the end was not in sight");
+        // The second half of a double click turns no page.
+        let page = rt.scroll_offset_f64("capability-lines");
+        yes(&mut rt);
+        assert_eq!(rt.scroll_offset_f64("capability-lines"), page);
+        let mut pages = 1;
+        while !answered(&rt, &give) {
+            assert!(pages < 8, "{size:?}: every page was in sight");
+            long_enough();
+            yes(&mut rt);
+            pages += 1;
+        }
+        assert!(pages > 2, "{size:?}: {pages}");
+        // Whoever scrolls to the end has read it.
+        let mut rt = ask(40, size);
+        let [x, y, w, h] = el(&rt, "capability-lines").rect;
+        for _ in 0..60 {
+            rt.wheel(x + w / 2.0, y + h / 2.0, -40.0);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        yes(&mut rt);
+        assert!(answered(&rt, &give), "{size:?}: scrolled");
+        let mut rt = ask(2, size);
+        yes(&mut rt);
+        assert!(answered(&rt, &give), "{size:?}: all of it is in sight");
+    }
+}
+
+/// The time of a question starts when the person sees it, not when it opened under something.
+#[test]
+fn a_question_that_comes_into_sight_waits_for_its_click() {
+    let reload = UiCommand::ConflictDecision {
+        reload_from_disk: true,
+    };
+    let mut host = conflict(None);
+    let long = |i| UiToast {
+        detail: "More words than fit one line of a notice. ".repeat(2),
+        action_cmd: "normal_mode".into(),
+        ..notice(&format!("Notice {i}"))
+    };
+    host.set_toasts((0..4).map(long).collect());
+    let mut rt = open(host, vec![], (420.0, 400.0));
+    assert!(covered(&rt, "conflict-reload"));
+    long_enough();
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    host.set_toasts(Vec::new());
+    rt.invalidate();
+    settle(&mut rt);
+    press(&mut rt, "conflict-reload");
+    settle(&mut rt);
+    assert!(!answered(&rt, &reload), "it only just came into sight");
+    long_enough();
+    press(&mut rt, "conflict-reload");
+    settle(&mut rt);
+    assert!(answered(&rt, &reload));
+}
+
+/// Looking at a question that is covered, or that is long, does not keep the window busy.
+#[test]
+fn a_window_with_an_open_question_comes_to_rest() {
+    let long = || {
+        let mut host = SimpleHost::new(Workspace::with_text("text\n"));
+        host.set_capability_prompt(Some(CapabilityPrompt {
+            plugin: "notes".into(),
+            lines: (0..40).map(|i| format!("editor.call_{i}")).collect(),
+            ..CapabilityPrompt::default()
+        }));
+        host
+    };
+    let covered = || {
+        let mut host = discard();
+        host.set_overlay(Some(palette()));
+        host
+    };
+    let cases = [
+        ("long", long()),
+        ("covered", covered()),
+        ("in sight", conflict(None)),
+    ];
+    for (what, host) in cases {
+        let mut rt = open(host, vec![], (750.0, 500.0));
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+        settle(&mut rt);
+        rt.check_live_only(false);
+        let drawn = rt.stats.commits;
+        settle(&mut rt);
+        assert_eq!(rt.stats.commits, drawn, "{what}");
+        let wake = rt.next_wake();
+        assert!(
+            wake.is_none_or(|at| at.as_millis() > 200),
+            "{what}: {wake:?}"
+        );
+    }
+}
+
+/// Two questions can be open. The time one of them was in sight says nothing about the other.
+#[test]
+fn every_question_has_a_time_of_its_own() {
+    let reload = UiCommand::ConflictDecision {
+        reload_from_disk: true,
+    };
+    let mut rt = open(discard(), vec![], WINDOW);
+    long_enough();
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    host.set_conflict(conflict(None).conflict().cloned());
+    rt.invalidate();
+    settle(&mut rt);
+    press(&mut rt, "conflict-reload");
+    settle(&mut rt);
+    assert!(!answered(&rt, &reload));
+    long_enough();
+    press(&mut rt, "conflict-reload");
+    settle(&mut rt);
+    assert!(answered(&rt, &reload));
+    assert!(!thrown_away(&rt));
 }
 
 /// The button is no way around it, and one press is enough when all is in sight.

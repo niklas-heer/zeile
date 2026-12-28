@@ -8,6 +8,7 @@ use zeile_protocol::{BarPosition, PanelLayout, Part, PartState};
 
 use crate::agent_studio::{agent_studio, question_sheet, watch_question};
 use crate::chrome::command_strip;
+use crate::consent::{Kind, has_more};
 use crate::git_workbench::{discard_question, git_workbench};
 use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
 use crate::host::{ChromeInfo, ConflictBanner, UiCommand};
@@ -302,14 +303,19 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let window = cx.window_size();
     let mut question = None;
     if let Some(p) = s.host.capability_prompt() {
-        let modal = capability_modal(&s.plain_theme(), p, window);
+        let modal = capability_modal(&s.plain_theme(), p, window, has_more(s, Kind::Permission));
         if p.ask.as_ref().is_some_and(|ask| ask.can_wait) {
             question = Some(modal);
         } else {
             root = root.child(modal);
         }
     } else if let Some(q) = s.host.quit_confirm() {
-        root = root.child(quit_modal(&s.plain_theme(), q, window));
+        root = root.child(quit_modal(
+            &s.plain_theme(),
+            q,
+            window,
+            has_more(s, Kind::Quit),
+        ));
     } else {
         question = crate::live::prompt(s, &s.plain_theme(), window);
     }
@@ -647,7 +653,7 @@ fn conflict_banner(s: &UiState, c: &ConflictBanner, win_w: f32) -> El {
                         reload_from_disk: reload,
                     });
                 };
-                crate::consent::click(s, tx, decide);
+                crate::consent::click(s, tx, Kind::Conflict, decide);
             })
             .child(
                 text(label)

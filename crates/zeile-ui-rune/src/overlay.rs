@@ -7,6 +7,7 @@ use rune::{Align, Color, Cx, El, ScrollSpec, Side, Span, Transition, Tx, col, el
 use zeile_protocol::{MAX_POPUP_ITEMS, Part, PartState, PartStyle, PopupData, PopupItem};
 
 use crate::chrome::{keycap, keycaps};
+use crate::consent::Kind;
 use crate::fit::card_w;
 use crate::host::ThemeFilter;
 use crate::host::{
@@ -1908,22 +1909,21 @@ fn modal_button(t: &Theme, key: &str, label: &str, tone: Option<Color>, cmd: UiC
 
 /// Runs what a button stands for. A yes to a question only counts while the person sees it.
 fn answer(s: &mut UiState, tx: &mut Tx, cmd: UiCommand) {
-    match cmd {
-        UiCommand::QuitDecision { discard: true }
-        | UiCommand::CapabilityDecision { approve: true, .. } => {
-            crate::consent::click(s, tx, move |s, tx| {
-                s.host.command(cmd);
-                if s.host.quit_requested() {
-                    tx.quit();
-                }
-            });
+    let kind = match cmd {
+        UiCommand::QuitDecision { discard: true } => Kind::Quit,
+        UiCommand::CapabilityDecision { approve: true, .. } => Kind::Permission,
+        _ => return s.host.command(cmd),
+    };
+    crate::consent::click(s, tx, kind, move |s, tx| {
+        s.host.command(cmd);
+        if s.host.quit_requested() {
+            tx.quit();
         }
-        _ => s.host.command(cmd),
-    }
+    });
 }
 
 /// Confirmation after a vetoed window close while buffers have unsaved changes.
-pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm, window: (f32, f32)) -> El {
+pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm, window: (f32, f32), more: bool) -> El {
     let card = panel_card(t, "quit-card", 520.0_f32.min(window.0 - 24.0))
         .max_h((window.1 - 24.0).max(0.0))
         .padding(18.0)
@@ -1936,14 +1936,15 @@ pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm, window: (f32, f32)) -> El {
                 .shrink_by(0.0),
         )
         .child(
-            reading(10.0).child(
+            reading(10.0).key(QUIT_LINES).child(
                 text(q.message())
-                    .key("quit-message")
+                    .key(QUIT_TEXT)
                     .font(TextStyle::new(12.5, 400.0))
                     .color(t.muted)
                     .wrap(),
             ),
         )
+        .children(read_on(t, more, "quit"))
         .child(
             row()
                 .w_full()
@@ -2152,6 +2153,11 @@ fn group_keys(ws: &zeile_core::Workspace, typed: &str) -> Vec<String> {
 
 /// The key of what a question says when it is too long for its card.
 pub(crate) const PROMPT_LINES: &str = "capability-lines";
+/// All of the text that scrolls there.
+pub(crate) const PROMPT_TEXT: &str = "capability-text";
+/// The same for the question before Zeile closes.
+pub(crate) const QUIT_LINES: &str = "quit-lines";
+pub(crate) const QUIT_TEXT: &str = "quit-message";
 
 /// Text of a question that scrolls when its card is full, so the answers stay in view.
 fn reading(gap: f32) -> El {
@@ -2164,35 +2170,60 @@ fn reading(gap: f32) -> El {
         .gap(gap)
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(20.0)
+        // Another part of it is in sight, so [`crate::consent::watch`] has to see that.
+        .on_scroll_offset_state(|_: &mut UiState, _, _| ())
+}
+
+/// Under a question whose text was not in sight up to its end.
+fn read_on(t: &Theme, more: bool, to: &str) -> Option<El> {
+    more.then(|| {
+        text(format!("Scroll through all of it to {to}."))
+            .key("prompt-more")
+            .shrink_by(0.0)
+            .font(TextStyle::new(11.5, 600.0))
+            .color(t.text)
+            .min_w(0.0)
+            .wrap()
+    })
 }
 
 /// What a question says, and the `list` of what a yes allows. In a low window all of it
 /// scrolls, in others only the list.
 fn prompt_body(window: (f32, f32), gap: f32, says: Vec<El>, list: Vec<El>, t: &Theme) -> El {
     let low = window.1 < 480.0;
+    let all = |gap| {
+        let all = col().w_full().min_w(0.0).shrink_by(0.0).gap(gap);
+        all.key(PROMPT_TEXT)
+    };
     let list = (!list.is_empty()).then(|| {
         let area = if low {
-            col().w_full().min_w(0.0).gap(5.0)
+            let lines = col().w_full().min_w(0.0).gap(5.0);
+            lines.children(list)
         } else {
-            reading(5.0).max_h(window.1 * 0.5)
+            let place = reading(0.0).max_h(window.1 * 0.5);
+            place.child(all(5.0).children(list))
         };
         area.border(1.0, t.hairline)
             .padding(10.0)
             .radius(8.0)
             .fill(t.raised)
-            .children(list)
     });
-    let body = if low {
-        reading(gap)
-    } else {
-        col().w_full().min_w(0.0).min_h(0.0).shrink_by(1.0).gap(gap)
-    };
     let says = says.into_iter().map(|e| e.shrink_by(0.0));
+    if low {
+        return reading(0.0).child(all(gap).children(says).children(list));
+    }
+    let body = col().w_full().min_w(0.0).min_h(0.0).shrink_by(1.0).gap(gap);
     body.children(says).children(list)
 }
 
 /// The question about something an agent made, in the style of the connection prompt.
-fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32, f32)) -> El {
+fn ask_modal(
+    t: &Theme,
+    p: &CapabilityPrompt,
+    ask: &CapabilityAsk,
+    window: (f32, f32),
+    more: bool,
+) -> El {
     let quiet = |line: &str| {
         text(line.to_owned())
             .font(TextStyle::new(12.5, 400.0))
@@ -2305,6 +2336,7 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
         .padding(18.0)
         .gap(14.0)
         .child(prompt_body(window, 14.0, vec![head], list, t))
+        .children(read_on(t, more, "approve"))
         .children(above.map(|e| e.shrink_by(0.0)))
         .child(foot);
     let scrim = scrim(t, "overlay-capability", false);
@@ -2326,9 +2358,14 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
 }
 
 /// Modal asking the user to approve a plugin's capabilities.
-pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt, window: (f32, f32)) -> El {
+pub(crate) fn capability_modal(
+    t: &Theme,
+    p: &CapabilityPrompt,
+    window: (f32, f32),
+    more: bool,
+) -> El {
     if let Some(ask) = &p.ask {
-        return ask_modal(t, p, ask, window);
+        return ask_modal(t, p, ask, window, more);
     }
     let plugin = p.plugin.clone();
     let deny_plugin = p.plugin.clone();
@@ -2369,6 +2406,7 @@ pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt, window: (f32, f3
         .padding(18.0)
         .gap(10.0)
         .child(prompt_body(window, 10.0, says, list, t))
+        .children(read_on(t, more, "approve"))
         .child(
             text("[a] Approve   [Enter / Esc] Deny (keep previous)")
                 .key("capability-keys")

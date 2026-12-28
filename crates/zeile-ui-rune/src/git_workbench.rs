@@ -291,7 +291,9 @@ fn composer_key(c: &GitCommitComposer, key: KeyInput) -> Option<UiCommand> {
 /// person sees what it is about.
 pub(crate) fn run(s: &mut UiState, tx: &mut Tx, cmd: UiCommand) {
     if cmd == git(GitWorkbenchCmd::ConfirmDiscard) {
-        consent::yes(s, tx, move |s, _| s.host.command(cmd));
+        consent::yes(s, tx, consent::Kind::Discard, move |s, _| {
+            s.host.command(cmd)
+        });
     } else {
         s.host.command(cmd);
     }
@@ -2816,7 +2818,9 @@ fn small_button(
         .on_press(move |s: &mut UiState, tx: &mut Tx| {
             let cmd = cmd.clone();
             if cmd == git(GitWorkbenchCmd::ConfirmDiscard) {
-                consent::click(s, tx, move |s, _| s.host.command(cmd));
+                consent::click(s, tx, consent::Kind::Discard, move |s, _| {
+                    s.host.command(cmd)
+                });
             } else {
                 s.host.command(cmd);
             }

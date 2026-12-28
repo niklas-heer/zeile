@@ -1875,8 +1875,10 @@ mod wave6b {
             view(&rt).prompt.map(|p| p.kind),
             Some(GitPromptKind::ConfirmDiscard { is_hunk: false, .. })
         ));
+        // A click counts once the question was in sight for half a second.
+        std::thread::sleep(std::time::Duration::from_millis(550));
         rt.click("git-prompt-confirm");
-        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
         assert!(git_cmds(&rt).contains(&GitWorkbenchCmd::ConfirmDiscard));
 
         // IME text with no field open is dropped, not inserted into the buffer.

@@ -358,9 +358,11 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     }
     // About the frame the person saw, so before anything changes.
     agent_studio::poll_question(s, tx);
+    consent::poll(s, tx);
     let looked = asked::poll(s, tx);
     let mut changed = s.host.poll(now) || switched || looked;
     agent_studio::wake_question(s, tx);
+    consent::wake(s, tx);
     changed |= shortcuts::poll(s, tx);
     changed |= pointer::tick(s, now, tx);
     changed |= live::poll(s, now, tx);
@@ -534,8 +536,8 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.blur();
         }
         for k in keys {
-            if consent::is_yes(s, k) {
-                consent::yes(s, tx, move |s, tx| {
+            if let Some(kind) = consent::is_yes(s, k) {
+                consent::yes(s, tx, kind, move |s, tx| {
                     s.host.handle_key(k);
                     if s.host.quit_requested() {
                         tx.quit();
@@ -741,7 +743,9 @@ fn scroll_prompt(s: &UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         rune::Key::PageDown => 1,
         _ => return false,
     };
-    tx.scroll_page(overlay::PROMPT_LINES, by);
+    let quit = s.host.capability_prompt().is_none();
+    let place = [overlay::PROMPT_LINES, overlay::QUIT_LINES][usize::from(quit)];
+    tx.scroll_page(place, by);
     true
 }
 

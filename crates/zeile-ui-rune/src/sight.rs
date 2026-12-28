@@ -35,6 +35,21 @@ pub(crate) fn within([x, y, w, h]: [f32; 4], window: (f32, f32)) -> bool {
     inside && w >= 1.0 && h >= 1.0
 }
 
+/// The part that two places have in common.
+pub(crate) fn common([x, y, w, h]: [f32; 4], [ox, oy, ow, oh]: [f32; 4]) -> [f32; 4] {
+    let (left, top) = (x.max(ox), y.max(oy));
+    let (right, end) = ((x + w).min(ox + ow), (y + h).min(oy + oh));
+    [left, top, (right - left).max(0.0), (end - top).max(0.0)]
+}
+
+/// From where to where `text` is in sight in the `place` it scrolls in.
+pub(crate) fn part([_, y, w, h]: [f32; 4], [_, top, _, all]: [f32; 4]) -> Option<(f32, f32)> {
+    let (from, to) = (y.max(top), (y + h).min(top + all));
+    // Room for less than a line shows nothing.
+    let enough = w > 80.0 && to - from >= all.min(12.0);
+    enough.then_some((from - top, to - top))
+}
+
 /// What [`look`] found at the places it was asked about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Seen {

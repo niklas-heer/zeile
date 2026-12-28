@@ -59,12 +59,10 @@ pub(crate) struct Question {
 impl Question {
     /// The part of the command in sight, and what it covers of the whole.
     fn part(&self) -> Option<(Spot, (f32, f32))> {
-        let ([x, y, w, h], [_, top, _, all]) = (self.place?, self.command?);
-        let (from, to) = (y.max(top), (y + h).min(top + all));
-        // Room for less than a line shows nothing.
-        let enough = w > 80.0 && to - from >= all.min(12.0);
-        let rect = [x, from, w, to - from];
-        enough.then_some((Spot { rect, key: PLACE }, (from - top, to - top)))
+        let (place, command) = (self.place?, self.command?);
+        let (from, to) = sight::part(place, command)?;
+        let rect = [place[0], command[1] + from, place[2], to - from];
+        Some((Spot { rect, key: PLACE }, (from, to)))
     }
 
     /// Whether all of the command was in sight.
