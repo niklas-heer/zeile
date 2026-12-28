@@ -3,6 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
+#[path = "../tests/script/mod.rs"]
+mod script;
+#[cfg(unix)]
+pub use script::write_script;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A uniquely named directory under the system temp dir, removed on drop.

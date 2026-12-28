@@ -19,6 +19,9 @@ use zeile_services::{
     write_rpc_message,
 };
 
+#[cfg(unix)]
+mod script;
+
 // ----- helpers --------------------------------------------------------------
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1149,11 +1152,8 @@ fn agent_worktree_rejects_symlinked_directory_and_destination() {
 
 #[cfg(unix)]
 fn agent_script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
-    dir.write(name, &format!("#!/bin/sh\nset -eu\n{body}"));
     let path = dir.path().join(name);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    script::write_script(&path, &format!("#!/bin/sh\nset -eu\n{body}"));
     path
 }
 

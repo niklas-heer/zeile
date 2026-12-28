@@ -491,8 +491,7 @@ mod controller_tests {
     /// A stand-in server that reads its input until Zeile closes it.
     fn fake_server(dir: &Path) -> PathBuf {
         let exe = dir.join("fake-ls");
-        std::fs::write(&exe, "#!/bin/sh\nexec cat >/dev/null\n").expect("write");
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        crate::test_script::write_script(&exe, "#!/bin/sh\nexec cat >/dev/null\n");
         exe
     }
 

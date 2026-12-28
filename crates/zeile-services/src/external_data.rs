@@ -263,13 +263,10 @@ mod tests {
         // A stand-in `curl` that echoes its arguments as the body and reports metadata.
         let d = dir("fetch");
         let fake = d.join("curl");
-        std::fs::write(
+        crate::test_support::write_script(
             &fake,
             "#!/bin/sh\nprintf '%s ' \"$@\"\nprintf 'HOME=%s' \"$HOME\"\nprintf '\\nzeile-data-meta 200 text/plain\\n' >&2\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let r = https_get_with(
             Command::new(&fake),
             "https://example.com/x",
