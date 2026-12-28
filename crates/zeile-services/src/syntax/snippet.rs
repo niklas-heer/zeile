@@ -113,6 +113,7 @@ macro_rules! msg {
             LanguageId::Bash => concat!($pre, "Bash", $post),
             LanguageId::C => concat!($pre, "C", $post),
             LanguageId::Go => concat!($pre, "Go", $post),
+            LanguageId::Sql => concat!($pre, "SQL", $post),
             LanguageId::Markdown => concat!($pre, "Markdown", $post),
             LanguageId::Morrow => concat!($pre, "Morrow", $post),
             LanguageId::Org => concat!($pre, "Org", $post),
@@ -210,6 +211,9 @@ impl SnippetSource {
         if let Some(tree) = &self.tree {
             highlight_tree(tree, &self.doc, rows, &mut out);
             return out;
+        }
+        if self.language == LanguageId::Sql {
+            return super::sql::highlight(&self.doc, rows);
         }
         let lex: fn(&str) -> Vec<SyntaxSpan> = match self.language {
             LanguageId::Morrow => lex_morrow_line,
@@ -1060,6 +1064,7 @@ fn after() -> Int { 1 }
             (LanguageId::Plain, "one\ntwo\n"),
             (LanguageId::Morrow, "fn a() {}\n"),
             (LanguageId::Python, "x = 1\n"),
+            (LanguageId::Sql, "select 1;\n"),
         ] {
             let s = code(lang, src, "L1").unwrap_or_else(|e| panic!("{lang:?}: {e}"));
             assert_eq!(s.line, 0);

@@ -112,6 +112,7 @@ pub const fn lsp_language_id(language: LanguageId) -> &'static str {
         LanguageId::Bash => "shellscript",
         LanguageId::C => "c",
         LanguageId::Go => "go",
+        LanguageId::Sql => "sql",
         LanguageId::Plain => "plaintext",
     }
 }

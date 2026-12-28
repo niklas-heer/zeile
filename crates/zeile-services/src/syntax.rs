@@ -22,6 +22,7 @@ mod grammar;
 pub use grammar::LineGrammar;
 mod query;
 mod snippet;
+mod sql;
 pub use query::{
     SyntaxNodeFacts, SyntaxSelect, SyntaxSelection, SyntaxTreeSnapshot, SyntaxTrees, SyntaxWalk,
 };
@@ -82,9 +83,11 @@ pub fn tree_sitter_language(language: LanguageId) -> Option<Language> {
         LanguageId::Bash => tree_sitter_bash::LANGUAGE.into(),
         LanguageId::C => tree_sitter_c::LANGUAGE.into(),
         LanguageId::Go => tree_sitter_go::LANGUAGE.into(),
-        LanguageId::Markdown | LanguageId::Morrow | LanguageId::Org | LanguageId::Plain => {
-            return None;
-        }
+        LanguageId::Markdown
+        | LanguageId::Morrow
+        | LanguageId::Org
+        | LanguageId::Sql
+        | LanguageId::Plain => return None,
     })
 }
 
@@ -286,6 +289,7 @@ impl SyntaxEngine {
                     push_line(&mut out, line, lex_org_line(&text));
                 }
             }
+            (None, LanguageId::Sql) => out = sql::highlight(doc, first..last),
             (None, _) => {}
         }
         out
@@ -305,6 +309,7 @@ impl SyntaxEngine {
             (None, LanguageId::Morrow) => morrow_symbols(doc),
             (None, LanguageId::Markdown) => markdown_symbols(doc),
             (None, LanguageId::Org) => org_symbols(doc),
+            (None, LanguageId::Sql) => sql::symbols(doc),
             (None, _) => Vec::new(),
         }
     }

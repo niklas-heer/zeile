@@ -58,9 +58,15 @@ Zeile accepts up to 16 grammars. It skips lines over 16 KiB and highlights up to
 
 ## Language names
 
-Both sections name a built-in language: `rust`, `markdown`, `org`, `morrow`, `json`, `toml`, `python`, `javascript`, `bash`, `c`, `go`, or `plain` (also written `plaintext`). Case does not matter.
+Both sections name a built-in language: `rust`, `markdown`, `org`, `morrow`, `json`, `toml`, `python`, `javascript`, `bash`, `c`, `go`, `sql`, or `plain` (also written `plaintext`). Case does not matter.
 
 Zeile has no parser for other languages, so a name like `typescript` is reported as unknown. Map `.ts` or `.tsx` to `javascript` to get close highlighting.
+
+## SQL
+
+Zeile colors `.sql`, `.ddl`, `.psql` and `.pgsql` files. The outline and the symbol picker list the tables, views, indexes, functions and other things the file creates.
+
+SQL differs from one database to the next, so Zeile only looks at words, strings and comments. It works for PostgreSQL, SQLite and MySQL alike, and it does not point out mistakes. It starts no language server for SQL. You can [set one](#serverslanguage) as `[servers.sql]`.
 
 ## `[extensions]`
 
