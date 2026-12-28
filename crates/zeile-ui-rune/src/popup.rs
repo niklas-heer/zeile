@@ -17,6 +17,7 @@ use zeile_protocol::{
 use crate::chrome::{keycap, keycaps};
 use crate::host::{PickerRow, UiCommand};
 use crate::motion;
+use crate::parts::PartTag;
 use crate::state::UiState;
 use crate::style::{Dress, paint};
 use crate::theme::Theme;
@@ -35,10 +36,12 @@ pub(crate) trait Popup: Sized {
 
 impl Popup for El {
     fn card_look(self, t: &Theme, part: Part, spring: Spring) -> Self {
-        arriving(self.dress(t.part(part)), t.part(part), spring)
+        let card = self.part_tag(part, None).dress(t.part(part));
+        arriving(card, t.part(part), spring)
     }
 
-    fn row_look(self, t: &Theme, part: Part, selected: bool) -> Self {
+    fn row_look(mut self, t: &Theme, part: Part, selected: bool) -> Self {
+        self = self.part_tag(part, selected.then_some(PartState::Selected));
         let (base, hover) = (t.part(part), t.part_in(part, PartState::Hover));
         let rest = t.part_when(part, PartState::Selected, selected);
         let pressed = t.part_in(part, PartState::Pressed);
@@ -265,7 +268,9 @@ fn face(mut span: Span, style: &PartStyle, ink: Color) -> Span {
 pub(crate) fn field_look(e: El, t: &Theme) -> El {
     let style = t.part_in(Part::PaletteInput, PartState::Focused);
     let hover = t.part_in(Part::PaletteInput, PartState::Hover);
-    let e = e.dress(style);
+    let e = e
+        .part_tag(Part::PaletteInput, Some(PartState::Focused))
+        .dress(style);
     if *hover == PartStyle::PLAIN {
         return e;
     }
@@ -308,6 +313,7 @@ pub(crate) fn command_field(
         .child(crate::reader::prompt(name, &line.input, None))
         .gap(2.0)
         .center_y()
+        .part_tag(Part::CommandLine, None)
         .dress(t.part(Part::CommandLine))
         .child(
             text(sign)

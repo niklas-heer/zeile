@@ -1,6 +1,7 @@
 //! Which part of the look an element is, so the style inspector knows what it points at.
 //!
-//! A view tags an element with [`PartTag::part_tag`]. Containers whose layout key already says
+//! A view tags an element with [`PartTag::part_tag`]. A control that wears the
+//! [`Look`](crate::style::Look) of a part, a popup's card and its rows are tagged by that. Containers whose layout key already says
 //! what they are need no tag: [`part_of_key`] reads it. A hit belongs to the nearest element
 //! around it that has either.
 
@@ -97,6 +98,7 @@ pub(crate) fn part_of_key(key: &str) -> Option<Part> {
         "completion-card" => Part::Completion,
         "prompt-card" => Part::Prompt,
         "surface-context-menu" => Part::ContextMenu,
+        "pending-infobox" => Part::WhichKey,
         _ => return numbered(key),
     })
 }
@@ -207,6 +209,8 @@ mod tests {
             ("sidebar-files", Some(Part::Panel)),
             ("toast-0", Some(Part::Toast)),
             ("toast-0-close", None),
+            ("pending-infobox", Some(Part::WhichKey)),
+            ("pending-anchor", None),
             ("completion-row-3", Some(Part::CompletionRow)),
             ("row-txt-1-4", None),
         ] {

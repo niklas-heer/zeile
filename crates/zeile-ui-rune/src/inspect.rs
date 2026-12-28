@@ -123,8 +123,7 @@ pub(crate) fn toggle(s: &mut UiState) {
     if s.inspect.active() {
         s.inspect.stop();
     } else if !s.trusted_prompt() {
-        // The plugin context menu would sit under the shield, unreachable.
-        s.surface_menu = None;
+        // An open context menu stays under the shield, so that it can be picked too.
         s.inspect.start();
     }
 }
@@ -139,6 +138,7 @@ fn pick(s: &mut UiState, hit: Option<Hit>) {
     if hit.node == TOGGLE_KEY {
         return;
     }
+    s.surface_menu = None;
     let node = match hit.target.as_str() {
         "start" => s.host.start_page().and_then(|p| p.source_node(&hit.node)),
         "theme_picker" => match s.host.overlay() {

@@ -6,10 +6,11 @@ use std::sync::Arc;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use zeile_core::Workspace;
 use zeile_display::{BufferDecorations, DisplayFace};
-use zeile_protocol::{Prop, StyleRule, StyleSheet};
+use zeile_protocol::{Action, NodeKind, Prop, StyleRule, StyleSheet, UiDocument, UiNode};
 use zeile_ui_rune::{
-    CapabilityPrompt, EditorHost, LaunchSpec, LiveCmd, LiveUi, SimpleHost, StyleEdit, StyleLayer,
-    StyleOwner, UiCommand, UiState,
+    CapabilityPrompt, EditorHost, LaunchSpec, LiveCmd, LiveUi, PickerKind, PickerOverlay,
+    PickerRow, SidebarPanel, SimpleHost, StyleEdit, StyleLayer, StyleOwner, SurfaceItem, UiCommand,
+    UiOverlay, UiState,
 };
 
 const RUST: &str = "fn main() {\n    let answer = 42;\n    println!(\"{answer}\");\n}\n";
@@ -418,6 +419,36 @@ fn the_keyboard_reaches_every_part_of_it() {
     );
 }
 
+/// A window over `host` with `keys` pressed before the Style view opens.
+fn styling_over(host: SimpleHost, keys: &[KeyEvent]) -> Runtime<UiState> {
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime((1280.0, 800.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    for key in keys {
+        rt.key(key.clone());
+        settle(&mut rt);
+    }
+    // The card with the next keys waits for a moment.
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    chord(&mut rt);
+    press(&mut rt, Key::Text("s".into()));
+    rt
+}
+
+/// The part and the state in the card after a click on `key`.
+fn picked(rt: &mut Runtime<UiState>, key: &str) -> String {
+    let [x, y, w, h] = rect(rt, key);
+    // Near the left edge, beside what the element holds.
+    click(rt, (x + 3.0_f32.min(w / 2.0), y + h / 2.0));
+    words(rt, "inspect-style-part")
+}
+
+fn editor() -> SimpleHost {
+    SimpleHost::new(Workspace::with_text(RUST))
+}
+
 #[test]
 fn shift_may_still_be_held_for_s() {
     let mut rt = styling();
@@ -427,4 +458,122 @@ fn shift_may_still_be_held_for_s() {
     press(&mut rt, Key::Text("S".into()));
     choose_status(&mut rt);
     assert_eq!(text_of(&rt), RUST);
+}
+
+#[test]
+fn an_open_menu_stays_to_be_picked() {
+    let mut window = editor();
+    window.set_surface_items(vec![
+        SurfaceItem {
+            plugin: "acme".into(),
+            slot: SurfaceItem::CONTEXT.into(),
+            node: UiNode::list_item("run", "Run it", "").with_action(Action::new("run")),
+            line: None,
+        },
+        SurfaceItem {
+            plugin: "acme".into(),
+            slot: SurfaceItem::CONTEXT.into(),
+            node: UiNode::list_item("note", "Only a note", ""),
+            line: None,
+        },
+    ]);
+    let menu = KeyEvent {
+        key: Key::Function(10),
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    };
+    let mut rt = styling_over(window, &[menu]);
+    for row in ["run", "note"] {
+        let key = format!("surface-context-acme-{row}");
+        assert_eq!(picked(&mut rt, &key), "context_menu.row", "{row}");
+    }
+    let up = at(&rt, "inspect-style-at-1");
+    click(&mut rt, up);
+    assert_eq!(words(&rt, "inspect-style-part"), "context_menu");
+    assert!(host(&rt).commands().is_empty(), "nothing ran");
+    // Where a row comes from is a question the menu does not have to wait for.
+    press(&mut rt, Key::Text("s".into()));
+    let row = at(&rt, "surface-context-acme-run");
+    click(&mut rt, row);
+    assert!(matches!(
+        host(&rt).commands(),
+        [UiCommand::InspectElement { target, node }] if target == "plugin:acme" && node == "run"
+    ));
+    assert!(!shown(&rt, "surface-context-menu"));
+}
+
+#[test]
+fn the_card_with_the_next_keys_can_be_picked() {
+    let space = KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    };
+    let mut rt = styling_over(editor(), &[space]);
+    let [x, y, _, h] = rect(&rt, "whichkey-grid");
+    // Right of the first key, in its row.
+    let first = (0..60).map(|i| x + 4.0 * i as f32).find_map(|x| {
+        click(&mut rt, (x, y + 8.0));
+        (words(&rt, "inspect-style-part") == "which_key.row").then_some(())
+    });
+    assert!(first.is_some());
+    click(&mut rt, (x + 5.0, y + 8.0));
+    assert_eq!(words(&rt, "inspect-style-part"), "key");
+    click(&mut rt, (x + 1.0, y + h + 8.0));
+    assert_eq!(words(&rt, "inspect-style-part"), "which_key");
+}
+
+#[test]
+fn controls_of_the_window_and_the_palette_can_be_picked() {
+    let mut window = editor();
+    window.set_sidebar(vec![SidebarPanel {
+        plugin: "acme".into(),
+        title: "Acme".into(),
+        document: UiDocument {
+            roots: vec![0],
+            nodes: vec![UiNode {
+                text: "12".into(),
+                ..UiNode::new("count", NodeKind::Badge)
+            }],
+            ..UiDocument::default()
+        },
+    }]);
+    let mut rt = styling_over(window, &[]);
+    for (key, part) in [
+        ("btn-git", "button"),
+        ("palette-launcher", "input"),
+        ("status-position", "status.item"),
+    ] {
+        assert_eq!(picked(&mut rt, key), part, "{key}");
+    }
+    let badge = rt.elements().into_iter().find(|e| {
+        let key = e.key.as_deref().unwrap_or_default();
+        key.contains("acme") && key.contains("count")
+    });
+    let [x, y, w, h] = badge.expect("the badge is on screen").rect;
+    click(&mut rt, (x + 6.0_f32.min(w / 2.0), y + h / 2.0));
+    assert_eq!(words(&rt, "inspect-style-part"), "badge");
+
+    let mut window = editor();
+    window.set_overlay(Some(UiOverlay::Picker(PickerOverlay {
+        kind: PickerKind::Commands,
+        title: "Commands".into(),
+        query: "sa".into(),
+        rows: vec![PickerRow {
+            label: "save".into(),
+            ..PickerRow::default()
+        }],
+        selected: 0,
+        status: String::new(),
+        preview: None,
+    })));
+    let mut rt = styling_over(window, &[]);
+    assert_eq!(picked(&mut rt, "picker-row-0"), "palette.row");
+    let [x, y, w, _] = rect(&rt, "picker-card");
+    let field = (0..20).map(|i| y + 4.0 * i as f32).any(|y| {
+        click(&mut rt, (x + w * 0.6, y));
+        words(&rt, "inspect-style-part") == "palette.input"
+    });
+    assert!(field, "the field of the palette");
 }

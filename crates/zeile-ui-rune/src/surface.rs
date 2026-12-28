@@ -16,6 +16,7 @@ use zeile_protocol::{Face, Part, PopupItem, UiNode};
 use crate::host::{SurfaceItem, UiCommand};
 use crate::icons;
 use crate::motion;
+use crate::parts::PartTag as _;
 use crate::popup::{Ink, Popup, arriving, document, drawn, page};
 use crate::state::UiState;
 use crate::style::{Dress, Wear};
@@ -682,7 +683,9 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
                 .hover_fill(t.raised)
                 .row_look(t, Part::ContextMenuRow, false);
         } else {
-            r = r.dress(t.part(Part::ContextMenuRow));
+            r = r
+                .part_tag(Part::ContextMenuRow, None)
+                .dress(t.part(Part::ContextMenuRow));
         }
         // An entry that cannot run stays grey, whatever the style.
         let label = |e: El| {
