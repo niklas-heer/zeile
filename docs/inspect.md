@@ -36,6 +36,8 @@ Keyboard stepping moves between whole regions: an open picker, the toolbar, each
 
 Press `S` in inspect mode, or click **Style** in the hint at the bottom. Now a click opens a card for the part under the pointer: the status line, a tab, the caret, a keyword in the text.
 
+You can also point at parts that are only text or a mark on it: a word of your code in its syntax colour, the selection, a bracket pair, an underlined error and its message, a line number, the mark of a changed line. In a popup these are the letters that match what you typed, and the quiet text beside a row. If several parts lie on one letter, the card opens for the one in front. Click a name at the top of the card for the others.
+
 The card lists everything you can change about that part. Under each value stands where it comes from: the theme, `config.mr`, a plugin, a live session, or you. Values that it covers are crossed out. "Built in" means that nobody changed it.
 
 - Click one of the names at the top to go from a part to the one around it, for example from the mode name to the whole status line.
@@ -50,7 +52,7 @@ You see each change at once. While you drag or type it is a preview, and `Escape
 
 ### Find a part by name
 
-You cannot click a closed popup, or a row that the pointer has already left. Press `/`, or click **All parts**, and type a name or a word that describes the part.
+You cannot click a closed popup, a row that the pointer has already left, or a colour that is not in the window right now, such as `syntax.macro` in a file without macros. Press `/`, or click **All parts**, and type a name or a word that describes the part.
 
 - `Down`, `Up`, `Page Down` and `Page Up` move through the list. `Enter` or a click opens the card for that part.
 - Type a colon to find a state. `button:` lists all states of a button, and `button:h` finds `button:hover`.

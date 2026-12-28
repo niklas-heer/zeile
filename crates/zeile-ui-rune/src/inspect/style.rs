@@ -32,7 +32,7 @@ use crate::host::{StyleLayer, StyleOwner, UiCommand};
 use crate::icons;
 use crate::live::{LiveCmd, StyleEdit, pressable};
 use crate::motion;
-use crate::parts::{PartMark, Spot, face_part, part_of_key, spots};
+use crate::parts::{LetterMark, PartMark, Spot, part_of_key, spots};
 use crate::state::UiState;
 use crate::style::{Colours, paint};
 use crate::theme::{Theme, from_hsl, to_hsl};
@@ -230,15 +230,18 @@ pub(super) fn point(x: f32, y: f32, choose: bool, tx: &mut Tx) {
     tx.elements_at(x, y, move |s: &mut UiState, stack, tx: &mut Tx| {
         let (found, row) = parts_at(&stack);
         let Some((pane, char_w)) = row.map(|pane| (pane, s.metrics().char_w)) else {
-            return settle(s, found, choose);
+            return match letters_at(&stack) {
+                Some((within, letters)) => letter(x, y, within, letters, found, choose, tx),
+                None => settle(s, found, choose),
+            };
         };
         // The letter under the pointer, not the gap nearest to it.
         let x = x - char_w / 2.0;
         let within = crate::pane::scroll_key(pane);
         tx.text_at_in(within, x, y, false, move |s: &mut UiState, hit, _| {
             let mut found = found;
-            let faced = hit.and_then(|hit| crate::pointer::face_at(s, pane, &hit));
-            if let Some(face) = faced {
+            let letter = hit.and_then(|hit| crate::pointer::parts_of_letter(s, pane, &hit));
+            if let Some(letter) = letter {
                 let rich = !s.pane_meta(pane).fixed_height;
                 let base = if rich { Part::Prose } else { Part::Text };
                 // The caret and the guides lie in the text and stay in front of it.
@@ -247,20 +250,64 @@ pub(super) fn point(x: f32, y: f32, choose: bool, tx: &mut Tx) {
                     .position(|spot| !in_text(spot.mark.part))
                     .unwrap_or(found.len());
                 let rect = found.get(at).map_or([0.0; 4], |spot| spot.rect);
-                for part in [Some(base), face_part(face)].into_iter().flatten() {
-                    found.insert(
-                        at,
-                        Spot {
-                            mark: PartMark { part, state: None },
-                            key: None,
-                            rect,
-                        },
-                    );
+                let base = PartMark {
+                    part: base,
+                    state: None,
+                };
+                for mark in std::iter::once(base).chain(letter) {
+                    let key = None;
+                    found.insert(at, Spot { mark, key, rect });
                 }
             }
             settle(s, found, choose);
         });
     });
+}
+
+/// The topmost label with letters of a part of their own, and the key of what holds it.
+fn letters_at(stack: &[Picked]) -> Option<(String, LetterMark)> {
+    let shown = || stack.iter().filter(|p| !super::own(p));
+    let top = shown().next()?;
+    let letters = top.data::<LetterMark>()?;
+    let holds = |p: &&Picked| super::within(top.path(), p.path());
+    let key = shown().filter(holds).find_map(Picked::key)?;
+    Some((key.to_owned(), letters.clone()))
+}
+
+/// Adds the part of the letter at a point of the label in `within`, if it has one.
+fn letter(
+    x: f32,
+    y: f32,
+    within: String,
+    letters: LetterMark,
+    mut found: Vec<Spot>,
+    choose: bool,
+    tx: &mut Tx,
+) {
+    // About half a letter of a list, so the letter under the pointer is found and not the gap
+    // nearest to it.
+    const HALF: f32 = 3.0;
+    tx.text_at_in(
+        within,
+        x - HALF,
+        y,
+        false,
+        move |s: &mut UiState, hit, _| {
+            let hit = hit.filter(|hit| {
+                let on = |&(start, end): &(usize, usize)| (start..end).contains(&hit.offset());
+                letters.ranges.iter().any(on)
+            });
+            if let Some(hit) = hit {
+                let spot = Spot {
+                    mark: letters.mark,
+                    key: None,
+                    rect: hit.rect(),
+                };
+                found.insert(0, spot);
+            }
+            settle(s, found, choose);
+        },
+    );
 }
 
 /// Parts drawn between the letters rather than around them.

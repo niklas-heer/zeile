@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use rune::{Drag, DragAutoScroll, Phase, TextHit, Tx};
 use zeile_core::{BufferKind, ByteOffset, Mode, PaneId};
-use zeile_display::DisplayFace;
+use zeile_display::BgKind;
+use zeile_protocol::{Part, PartState};
 
 use crate::host::UiCommand;
 use crate::pane::{metrics_offset, row_of_key, scroll_key, source_offset, text_key};
+use crate::parts::{PartMark, face_part, severity_part};
 use crate::state::UiState;
 
 /// How far the pointer travels before a click becomes a drag, in points.
@@ -181,8 +183,9 @@ fn locate(
     );
 }
 
-/// The face of the letter at `hit`, `None` beside the text.
-pub(crate) fn face_at(s: &UiState, pane: PaneId, hit: &TextHit) -> Option<DisplayFace> {
+/// What colours the letter at `hit`, the outermost first, `None` beside the text. Only the
+/// inspector asks, and the row it asks about is drawn already.
+pub(crate) fn parts_of_letter(s: &UiState, pane: PaneId, hit: &TextHit) -> Option<Vec<PartMark>> {
     let row = hit
         .path()
         .split('/')
@@ -196,7 +199,48 @@ pub(crate) fn face_at(s: &UiState, pane: PaneId, hit: &TextHit) -> Option<Displa
         .checked_sub(spec.source_byte_start)?;
     let mut runs = spec.runs.iter();
     let run = runs.find(|run| (run.start..run.end).contains(&at));
-    Some(run.map_or(DisplayFace::Plain, |run| run.face))
+    let mut found = Vec::new();
+    let mut add = |part, state| found.push(PartMark { part, state });
+    if let Some(part) = run.and_then(|run| face_part(run.face)) {
+        add(part, None);
+    }
+    for problem in &spec.diagnostics {
+        // An empty range marks the letter after it.
+        if (problem.start..problem.end.max(problem.start + 1)).contains(&at) {
+            add(severity_part(problem.severity), None);
+        }
+    }
+    let focused = s.host.workspace().active_pane_id() == pane;
+    if spec
+        .selections
+        .iter()
+        .any(|sel| (sel.start..sel.end).contains(&at))
+    {
+        let state = if focused {
+            PartState::Focused
+        } else {
+            PartState::Inactive
+        };
+        add(Part::Selection, Some(state));
+    }
+    match run.and_then(|run| Some((run, run.bg?))) {
+        Some((run, BgKind::SearchMatch)) => {
+            let chosen = spec
+                .carets
+                .iter()
+                .any(|caret| caret.is_primary && (run.start..run.end).contains(&caret.byte_offset));
+            let state = (focused && chosen).then_some(PartState::Selected);
+            add(Part::SearchMatch, state);
+        }
+        Some((_, BgKind::DiffAdd)) => add(Part::DiffAdded, None),
+        Some((_, BgKind::DiffDel)) => add(Part::DiffRemoved, None),
+        Some((_, BgKind::DiffMod)) => add(Part::DiffChanged, None),
+        Some((_, BgKind::Highlight)) | None => {}
+    }
+    if spec.bracket_marks.iter().any(|mark| mark.contains(&at)) {
+        add(Part::Bracket, None);
+    }
+    Some(found)
 }
 
 fn offset_of(s: &UiState, pane: PaneId, hit: &TextHit, x: f32) -> Option<ByteOffset> {

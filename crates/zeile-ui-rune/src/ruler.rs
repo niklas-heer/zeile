@@ -9,6 +9,7 @@ use zeile_protocol::Part;
 
 use crate::host::UiCommand;
 use crate::metrics::RULER_W;
+use crate::parts::PartTag;
 use crate::state::{RulerThumb, UiState};
 use crate::style::paint;
 use crate::theme::Theme;
@@ -119,7 +120,17 @@ fn tick(t: &Theme, mark: &RulerMark, lines: usize, height: f32, ruler_w: f32) ->
             t.gutter_color(GutterMark::Deleted).unwrap_or(t.error),
         ),
     };
-    el().absolute(x, y.max(0.0))
+    let part = match mark.kind {
+        RulerMarkKind::Error => Some(Part::Error),
+        RulerMarkKind::Warning => Some(Part::Warning),
+        RulerMarkKind::Search => Some(Part::SearchMatch),
+        RulerMarkKind::GitAdded => Some(Part::DiffAdded),
+        RulerMarkKind::GitModified => Some(Part::DiffChanged),
+        RulerMarkKind::GitDeleted => Some(Part::DiffRemoved),
+        RulerMarkKind::Caret | RulerMarkKind::AgentEdit => None,
+    };
+    el().part_tag(part, None)
+        .absolute(x, y.max(0.0))
         .size(w, TICK_H)
         .radius(1.0)
         .fill(color)

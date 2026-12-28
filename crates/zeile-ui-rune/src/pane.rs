@@ -1286,6 +1286,7 @@ fn code_row(
         let tone = t.severity_color(d.severity);
         r = r.child(
             row()
+                .part_tag(crate::parts::severity_part(d.severity), None)
                 .ml(18.0)
                 .mr(8.0)
                 .px(7.0)
@@ -1348,6 +1349,7 @@ fn gutter(
             .h((line_h - 6.0).max(2.0))
             .radius(1.5)
             .fill(t.gutter_color(spec.gutter).unwrap_or(Color::TRANSPARENT))
+            .part_tag(crate::parts::change_part(spec.gutter), None)
     };
     let num_size = gs.size.unwrap_or(m.font);
     let number = text(line_number(spec, relative, caret_line))
@@ -1378,11 +1380,14 @@ fn gutter(
     {
         crate::surface::gutter_mark(t, item, FOLD_W, line_h)
     } else if let Some(d) = spec.diagnostics.first() {
-        el().size(FOLD_W, line_h).center().child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(t.severity_color(d.severity)),
-        )
+        el().size(FOLD_W, line_h)
+            .center()
+            .part_tag(crate::parts::severity_part(d.severity), None)
+            .child(
+                el().size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(t.severity_color(d.severity)),
+            )
     } else {
         el().size(FOLD_W, line_h)
     };

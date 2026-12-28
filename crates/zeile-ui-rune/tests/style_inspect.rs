@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use zeile_core::Workspace;
-use zeile_display::{BufferDecorations, DisplayFace};
+use zeile_display::{BufferDecorations, DiagSeverity, DisplayFace, GutterMark, InlineDiagnostic};
 use zeile_protocol::{Action, NodeKind, Prop, StyleRule, StyleSheet, UiDocument, UiNode};
 use zeile_ui_rune::{
     CapabilityPrompt, EditorHost, LaunchSpec, LiveChangeState, LiveChangeView, LiveCmd, LiveUi,
@@ -502,6 +502,111 @@ fn an_open_menu_stays_to_be_picked() {
         [UiCommand::InspectElement { target, node }] if target == "plugin:acme" && node == "run"
     ));
     assert!(!shown(&rt, "surface-context-menu"));
+}
+
+/// What the card calls the letter `i` of the text element `label` after a click on it.
+fn letter(rt: &mut Runtime<UiState>, label: &str, i: usize) -> String {
+    let all = rt.elements();
+    let e = all.iter().find(|e| e.text.as_deref() == Some(label));
+    let [x, y, w, h] = e.expect("the label is on screen").rect;
+    let each = w / label.chars().count() as f32;
+    click(rt, (x + each * (i as f32 + 0.5), y + h / 2.0));
+    words(rt, "inspect-style-part")
+}
+
+#[test]
+fn matched_letters_and_quiet_text_of_a_popup_can_be_picked() {
+    let mut window = editor();
+    let row = |label: &str, matched: Vec<(usize, usize)>| PickerRow {
+        label: label.into(),
+        detail: "src".into(),
+        matched,
+        ..PickerRow::default()
+    };
+    window.set_overlay(Some(UiOverlay::Picker(PickerOverlay {
+        kind: PickerKind::Commands,
+        title: "Commands".into(),
+        query: "sa".into(),
+        rows: vec![row("save", vec![(0, 2)]), row("open", Vec::new())],
+        selected: 0,
+        status: String::new(),
+        preview: None,
+    })));
+    let mut rt = styling_over(window, &[]);
+    let row = "palette.row";
+    assert_eq!(letter(&mut rt, "save", 0), "popup.match");
+    assert_eq!(letter(&mut rt, "save", 1), "popup.match");
+    assert_eq!(letter(&mut rt, "save", 2), row);
+    assert_eq!(letter(&mut rt, "open", 0), row);
+    assert_eq!(letter(&mut rt, "src", 1), "popup.detail");
+    let [x, y, _, h] = {
+        let all = rt.elements();
+        let e = all.iter().find(|e| e.text.as_deref() == Some("save"));
+        e.expect("the label").rect
+    };
+    rt.pointer_move(x + 4.0, y + h / 2.0);
+    settle(&mut rt);
+    assert_eq!(words(&rt, "inspect-tag-target"), "popup.match");
+    assert_eq!(words(&rt, "inspect-tag-node"), "selected");
+    // The row is around both.
+    let up = at(&rt, "inspect-style-at-1");
+    click(&mut rt, up);
+    assert_eq!(words(&rt, "inspect-style-part"), row);
+}
+
+#[test]
+fn everything_that_marks_letters_of_the_text_can_be_picked() {
+    let ws = Workspace::with_text(RUST);
+    let buffer = ws.active_buffer_id();
+    let mut host = SimpleHost::new(ws);
+    let problem = InlineDiagnostic {
+        start: 17,
+        end: 19,
+        severity: DiagSeverity::Error,
+        message: "too large".into(),
+    };
+    host.set_decorations(
+        buffer,
+        BufferDecorations {
+            syntax_runs_by_line: [(1, vec![(4, 7, DisplayFace::Keyword)])].into(),
+            diagnostics_by_line: [(1, vec![problem])].into(),
+            gutter_by_line: [(2, GutterMark::Added)].into(),
+            ..BufferDecorations::default()
+        },
+    );
+    let mut keys: Vec<KeyEvent> = "/answer".chars().map(|c| typed(&c.to_string())).collect();
+    keys.push(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    let mut rt = styling_over(host, &keys);
+    let code = "    let answer = 42;";
+    for (i, part) in [
+        (5, "syntax.keyword"),
+        (9, "editor.selection"),
+        (15, "editor.text"),
+        (17, "diagnostic.error"),
+    ] {
+        assert_eq!(letter(&mut rt, code, i), part, "letter {i}");
+    }
+    // The words after the line, the mark in the gutter of the next one and its number.
+    assert_eq!(letter(&mut rt, "too large", 3), "diagnostic.error");
+    let [x, y, _, h] = rect(&rt, "row-txt-1-2");
+    click(&mut rt, (x - 25.0, y + h / 2.0));
+    assert_eq!(words(&rt, "inspect-style-part"), "editor.gutter");
+    let left = rect(&rt, "pane-scroll-1")[0];
+    let mark = (0..8).any(|at| {
+        click(&mut rt, (left + 2.0 * at as f32, y + h / 2.0));
+        words(&rt, "inspect-style-part") == "diff.added"
+    });
+    assert!(mark, "the mark of an added line");
+}
+
+fn typed(text: &str) -> KeyEvent {
+    KeyEvent {
+        key: Key::Text(text.into()),
+        mods: Mods::default(),
+    }
 }
 
 #[test]
