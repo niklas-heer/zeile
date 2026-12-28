@@ -1,6 +1,10 @@
 //! Layout metrics shared by the views and the row cache: fixed chrome sizes, and the code
 //! typography ([`CodeMetrics`]) that follows the user's font size and line height.
 
+use zeile_protocol::{Part, PartState, PartStyle};
+
+use crate::theme::Theme;
+
 /// The OpenType features of code text: programming ligatures (`calt` contextual alternates
 /// and `liga` standard ligatures) on, or both explicitly off so `->`, `!=`, and `>=` draw as
 /// their separate characters.
@@ -136,10 +140,61 @@ pub(crate) const fn tab_h(compact: bool) -> f32 {
     if compact { COMPACT_TAB_H } else { TAB_H }
 }
 
+/// The finished size of the window's bars, after the density and the style. What draws a bar,
+/// what sizes the text beside it and what floats over it all read them here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Bars {
+    pub strip: f32,
+    pub tabs: f32,
+    pub crumb: f32,
+    pub status: f32,
+    /// How wide a split divider is, its grab area included.
+    pub divider: f32,
+}
+
+impl Bars {
+    pub(crate) fn of(t: &Theme, compact: bool) -> Self {
+        // A bar grows with text that is too large for it, unless a rule sets its height.
+        let height = |part: Part, built_in: f32| {
+            let bar = t.look(part, None);
+            bar.now()
+                .height
+                .map_or_else(|| bar.fit(built_in), f32::from)
+        };
+        let tab = [None, Some(PartState::Selected)].map(|state| {
+            let tab = t.look(Part::Tab, state);
+            tab.now().height.map_or_else(|| tab.fit(0.0), f32::from)
+        });
+        let tabs = height(Part::Tabs, tab_h(compact));
+        Self {
+            strip: height(Part::Toolbar, strip_h(compact)),
+            tabs: if t.part(Part::Tabs).height.is_some() {
+                tabs
+            } else {
+                tabs.max(tab[0]).max(tab[1])
+            },
+            crumb: height(Part::Breadcrumb, CRUMB_H),
+            status: height(Part::Status, STATUS_H),
+            divider: t
+                .part(Part::Divider)
+                .width
+                .map_or(DIVIDER_HIT, |w| f32::from(w).max(DIVIDER_HIT)),
+        }
+    }
+}
+
+/// The room a pane keeps free around itself and its border, on every side.
+pub(crate) fn pane_inset(style: &PartStyle) -> f32 {
+    let width = style.border_width.map(f32::from);
+    let border = width.unwrap_or(if style.border.is_some() { 1.0 } else { 0.0 });
+    style.gap.map_or(0.0, f32::from) + border
+}
+
 /// Total pane chrome height around a pane's text body: the tab strip (unless the layout
 /// hides it) plus the breadcrumb row (unless minimal or compact chrome folds it, or the
 /// layout turns it off).
-pub(crate) const fn pane_chrome_h(
+pub(crate) fn pane_chrome_h(
+    bars: &Bars,
     zen: bool,
     minimal: bool,
     compact: bool,
@@ -149,9 +204,9 @@ pub(crate) const fn pane_chrome_h(
     if zen {
         return 0.0;
     }
-    let tabs = if tabs { tab_h(compact) } else { 0.0 };
+    let tabs = if tabs { bars.tabs } else { 0.0 };
     let crumb = if breadcrumb && !minimal && !compact {
-        CRUMB_H
+        bars.crumb
     } else {
         0.0
     };

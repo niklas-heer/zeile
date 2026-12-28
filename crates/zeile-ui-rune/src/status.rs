@@ -7,34 +7,40 @@ use rune::tok::TextStyle;
 use rune::{Color, El, el, row, text};
 use zeile_core::{BufferId, BufferKind, KeymapPreset, Mode, Severity};
 use zeile_display::{DiagSeverity, GutterMark};
+use zeile_protocol::{Part, PartState};
 
 use crate::host::{ChromeInfo, UiCommand};
 use crate::icons;
-use crate::metrics::STATUS_H;
+use crate::metrics::Bars;
 use crate::motion;
 use crate::parts::PartTag as _;
 use crate::state::UiState;
+use crate::style::{Look, Wear};
 use crate::theme::Theme;
 
 /// The status line.
 pub(crate) fn status_line(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
+    let bar = *t.part(Part::Status);
+    let line = t.hairline;
+    let t = &*t.inside(&bar);
     row()
         .key("status-bar")
         .w_full()
-        .h(STATUS_H)
+        .h(Bars::of(t, chrome.compact_chrome).status)
         .shrink_by(0.0)
         .px(8.0)
         .gap(10.0)
         .center_y()
         .fill(t.chrome)
         // The hairline faces the panes: above the bar at the bottom, below it on top.
-        .border_sides(
+        .wear_bar(
+            &bar,
             if chrome.layout.status.is_top() {
                 [0.0, 0.0, 1.0, 0.0]
             } else {
                 [1.0, 0.0, 0.0, 0.0]
             },
-            t.hairline,
+            line,
         )
         .children(status_sections(s, t, chrome))
 }
@@ -83,6 +89,16 @@ fn status_sections(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> Vec<El> {
     }
 }
 
+/// The look of one item in the line, whose text starts from the line's own.
+pub(crate) fn item_look(t: &Theme, on: bool) -> Look {
+    t.look_on(Part::StatusItem, on).within(t.part(Part::Status))
+}
+
+/// The space between the sections and between the items in them.
+fn item_gap(t: &Theme) -> f32 {
+    t.part(Part::Status).gap.map_or(10.0, f32::from)
+}
+
 /// Whether keys go to the terminal drawer's prompt rather than the editor.
 pub(crate) fn terminal_focused(s: &UiState) -> bool {
     s.host
@@ -115,22 +131,30 @@ pub(crate) fn mode_pill(t: &Theme, mode: Mode, terminal: bool, preset: KeymapPre
         Mode::Select => ("SELECT", t.warning, t.on_warning),
         Mode::CommandLine => ("COMMAND", t.keyword, t.on_keyword),
     };
+    // While the terminal has the keyboard, the editor waits in the mode it was in.
+    let state = match mode {
+        _ if terminal => Some(PartState::Inactive),
+        Mode::Normal => Some(PartState::Normal),
+        Mode::Insert => Some(PartState::Insert),
+        Mode::Select => Some(PartState::Select),
+        Mode::CommandLine => None,
+    };
+    let look = t.look(Part::StatusMode, state);
     motion::quick(
         el().key("mode-pill")
-            .part_tag(
-                zeile_protocol::Part::StatusMode,
-                crate::parts::mode_state(mode),
-            )
-            .h(17.0)
+            .part_tag(Part::StatusMode, state)
+            .h(look.fit(17.0))
             .px(7.0)
             .radius(4.0)
             .center()
             .shrink_by(0.0)
             .fill(fill)
+            .wear(&look)
             .child(
                 text(label)
-                    .font(TextStyle::new(10.0, 750.0))
+                    .font(look.font(TextStyle::new(10.0, 750.0)))
                     .color(fg)
+                    .ink(&look)
                     .nowrap(),
             ),
     )
@@ -166,16 +190,16 @@ fn diagnostic_counts(s: &UiState, buffer: BufferId) -> (usize, usize) {
         })
 }
 
-fn small(label: impl Into<String>, color: Color) -> El {
+fn small(look: &Look, label: impl Into<String>, color: Color) -> El {
     text(label.into())
-        .font(TextStyle::new(11.0, 500.0))
+        .font(look.font(TextStyle::new(11.0, 500.0)))
         .color(color)
         .nowrap()
 }
 
-fn small_mono(label: impl Into<String>, color: Color) -> El {
+fn small_mono(look: &Look, label: impl Into<String>, color: Color) -> El {
     text(label.into())
-        .font(TextStyle::new(11.0, 550.0).mono())
+        .font(look.font(TextStyle::new(11.0, 550.0).mono()))
         .color(color)
         .nowrap()
 }
@@ -183,9 +207,10 @@ fn small_mono(label: impl Into<String>, color: Color) -> El {
 fn status_left(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     let ws = s.host.workspace();
     let pane = ws.active_pane();
+    let look = item_look(t, false);
     let mut left = row()
         .key("status-left")
-        .gap(10.0)
+        .gap(item_gap(t))
         .center_y()
         .shrink_by(0.0)
         .child(mode_pill(
@@ -196,20 +221,20 @@ fn status_left(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         ));
     let (added, modified, deleted) = gutter_counts(s, pane.buffer_id);
     if !chrome.branch.is_empty() || added + modified + deleted > 0 {
-        let mut git = row().key("status-git").gap(5.0).center_y();
+        let mut git = row().key("status-git").gap(5.0).center_y().wear(&look);
         if !chrome.branch.is_empty() {
             git = git
-                .child(icons::glyph("git-branch", 12.0, t.muted))
-                .child(small(chrome.branch.clone(), t.muted));
+                .child(icons::glyph("git-branch", 12.0, t.muted).ink(&look))
+                .child(small(&look, chrome.branch.clone(), t.muted).ink(&look));
         }
         if added > 0 {
-            git = git.child(small_mono(format!("+{added}"), t.success));
+            git = git.child(small_mono(&look, format!("+{added}"), t.success));
         }
         if modified > 0 {
-            git = git.child(small_mono(format!("~{modified}"), t.warning));
+            git = git.child(small_mono(&look, format!("~{modified}"), t.warning));
         }
         if deleted > 0 {
-            git = git.child(small_mono(format!("-{deleted}"), t.error));
+            git = git.child(small_mono(&look, format!("-{deleted}"), t.error));
         }
         left = left.child(git);
     }
@@ -218,12 +243,13 @@ fn status_left(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         left = left.child(
             row()
                 .key("status-diagnostics")
-                .h(18.0)
+                .h(look.fit(18.0))
                 .px(5.0)
                 .gap(4.0)
                 .radius(4.0)
                 .center_y()
                 .hover_fill(t.raised)
+                .wear(&look)
                 .label(format!("{errors} errors, {warnings} warnings"))
                 .help("Open diagnostics")
                 .on_press(|s: &mut UiState| {
@@ -236,6 +262,7 @@ fn status_left(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                     if errors > 0 { t.error } else { t.dim },
                 ))
                 .child(small_mono(
+                    &look,
                     errors.to_string(),
                     if errors > 0 { t.error } else { t.dim },
                 ))
@@ -245,6 +272,7 @@ fn status_left(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                     if warnings > 0 { t.warning } else { t.dim },
                 ))
                 .child(small_mono(
+                    &look,
                     warnings.to_string(),
                     if warnings > 0 { t.warning } else { t.dim },
                 )),
@@ -280,7 +308,7 @@ fn status_center(s: &UiState, t: &Theme) -> El {
         return center.child(
             text(msg.text.clone())
                 .key("status-message")
-                .font(TextStyle::new(11.5, 500.0))
+                .font(item_look(t, false).font(TextStyle::new(11.5, 500.0)))
                 .color(color)
                 .min_w(0.0)
                 .truncate()
@@ -305,9 +333,10 @@ pub(crate) fn keymap_short(preset: KeymapPreset) -> &'static str {
 fn status_right(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     let ws = s.host.workspace();
     let prefs = s.host.view_prefs();
+    let look = item_look(t, false);
     let mut right = row()
         .key("status-right")
-        .gap(10.0)
+        .gap(item_gap(t))
         .center_y()
         .shrink_by(0.0);
     if prefs.dev_stats
@@ -318,16 +347,21 @@ fn status_right(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                 .key("status-telemetry")
                 .gap(4.0)
                 .center_y()
+                .wear(&look)
                 .child(el().size(5.0, 5.0).radius(2.5).fill(t.success))
-                .child(small_mono(
-                    format!(
-                        "{} {}µs · {}",
-                        tel.plugin,
-                        tel.duration_us,
-                        compact(tel.fuel)
-                    ),
-                    t.dim,
-                )),
+                .child(
+                    small_mono(
+                        &look,
+                        format!(
+                            "{} {}µs · {}",
+                            tel.plugin,
+                            tel.duration_us,
+                            compact(tel.fuel)
+                        ),
+                        t.dim,
+                    )
+                    .ink(&look),
+                ),
         );
     }
     let pane = ws.active_pane();
@@ -345,9 +379,10 @@ fn status_right(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             .key("status-position")
             .gap(4.0)
             .center_y()
-            .child(small_mono(format!("Ln {}:{}", line.0 + 1, col + 1), t.text));
+            .wear(&look)
+            .child(small_mono(&look, format!("Ln {}:{}", line.0 + 1, col + 1), t.text).ink(&look));
         if sels > 1 {
-            pos = pos.child(small(format!("· {sels} carets"), t.muted));
+            pos = pos.child(small(&look, format!("· {sels} carets"), t.muted).ink(&look));
         }
         right = right.child(pos);
         let icon = icons::language_icon(doc.language());
@@ -355,13 +390,18 @@ fn status_right(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             .key("status-language")
             .gap(5.0)
             .center_y()
-            .child(icons::glyph(icon, 12.0, icons::file_tone(t, icon)))
-            .child(small(
-                s.host
-                    .language_name(pane.buffer_id)
-                    .unwrap_or_else(|| doc.language().display_name()),
-                t.muted,
-            ));
+            .wear(&look)
+            .child(icons::glyph(icon, 12.0, icons::file_tone(t, icon)).ink(&look))
+            .child(
+                small(
+                    &look,
+                    s.host
+                        .language_name(pane.buffer_id)
+                        .unwrap_or_else(|| doc.language().display_name()),
+                    t.muted,
+                )
+                .ink(&look),
+            );
         if let Some(lsp) = &chrome.lsp_status {
             lang = lang.help(lsp.clone());
         }
@@ -371,19 +411,21 @@ fn status_right(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     right = right
         .child(motion::quick(
             el().key("keymap-badge")
-                .h(16.0)
+                .h(look.fit(16.0))
                 .px(5.0)
                 .radius(4.0)
                 .center()
                 .border(1.0, t.hairline_strong)
                 .hover_fill(t.raised)
+                .wear(&look)
                 .label(format!("Keymap {}", preset.badge()))
                 .help("Choose keymap")
                 .on_press(|s: &mut UiState| s.host.command(UiCommand::OpenKeymapPicker))
                 .child(
                     text(keymap_short(preset))
-                        .font(TextStyle::new(9.5, 750.0).mono())
-                        .color(t.muted),
+                        .font(look.font(TextStyle::new(9.5, 750.0).mono()))
+                        .color(t.muted)
+                        .ink(&look),
                 ),
         ))
         .child(motion::quick(

@@ -1,8 +1,9 @@
 //! A searchable guide and a non-modal hint while Alt is held (Option on a Mac).
-use crate::{option_key, state::UiState};
+use crate::{option_key, state::UiState, style::Wear};
 use rune::{El, ScrollSpec, Tx, col, row, text, tok::TextStyle};
 use std::time::{Duration, Instant};
 use zeile_core::{KeyInput, LogicalKey, Mode};
+use zeile_protocol::{Part, PartState};
 
 #[derive(Default)]
 pub(crate) struct Guide {
@@ -113,14 +114,18 @@ pub fn key(s: &mut UiState, k: KeyInput, tx: &mut Tx) -> bool {
 
 pub fn button(s: &UiState) -> El {
     let t = s.theme();
+    let t = t.inside(t.part(Part::Toolbar));
+    let look = t.look(Part::Button, None);
     text("?")
         .key("btn-shortcuts")
-        .font(TextStyle::new(14., 700.))
+        .font(look.font(TextStyle::new(14., 700.)))
         .color(t.muted)
         .px(7.)
         .py(3.)
         .radius(5.)
         .hover_fill(t.raised)
+        .wear(&look)
+        .ink(&look)
         .cursor(rune::Cursor::Pointer)
         .label("Keyboard shortcuts")
         .help(format!(
@@ -331,23 +336,26 @@ pub fn draw(s: &UiState, root: El, (w, h): (f32, f32)) -> El {
     if rows.is_empty() {
         content = content.child(text("No matching shortcuts").color(t.muted).py(14.));
     }
+    let look = t.row_look(false);
     for (i, (category, label, chord)) in rows.into_iter().enumerate() {
         content = content.child(
             row()
                 .key(format!("guide-item-{i}"))
                 .w_full()
-                .h(32.)
+                .h(look.fit(32.))
                 .shrink_by(0.)
                 .px(8.)
                 .gap(10.)
                 .center_y()
                 .radius(5.)
                 .fill(if i % 2 == 0 { t.raised } else { t.surface })
+                .wear(&look)
                 .child(
                     text(category)
                         .w((pw * 0.25).min(165.))
                         .truncate()
                         .color(t.muted)
+                        .ink(&look)
                         .font(TextStyle::new(11., 550.)),
                 )
                 .child(
@@ -357,7 +365,8 @@ pub fn draw(s: &UiState, root: El, (w, h): (f32, f32)) -> El {
                         .min_w(0.)
                         .truncate()
                         .color(t.text)
-                        .font(TextStyle::new(13., 500.)),
+                        .ink(&look)
+                        .font(look.font(TextStyle::new(13., 500.))),
                 )
                 .child(crate::chrome::keycaps(
                     &t,
@@ -419,7 +428,8 @@ pub fn draw(s: &UiState, root: El, (w, h): (f32, f32)) -> El {
             .py(7.)
             .radius(6.)
             .fill(t.bg)
-            .color(t.caret),
+            .color(t.caret)
+            .wear(&t.look(Part::Input, Some(PartState::Focused))),
         );
     }
     root.child(

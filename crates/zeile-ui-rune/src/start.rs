@@ -10,8 +10,9 @@ use crate::host::{StartPage, UiCommand};
 use crate::icons;
 use crate::motion;
 use crate::state::UiState;
+use crate::style::Wear;
 use crate::theme::{Theme, ThemePalette};
-use zeile_protocol::{NodeKind, UiDocument, UiNode};
+use zeile_protocol::{NodeKind, Part, UiDocument, UiNode};
 
 /// Public roles are data, never arbitrary command names. No plugin dispatch
 /// or synthesized keyboard event can invoke this table.
@@ -377,6 +378,7 @@ fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, page: &StartPage, asks
         } else if name == "tour" {
             button = button.fill(t.accent_soft).border(1., t.accent);
         }
+        button = button.wear(&t.look(Part::Button, None));
         if name == "ask" {
             button = button
                 .help_keys(crate::live::ASK_KEYS.iter().copied())
@@ -651,6 +653,7 @@ fn shortcut_button(
     cmd: UiCommand,
     primary: bool,
 ) -> El {
+    let look = t.look(Part::Button, None);
     motion::quick(interactive(
         row()
             .key(key.to_owned())
@@ -663,18 +666,19 @@ fn shortcut_button(
             .border(1.0, t.hairline_strong)
             .hover_border(t.dim)
             .press_scale(0.97)
+            .wear(&look)
             .label(label.to_owned())
             .help(help.to_owned())
             .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-            .child(icons::glyph(
-                icon_name,
-                14.0,
-                if primary { t.on_caret } else { t.muted },
-            ))
+            .child(
+                icons::glyph(icon_name, 14.0, if primary { t.on_caret } else { t.muted })
+                    .ink(&look),
+            )
             .child(
                 text(label.to_owned())
-                    .font(TextStyle::new(12.5, 600.0))
+                    .font(look.font(TextStyle::new(12.5, 600.0)))
                     .color(if primary { t.on_caret } else { t.text })
+                    .ink(&look)
                     .nowrap(),
             ),
         t,
@@ -919,6 +923,7 @@ fn recents(t: &Theme, page: &StartPage) -> El {
             c = c.child(el().w_full().h(1.0).fill(t.hairline));
         }
         let path = p.path.clone();
+        let look = t.row_look(false).lines();
         c = c.child(interactive(
             row()
                 .key(format!("start-recent-{i}"))
@@ -929,20 +934,22 @@ fn recents(t: &Theme, page: &StartPage) -> El {
                 .gap(10.0)
                 .center_y()
                 .hover_fill(t.float)
+                .wear(&look)
                 .label(format!("Open {}", p.name))
                 .help(p.path.clone())
                 .on_press(move |s: &mut UiState| {
                     s.host.command(UiCommand::OpenRecentProject(path.clone()));
                 })
-                .child(icons::glyph("folder", 14.0, t.accent))
+                .child(icons::glyph("folder", 14.0, t.accent).ink(&look))
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
                         .child(
                             text(p.name.clone())
-                                .font(TextStyle::new(12.5, 600.0))
+                                .font(look.font(TextStyle::new(12.5, 600.0)))
                                 .color(t.text)
+                                .ink(&look)
                                 .min_w(0.0)
                                 .truncate(),
                         )
@@ -950,6 +957,7 @@ fn recents(t: &Theme, page: &StartPage) -> El {
                             text(p.path.clone())
                                 .font(TextStyle::new(11.0, 450.0))
                                 .color(t.dim)
+                                .ink(&look)
                                 .min_w(0.0)
                                 .truncate_head(),
                         ),
@@ -958,6 +966,7 @@ fn recents(t: &Theme, page: &StartPage) -> El {
                     text(p.when.clone())
                         .font(TextStyle::new(11.0, 450.0))
                         .color(t.dim)
+                        .ink(&look)
                         .shrink_by(0.0)
                         .nowrap(),
                 ),

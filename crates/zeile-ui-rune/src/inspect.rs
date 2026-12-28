@@ -29,6 +29,7 @@ use crate::host::{PickerKind, UiCommand, UiOverlay};
 use crate::icons;
 use crate::motion;
 use crate::state::UiState;
+use crate::style::Wear;
 use crate::theme::Theme;
 
 pub(crate) use style::{StyleView, poll};
@@ -247,6 +248,7 @@ fn can_style(s: &UiState) -> bool {
 pub(crate) fn toolbar_toggle(s: &UiState, t: &Theme, compact: bool) -> El {
     let on = s.inspect.active();
     let size = if compact { 22.0 } else { 26.0 };
+    let look = t.look_on(zeile_protocol::Part::Button, on).square();
     motion::quick(
         el().key(TOGGLE_KEY)
             .size(size, size)
@@ -259,6 +261,7 @@ pub(crate) fn toolbar_toggle(s: &UiState, t: &Theme, compact: bool) -> El {
             })
             .hover_fill(t.raised)
             .press_scale(0.94)
+            .wear(&look)
             .label("Inspect element")
             .help(if on {
                 "Inspect element (on): click a part of the editor"
@@ -267,11 +270,14 @@ pub(crate) fn toolbar_toggle(s: &UiState, t: &Theme, compact: bool) -> El {
             })
             .help_keys(crate::live::POINT_KEYS)
             .on_press(|s: &mut UiState| toggle(s))
-            .child(icons::glyph(
-                "zoom-in",
-                if compact { 13.5 } else { 15.0 },
-                if on { t.accent } else { t.muted },
-            )),
+            .child(
+                icons::glyph(
+                    "zoom-in",
+                    if compact { 13.5 } else { 15.0 },
+                    if on { t.accent } else { t.muted },
+                )
+                .ink(&look),
+            ),
     )
 }
 

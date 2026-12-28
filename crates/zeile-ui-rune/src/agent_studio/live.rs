@@ -97,6 +97,7 @@ pub(super) fn menu(t: &Theme, v: &AgentStudioView) -> El {
     }
     for (i, (scope, name, detail)) in CHOICES.into_iter().enumerate() {
         let on = v.live.scope == scope;
+        let look = t.row_look(on).lines();
         m = m.child(
             row()
                 .key(format!("agent-live-{i}"))
@@ -114,6 +115,7 @@ pub(super) fn menu(t: &Theme, v: &AgentStudioView) -> El {
                     Color::TRANSPARENT
                 })
                 .hover_fill(t.float)
+                .wear(&look)
                 .child(icons::glyph(
                     if on { "check" } else { "dot" },
                     12.,
@@ -125,8 +127,13 @@ pub(super) fn menu(t: &Theme, v: &AgentStudioView) -> El {
                         .w(0.)
                         .min_w(0.)
                         .gap(2.)
-                        .child(text(name).font(TextStyle::new(12., 600.)).color(t.text))
-                        .child(note(detail, t.muted)),
+                        .child(
+                            text(name)
+                                .font(look.font(TextStyle::new(12., 600.)))
+                                .color(t.text)
+                                .ink(&look),
+                        )
+                        .child(note(detail, t.muted).ink(&look)),
                 )
                 .on_press(move |s: &mut UiState| {
                     s.host

@@ -4,7 +4,7 @@
 use rune::tok::TextStyle;
 use rune::{Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, Transition, Tx, col, el, row, text};
 use zeile_core::{BufferKind, CommandId, Mode, Severity, SplitAxis, SplitNode};
-use zeile_protocol::{BarPosition, PanelLayout};
+use zeile_protocol::{BarPosition, PanelLayout, Part, PartState};
 
 use crate::agent_studio::agent_studio;
 use crate::chrome::command_strip;
@@ -13,9 +13,7 @@ use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
 use crate::host::{ChromeInfo, ConflictBanner, UiCommand};
 use crate::icons;
 use crate::live;
-use crate::metrics::{
-    DIVIDER_HIT, RULER_W, STATUS_H, ZEN_MAX_W, ZEN_MIN_W, pane_chrome_h, strip_h,
-};
+use crate::metrics::{Bars, RULER_W, ZEN_MAX_W, ZEN_MIN_W, pane_chrome_h, pane_inset, strip_h};
 use crate::motion;
 use crate::overlay::{capability_modal, quit_modal, render_overlay, whichkey_sheet};
 use crate::pane::{body_key, render_pane, scroll_key};
@@ -24,6 +22,7 @@ use crate::settings::settings_studio;
 use crate::start::start_page;
 use crate::state::UiState;
 use crate::status::{mode_pill, status_line, terminal_focused};
+use crate::style::{Dress, Wear, paint};
 use crate::terminal::{agent_follow_hud, terminal_drawer};
 use crate::theme::Theme;
 use crate::toast::toast_stack;
@@ -58,17 +57,18 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     // What docks shares the body with the panes: the window without its bars. The layout of
     // the last frame has another size while someone resizes the window.
     let (win_w, win_h) = cx.window_size();
+    let heights = Bars::of(&t, chrome.compact_chrome);
     let body = {
         let bars = ChromeBars::of(&chrome, ws.command_line().is_some());
         let top = if chrome.zen_mode || bars.toolbar.is_none() {
             0.0
         } else {
-            strip_h(chrome.compact_chrome)
+            heights.strip
         };
         let status = if chrome.zen_mode {
             64.0
         } else if bars.status.is_some() {
-            STATUS_H
+            heights.status
         } else {
             0.0
         };
@@ -89,6 +89,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     // The same for each pane's body, from the split ratios.
     if !canvas_open && ws.panes().any(|p| s.pane_body(p.id).is_none()) {
         let pane_chrome = pane_chrome_h(
+            &heights,
             chrome.zen_mode,
             chrome.minimal_mode,
             chrome.compact_chrome,
@@ -99,10 +100,18 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         let [dock_w, dock_h] = docks.as_ref().map_or([0.0; 2], |d| d.reserved());
         let [w, h] = [body[0] - dock_w, body[1] - dock_h];
         let mut sizes = Vec::new();
-        estimate_panes(ws.layout().root(), w, h, &mut sizes);
+        estimate_panes(ws.layout().root(), w, h, heights.divider, &mut sizes);
         for (pane, [pw, ph]) in sizes {
             if s.pane_body(pane).is_none() {
-                let size = [(pw - ruler).max(1.0), (ph - pane_chrome).max(1.0)];
+                let frame = if chrome.zen_mode {
+                    0.0
+                } else {
+                    2.0 * pane_inset(crate::pane::pane_style(&t, pane == ws.active_pane_id()))
+                };
+                let size = [
+                    (pw - ruler - frame).max(1.0),
+                    (ph - pane_chrome - frame).max(1.0),
+                ];
                 s.set_pane_body(pane, size);
                 if s.pane_width(pane).is_none() {
                     s.set_pane_width(pane, size[0]);
@@ -423,7 +432,13 @@ fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
 }
 
 /// Body sizes of the panes under `node` laid out in `w` × `h`, as `split` lays them out.
-fn estimate_panes(node: &SplitNode, w: f32, h: f32, out: &mut Vec<(zeile_core::PaneId, [f32; 2])>) {
+fn estimate_panes(
+    node: &SplitNode,
+    w: f32,
+    h: f32,
+    divider: f32,
+    out: &mut Vec<(zeile_core::PaneId, [f32; 2])>,
+) {
     match node {
         SplitNode::Leaf(pane) => out.push((*pane, [w.max(1.0), h.max(1.0)])),
         SplitNode::Split {
@@ -435,14 +450,14 @@ fn estimate_panes(node: &SplitNode, w: f32, h: f32, out: &mut Vec<(zeile_core::P
             let r = ratio.clamp(0.1, 0.9);
             match axis {
                 SplitAxis::Vertical => {
-                    let inner = (w - DIVIDER_HIT).max(2.0);
-                    estimate_panes(first, inner * r, h, out);
-                    estimate_panes(second, inner * (1.0 - r), h, out);
+                    let inner = (w - divider).max(2.0);
+                    estimate_panes(first, inner * r, h, divider, out);
+                    estimate_panes(second, inner * (1.0 - r), h, divider, out);
                 }
                 SplitAxis::Horizontal => {
-                    let inner = (h - DIVIDER_HIT).max(2.0);
-                    estimate_panes(first, w, inner * r, out);
-                    estimate_panes(second, w, inner * (1.0 - r), out);
+                    let inner = (h - divider).max(2.0);
+                    estimate_panes(first, w, inner * r, divider, out);
+                    estimate_panes(second, w, inner * (1.0 - r), divider, out);
                 }
             }
         }
@@ -510,16 +525,31 @@ fn split(s: &UiState, t: &Theme, node: &SplitNode, cx: &mut Cx<UiState>) -> El {
 /// A 1pt hairline in a 6pt grab area: drag to resize, double-click to equalize.
 fn divider(t: &Theme, axis: SplitAxis, pane: zeile_core::PaneId, extent: Option<f32>) -> El {
     let vertical = axis == SplitAxis::Vertical;
-    let line = if vertical {
-        el().w(1.0).h_full().fill(t.hairline)
+    let rest = t.part(Part::Divider);
+    let width = rest.width.map_or(1.0, f32::from);
+    let mut line = if vertical {
+        el().w(width).h_full()
     } else {
-        el().h(1.0).w_full().fill(t.hairline)
-    };
-    let hit = if vertical {
-        row().w(DIVIDER_HIT).h_full().justify_center()
+        el().h(width).w_full()
+    }
+    .fill(rest.bg.map_or(t.hairline, paint));
+    let room = Bars::of(t, false).divider;
+    let mut hit = if vertical {
+        row().w(room).h_full().justify_center()
     } else {
-        col().h(DIVIDER_HIT).w_full().justify_center()
+        col().h(room).w_full().justify_center()
     };
+    // The line answers the pointer anywhere in the grab area.
+    let state = |state| t.part_in(Part::Divider, state).bg;
+    let (hover, pressed) = (state(PartState::Hover), state(PartState::Pressed));
+    if let Some(color) = hover.filter(|_| hover != rest.bg) {
+        hit = hit.hover_group_pointer();
+        line = line.group_fill(paint(color));
+    }
+    if let Some(color) = pressed.filter(|_| pressed != rest.bg) {
+        hit = hit.press_group();
+        line = line.group_press().press_fill(paint(color));
+    }
     hit.key(format!(
         "divider-{}-{}",
         if vertical { "v" } else { "h" },
@@ -561,6 +591,7 @@ fn divider(t: &Theme, axis: SplitAxis, pane: zeile_core::PaneId, extent: Option<
 
 fn conflict_banner(s: &UiState, t: &Theme, c: &ConflictBanner) -> El {
     s.focus_zones.borrow_mut().push("conflict-banner".into());
+    let look = t.look(Part::Button, None);
     let button = |key: &str, label: &str, primary: bool, reload: bool| {
         live::pressable(el().key(key.to_owned()), t)
             .px(10.0)
@@ -568,6 +599,7 @@ fn conflict_banner(s: &UiState, t: &Theme, c: &ConflictBanner) -> El {
             .radius(6.0)
             .fill(if primary { t.warning } else { t.surface_alt })
             .border(1.0, if primary { t.warning } else { t.border })
+            .wear(&look)
             .label(label.to_owned())
             .on_press(move |s: &mut UiState, tx: &mut Tx| {
                 if tx.focus_within("conflict-banner") {
@@ -579,8 +611,9 @@ fn conflict_banner(s: &UiState, t: &Theme, c: &ConflictBanner) -> El {
             })
             .child(
                 text(label)
-                    .font(TextStyle::new(11.5, 650.0))
+                    .font(look.font(TextStyle::new(11.5, 650.0)))
                     .color(if primary { t.on_warning } else { t.text })
+                    .ink(&look)
                     .nowrap(),
             )
     };
@@ -729,6 +762,9 @@ fn rail_views() -> [RailView; 10] {
 /// The sidebar rail: an icon view switcher on top and the plugin panels under it, for the
 /// shell `layout.sidebar` docks (a column, a strip, or a floating card; see `dock`).
 fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> crate::dock::Rail {
+    let line = t.hairline;
+    let t = &*t.inside(t.part(Part::Sidebar));
+    let room = crate::dock::rail_room(t);
     let ws = s.host.workspace();
     let graph_open = ws.panes().any(|p| {
         matches!(ws.buffer(p.buffer_id), Some(BufferKind::Panel(panel)) if panel.plugin_id == GRAPH_PLUGIN)
@@ -750,9 +786,10 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> crate::dock::Rail {
         // A narrow `layout.sidebar_width` fades the icons that do not fit.
         .clip_x()
         .clip_fade_x_edges(0.0, 18.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline);
+        .border_sides([0.0, 0.0, 1.0, 0.0], line);
     for v in rail_views() {
         let on = showing(v.plugin);
+        let look = t.look_on(Part::Button, on).square();
         let cmd = v.cmd.clone();
         let mut button = el()
             .key(v.key)
@@ -761,20 +798,24 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> crate::dock::Rail {
             .center()
             .fill(if on { t.raised } else { Color::TRANSPARENT })
             .hover_fill(t.raised)
+            .wear(&look)
             .label(v.label)
             .help(v.label)
             .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-            .child(icons::glyph(
-                v.icon,
-                if compact { 13.5 } else { 15.0 },
-                if on { t.text } else { t.dim },
-            ));
+            .child(
+                icons::glyph(
+                    v.icon,
+                    if compact { 13.5 } else { 15.0 },
+                    if on { t.text } else { t.dim },
+                )
+                .ink(&look),
+            );
         if !v.keys.is_empty() {
             button = button.help_keys(v.keys.iter().copied());
         }
         switcher = switcher.child(motion::quick(button));
     }
-    let mut panels = col().w_full().gap(18.0);
+    let mut panels = col().w_full().gap(room.gap.map_or(18.0, f32::from));
     for p in s.host.sidebar() {
         if p.document.panel_layout() == PanelLayout::Canvas {
             continue;
@@ -792,6 +833,7 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> crate::dock::Rail {
         .grow(1.0)
         .min_h(0.0)
         .padding(if compact { 10.0 } else { 14.0 })
+        .dress(&room)
         .scroll(ScrollSpec::default())
         .child(panels);
     (chrome.layout.rail_switcher.then_some(switcher), scroll)
@@ -809,6 +851,7 @@ mod tests {
 
     use super::ChromeBars;
     use crate::host::ChromeInfo;
+    use crate::theme::{Theme, ThemePalette};
 
     fn chrome(toolbar: BarPosition, status: BarPosition, minimal: bool) -> ChromeInfo {
         ChromeInfo {
@@ -844,7 +887,11 @@ mod tests {
 
     #[test]
     fn pane_chrome_height_follows_the_tab_and_breadcrumb_layout() {
-        use crate::metrics::{CRUMB_H, TAB_H, pane_chrome_h};
+        use crate::metrics::{Bars, CRUMB_H, TAB_H};
+        let bars = Bars::of(&Theme::from_palette(&ThemePalette::dark()), false);
+        let pane_chrome_h = |zen, minimal, compact, tabs, breadcrumb| {
+            crate::metrics::pane_chrome_h(&bars, zen, minimal, compact, tabs, breadcrumb)
+        };
         assert!((pane_chrome_h(false, false, false, true, true) - (TAB_H + CRUMB_H)).abs() < 0.01);
         assert!((pane_chrome_h(false, false, false, false, true) - CRUMB_H).abs() < 0.01);
         assert!((pane_chrome_h(false, false, false, true, false) - TAB_H).abs() < 0.01);

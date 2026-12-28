@@ -18,7 +18,7 @@ use crate::icons;
 use crate::motion;
 use crate::popup::{Ink, Popup, arriving, document, drawn, page};
 use crate::state::UiState;
-use crate::style::Dress;
+use crate::style::{Dress, Wear};
 use crate::theme::Theme;
 
 /// Most items drawn in the status line.
@@ -192,9 +192,19 @@ fn press(item: &SurfaceItem) -> impl Fn(&mut UiState) + 'static {
 fn chip(t: &Theme, slot: &str, item: &SurfaceItem, size: f32, h: f32) -> El {
     let n = &item.node;
     let color = tone(t, n.face, t.muted);
+    let look = match slot {
+        SurfaceItem::STATUS => crate::status::item_look(t, n.active),
+        SurfaceItem::TOOLBAR => t
+            .look_on(Part::Button, n.active)
+            .within(t.part(Part::Toolbar)),
+        SurfaceItem::TAB => t.look_on(Part::Button, n.active).within(t.part(Part::Tabs)),
+        _ => t
+            .look_on(Part::Button, n.active)
+            .within(t.part(Part::Breadcrumb)),
+    };
     let mut r = row()
         .key(item_key(slot, item))
-        .h(h)
+        .h(look.fit(h))
         .px(5.0)
         .gap(4.0)
         .radius(5.0)
@@ -204,16 +214,18 @@ fn chip(t: &Theme, slot: &str, item: &SurfaceItem, size: f32, h: f32) -> El {
     if n.action.is_some() {
         r = r.hover_fill(t.raised);
     }
+    r = r.wear(&look);
     r = r.children(crate::live::mark(t, &item.plugin, size - 2.0));
     if icons::lookup(&n.icon).is_some() {
-        r = r.child(icons::glyph(&n.icon, size + 1.0, color));
+        r = r.child(icons::glyph(&n.icon, size + 1.0, color).ink_face(&look, n.face));
     }
     let label = bounded(&n.text);
     if !label.is_empty() {
         r = r.child(
             text(label)
-                .font(TextStyle::new(size, if n.active { 600.0 } else { 500.0 }))
+                .font(look.font(TextStyle::new(size, if n.active { 600.0 } else { 500.0 })))
                 .color(if n.active { t.text } else { color })
+                .ink_face(&look, if n.active { Face::Default } else { n.face })
                 .max_w(CHIP_TEXT_W)
                 .min_w(0.0)
                 .truncate(),

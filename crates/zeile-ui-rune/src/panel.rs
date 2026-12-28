@@ -18,12 +18,16 @@ use rune::{
 };
 #[cfg(test)]
 use zeile_core::CommandId;
-use zeile_protocol::{Action, Face, MAX_UI_DEPTH, MAX_UI_NODES, NodeKind, UiDocument, UiNode};
+use zeile_protocol::{
+    Action, Face, MAX_UI_DEPTH, MAX_UI_NODES, NodeKind, Part, PartState, PartStyle, UiDocument,
+    UiNode,
+};
 
 use crate::host::UiCommand;
 use crate::icons;
 use crate::parts::PartTag as _;
 use crate::state::UiState;
+use crate::style::{Dress, Look, Wear};
 use crate::theme::Theme;
 
 /// Indent of one nesting level of a list item.
@@ -328,7 +332,8 @@ fn render_document_for<S: 'static>(
     doc: &UiDocument,
     bindings: PanelBindings<'_, S>,
 ) -> El {
-    let mut out = col().w_full().min_w(0.0).gap(8.0);
+    let t = &*t.inside(t.part(Part::Panel));
+    let mut out = panel_box(t, col().w_full().min_w(0.0).gap(8.0));
     let mut budget = MAX_UI_NODES.min(doc.nodes.len() * 2 + 1);
     for &root in &doc.roots {
         out = out.child(render_node(
@@ -343,6 +348,26 @@ fn render_document_for<S: 'static>(
         ));
     }
     out
+}
+
+/// A panel's own box in its style. A panel is as tall as what it holds, and a width is the
+/// most it takes, so it never runs out of its dock.
+fn panel_box(t: &Theme, panel: El) -> El {
+    let style = PartStyle {
+        width: None,
+        height: None,
+        ..*t.part(Part::Panel)
+    };
+    let panel = panel.dress(&style);
+    match t.part(Part::Panel).width {
+        Some(width) => panel.max_w(f32::from(width)),
+        None => panel,
+    }
+}
+
+/// The look of a control inside a panel, whose text follows the panel's.
+fn control_look(t: &Theme, part: Part, on: bool) -> Look {
+    t.look_on(part, on).within(t.part(Part::Panel))
 }
 
 pub(crate) fn node_key(plugin: &str, id: &str, idx: usize) -> String {
@@ -480,6 +505,7 @@ fn render_widget<S: 'static>(
     *budget -= 1;
     let key = node_key(plugin, &n.id, idx);
     let tone = t.proto_face(n.face);
+    let body = t.look(Part::Panel, None);
     let dispatch = bindings.dispatch;
     let press = n.action.clone().map(|action| {
         let plugin = plugin.to_owned();
@@ -543,17 +569,20 @@ fn render_widget<S: 'static>(
             .w_full()
             .pt(if surface.is_canvas() { 10.0 } else { 8.0 })
             .gap(if surface.is_canvas() { 8.0 } else { 6.0 })
-            .child(
+            .child({
+                let look = t.look(Part::PanelTitle, None);
                 text(n.text.clone())
-                    .font(TextStyle::new(
+                    .font(look.font(TextStyle::new(
                         if surface.is_canvas() { 15.0 } else { 13.0 },
                         700.0,
-                    ))
+                    )))
                     .color(t.text)
                     .w_full()
                     .min_w(0.0)
-                    .truncate(),
-            )
+                    .truncate()
+                    .wear(&look)
+                    .ink(&look)
+            })
             .children(render_children(
                 t, plugin, doc, idx, depth, budget, surface, bindings,
             )),
@@ -615,10 +644,10 @@ fn render_widget<S: 'static>(
             )),
         NodeKind::Grid => grid_widget(t, plugin, doc, idx, depth, budget, surface, bindings),
         NodeKind::Text => text(n.text.clone())
-            .font(TextStyle::new(
+            .font(body.font(TextStyle::new(
                 if surface.is_canvas() { 13.0 } else { 12.0 },
                 400.0,
-            ))
+            )))
             .color(tone)
             .min_w(0.0)
             .wrap(),
@@ -661,6 +690,7 @@ fn render_widget<S: 'static>(
         // Label truncates on the left; the detail (a count or line number) keeps its width
         // on the right, so long headings never overflow the sidebar or collide with it.
         NodeKind::Button => {
+            let look = control_look(t, Part::Button, n.active);
             let mut btn = row()
                 .w_full()
                 .min_w(0.0)
@@ -674,6 +704,7 @@ fn render_widget<S: 'static>(
                 .border(1.0, if n.active { t.accent } else { t.border })
                 .hover_brightness(1.06)
                 .press_scale(0.97)
+                .wear(&look)
                 .role("button")
                 .label(a11y_label(&n.text, &n.id));
             if press.is_some() {
@@ -688,8 +719,9 @@ fn render_widget<S: 'static>(
             }
             btn.child(
                 text(n.text.clone())
-                    .font(TextStyle::new(12.0, 550.0))
+                    .font(look.font(TextStyle::new(12.0, 550.0)))
                     .color(if n.active { t.on_accent } else { t.text })
+                    .ink(&look)
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
@@ -699,31 +731,36 @@ fn render_widget<S: 'static>(
                 text(n.detail.clone())
                     .font(TextStyle::new(10.5, 500.0).mono())
                     .color(if n.active { t.on_accent } else { t.muted })
+                    .ink(&look)
                     .min_w(0.0)
                     .truncate()
             }))
         }
         // A crisp tonal pill: tinted fill, a hairline of the same tone, never wider than
         // its row.
-        NodeKind::Badge => el()
-            .min_w(0.0)
-            .px(7.0)
-            .py(2.0)
-            .radius(9.0)
-            .fill(tone.alpha(if t.dark { 0.16 } else { 0.13 }))
-            .border(1.0, tone.alpha(0.32))
-            .clip_x()
-            .child(
-                text(if n.detail.is_empty() {
-                    n.text.clone()
-                } else {
-                    format!("{} {}", n.text, n.detail)
-                })
-                .font(TextStyle::new(10.5, 650.0))
-                .color(tone)
-                .min_w(0.0)
-                .truncate(),
-            ),
+        NodeKind::Badge => {
+            let look = t.look(Part::Badge, None);
+            el().min_w(0.0)
+                .px(7.0)
+                .py(2.0)
+                .radius(9.0)
+                .fill(tone.alpha(if t.dark { 0.16 } else { 0.13 }))
+                .border(1.0, tone.alpha(0.32))
+                .clip_x()
+                .wear(&look)
+                .child(
+                    text(if n.detail.is_empty() {
+                        n.text.clone()
+                    } else {
+                        format!("{} {}", n.text, n.detail)
+                    })
+                    .font(look.font(TextStyle::new(10.5, 650.0)))
+                    .color(tone)
+                    .ink_face(&look, n.face)
+                    .min_w(0.0)
+                    .truncate(),
+                )
+        }
         NodeKind::Divider => el()
             .w_full()
             .h(1.0)
@@ -846,6 +883,7 @@ fn header_widget<S: 'static>(
 ) -> El {
     let n = &doc.nodes[idx];
     let kids = render_children(t, plugin, doc, idx, depth, budget, surface, bindings);
+    let look = t.look(Part::PanelTitle, None);
     if surface.is_canvas() {
         let mut h = col()
             .w_full()
@@ -856,10 +894,12 @@ fn header_widget<S: 'static>(
                     .w_full()
                     .min_w(0.0)
                     .gap(4.0)
+                    .wear(&look)
                     .child(
                         text(n.text.clone())
-                            .font(TextStyle::new(26.0, 740.0))
+                            .font(look.font(TextStyle::new(26.0, 740.0)))
                             .color(t.text)
+                            .ink(&look)
                             .min_w(0.0)
                             .truncate(),
                     )
@@ -867,6 +907,7 @@ fn header_widget<S: 'static>(
                         text(n.detail.clone())
                             .font(TextStyle::new(13.0, 500.0))
                             .color(t.muted)
+                            .ink(&look)
                             .min_w(0.0)
                             .wrap()
                     })),
@@ -887,10 +928,12 @@ fn header_widget<S: 'static>(
                 .min_w(0.0)
                 .gap(8.0)
                 .center_y()
+                .wear(&look)
                 .child(
                     text(n.text.clone())
-                        .font(TextStyle::new(13.0, 600.0))
+                        .font(look.font(TextStyle::new(13.0, 600.0)))
                         .color(t.text)
+                        .ink(&look)
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
@@ -900,6 +943,7 @@ fn header_widget<S: 'static>(
                     text(n.detail.clone())
                         .font(TextStyle::new(11.0, 500.0))
                         .color(t.muted)
+                        .ink(&look)
                         .min_w(0.0)
                         .truncate()
                 })),
@@ -935,7 +979,7 @@ fn toggle_widget(t: &Theme, n: &UiNode, pressable: bool) -> El {
 
     let mut label_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
         text(n.text.clone())
-            .font(TextStyle::new(12.5, 550.0))
+            .font(t.look(Part::Panel, None).font(TextStyle::new(12.5, 550.0)))
             .color(if pressable { t.text } else { t.muted })
             .min_w(0.0)
             .truncate(),
@@ -1014,15 +1058,22 @@ fn text_input_widget<S: 'static>(
         |inputs| inputs.sync_and_snapshot(key, &n.text),
     );
     let field_key = format!("{key}:input");
+    let look = t
+        .look(Part::Input, edit.focused.then_some(PartState::Focused))
+        .within(t.part(Part::Panel));
     let mut field = text_input(
         &edit,
-        TextStyle::new(if surface.is_canvas() { 13.0 } else { 12.5 }, 450.0),
+        look.font(TextStyle::new(
+            if surface.is_canvas() { 13.0 } else { 12.5 },
+            450.0,
+        )),
     )
     .key(field_key)
     .single_line()
     .w_full()
     .min_w(0.0)
     .color(t.text)
+    .ink(&look)
     .caret(tone, t.selection)
     .label(a11y_label(&n.detail, &n.id))
     .no_focus_ring();
@@ -1062,7 +1113,7 @@ fn text_input_widget<S: 'static>(
         .key(key.to_owned())
         .w_full()
         .min_w(0.0)
-        .h(if surface.is_canvas() { 34.0 } else { 30.0 })
+        .h(look.fit(if surface.is_canvas() { 34.0 } else { 30.0 }))
         .px(9.0)
         .gap(7.0)
         .radius(7.0)
@@ -1071,15 +1122,13 @@ fn text_input_widget<S: 'static>(
         .border(1.0, if n.active { tone } else { t.hairline_strong })
         .hover_border(tone.alpha(0.75))
         .focus_within_ring(1.5, 1.0, tone)
+        .wear(&look)
         .role("textbox")
         .label(a11y_label(&n.detail, &n.id))
         .motion(motion::SNAPPY);
     if !icon_name.is_empty() {
-        wrapper = wrapper.child(icons::glyph(
-            icon_name,
-            13.5,
-            if n.active { tone } else { t.muted },
-        ));
+        wrapper = wrapper
+            .child(icons::glyph(icon_name, 13.5, if n.active { tone } else { t.muted }).ink(&look));
     }
     let field = inspectable(field, plugin, n, bindings);
     wrapper.child(el().grow(1.0).shrink().min_w(0.0).child(field))
@@ -1221,6 +1270,7 @@ fn tab_button<S: 'static>(
     bindings: PanelBindings<'_, S>,
 ) -> El {
     let icon_name = valid_icon(tab);
+    let look = control_look(t, Part::Button, tab.active);
     let mut btn = row()
         .key(tab_key.to_owned())
         .grow(1.0)
@@ -1281,21 +1331,22 @@ fn tab_button<S: 'static>(
                 (dispatch)(s, plugin_name.clone(), action.clone());
             });
     }
+    btn = btn.wear(&look);
     if !icon_name.is_empty() {
-        btn = btn.child(icons::glyph(
-            icon_name,
-            13.0,
-            if tab.active { tone } else { t.muted },
-        ));
+        btn = btn.child(
+            icons::glyph(icon_name, 13.0, if tab.active { tone } else { t.muted }).ink(&look),
+        );
     }
     btn = btn.child(
         text(tab.text.clone())
-            .font(TextStyle::new(12.0, if tab.active { 650.0 } else { 500.0 }))
+            .font(look.font(TextStyle::new(12.0, if tab.active { 650.0 } else { 500.0 })))
             .color(if tab.active { t.text } else { t.muted })
+            .ink(&look)
             .min_w(0.0)
             .truncate(),
     );
     if !tab.detail.is_empty() {
+        let badge = t.look(Part::Badge, None);
         btn = btn.child(
             el().px(5.0)
                 .py(1.0)
@@ -1306,10 +1357,12 @@ fn tab_button<S: 'static>(
                     t.surface_alt
                 })
                 .shrink_by(0.0)
+                .wear(&badge)
                 .child(
                     text(tab.detail.clone())
-                        .font(TextStyle::new(10.0, 600.0).mono())
+                        .font(badge.font(TextStyle::new(10.0, 600.0).mono()))
                         .color(if tab.active { tone } else { t.dim })
+                        .ink(&badge)
                         .nowrap(),
                 ),
         );
@@ -1513,6 +1566,12 @@ fn table_row_widget<S: 'static>(
 
     let key = node_key(plugin, &n.id, idx);
     let is_header = n.face == Face::Heading;
+    let look = if is_header {
+        t.look(Part::Panel, None).text_only()
+    } else {
+        t.row_look(n.active).within(t.part(Part::Panel)).lines()
+    };
+    let shown = if n.active { Face::Default } else { n.face };
     let pad_x = if surface.is_canvas() { 14.0 } else { 8.0 };
     let pad_y = if is_header {
         if surface.is_canvas() { 7.0 } else { 5.0 }
@@ -1569,6 +1628,8 @@ fn table_row_widget<S: 'static>(
             });
     }
 
+    r = r.wear(&look);
+
     let cell_role = if is_header { "columnheader" } else { "cell" };
     if !n.children.is_empty() {
         for (col_i, &cell_idx) in n.children.iter().take(tracks.len()).enumerate() {
@@ -1616,7 +1677,7 @@ fn table_row_widget<S: 'static>(
             } else {
                 t.proto_face(n.face)
             };
-            c0 = c0.child(icons::glyph(icon_name, 13.5, tint));
+            c0 = c0.child(icons::glyph(icon_name, 13.5, tint).ink_face(&look, shown));
         }
         c0 = c0.child(if is_header {
             text(n.text.to_uppercase())
@@ -1628,12 +1689,13 @@ fn table_row_widget<S: 'static>(
                 .truncate()
         } else {
             text(n.text.clone())
-                .font(TextStyle::new(12.0, if n.active { 600.0 } else { 450.0 }))
+                .font(look.font(TextStyle::new(12.0, if n.active { 600.0 } else { 450.0 })))
                 .color(if n.active || n.face == Face::Default {
                     t.text
                 } else {
                     t.proto_face(n.face)
                 })
+                .ink_face(&look, shown)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -1649,6 +1711,7 @@ fn table_row_widget<S: 'static>(
             text(n.detail.clone())
                 .font(TextStyle::new(11.0, 500.0).mono())
                 .color(t.muted)
+                .ink(&look)
                 .min_w(0.0)
                 .truncate()
         };
@@ -1964,10 +2027,12 @@ fn list_item(t: &Theme, n: &UiNode, pressable: bool) -> El {
     } else {
         t.proto_face(n.face)
     };
+    let look = t.row_look(n.active).within(t.part(Part::Panel));
+    let shown = if n.active { Face::Default } else { n.face };
     let mut r = row()
         .w_full()
         .min_w(0.0)
-        .h(26.0)
+        .h(look.fit(26.0))
         .pl(8.0 + indent)
         .pr(8.0)
         .gap(7.0)
@@ -2004,17 +2069,23 @@ fn list_item(t: &Theme, n: &UiNode, pressable: bool) -> El {
             .keyboard_focus_only()
             .press_on_return();
     }
+    r = r.wear(&look);
+    if let Some(pad) = look.now().pad_x {
+        // Nesting still shows.
+        r = r.pl(f32::from(pad) + indent);
+    }
     if !icon_name.is_empty() {
-        r = r.child(icons::glyph(icon_name, 14.0, tint));
+        r = r.child(icons::glyph(icon_name, 14.0, tint).ink_face(&look, shown));
     }
     r.child(
         text(n.text.clone())
-            .font(TextStyle::new(12.5, if n.active { 600.0 } else { 450.0 }))
+            .font(look.font(TextStyle::new(12.5, if n.active { 600.0 } else { 450.0 })))
             .color(if n.active || n.face == Face::Default {
                 t.text
             } else {
                 t.proto_face(n.face)
             })
+            .ink_face(&look, shown)
             .grow(1.0)
             .shrink()
             .min_w(0.0)
@@ -2024,6 +2095,7 @@ fn list_item(t: &Theme, n: &UiNode, pressable: bool) -> El {
         text(n.detail.clone())
             .font(TextStyle::new(11.0, 500.0).mono())
             .color(t.dim)
+            .ink(&look)
             .shrink_by(0.0)
             .nowrap()
     }))
@@ -2077,6 +2149,7 @@ fn empty_state(t: &Theme, n: &UiNode, pressable: bool) -> El {
         );
     }
     if pressable {
+        let look = control_look(t, Part::Button, false);
         let label = n
             .action
             .as_ref()
@@ -2090,14 +2163,16 @@ fn empty_state(t: &Theme, n: &UiNode, pressable: bool) -> El {
                 .fill(t.raised)
                 .border(1.0, t.hairline_strong)
                 .hover_fill(t.float)
+                .wear(&look)
                 .child(
                     text(if label.is_empty() {
                         "Open".to_owned()
                     } else {
                         label
                     })
-                    .font(TextStyle::new(11.5, 600.0))
-                    .color(t.text),
+                    .font(look.font(TextStyle::new(11.5, 600.0)))
+                    .color(t.text)
+                    .ink(&look),
                 ),
         );
     }
@@ -2310,14 +2385,19 @@ fn render_canvas_for<S: 'static>(
     bindings: PanelBindings<'_, S>,
     chrome: &CanvasChrome,
 ) -> El {
-    let mut page = col()
-        .key(format!("canvas-{plugin}"))
-        .w_full()
-        .max_w(880.0)
-        .min_w(0.0)
-        .px(40.0)
-        .py(36.0)
-        .gap(22.0);
+    let around = t;
+    let t = &*t.inside(t.part(Part::Panel));
+    let mut page = panel_box(
+        t,
+        col()
+            .key(format!("canvas-{plugin}"))
+            .w_full()
+            .max_w(880.0)
+            .min_w(0.0)
+            .px(40.0)
+            .py(36.0)
+            .gap(22.0),
+    );
     let mut budget = MAX_UI_NODES.min(doc.nodes.len() * 2 + 1);
     let (mut titled, mut hero, mut spark, mut kpis) = (false, false, false, false);
     for &root in &doc.roots {
@@ -2393,10 +2473,10 @@ fn render_canvas_for<S: 'static>(
             .max_w(880.0)
             .px(40.0)
             .pt(20.0)
-            .child(canvas_actions(t, chrome))
+            .child(canvas_actions(around, chrome))
             .child(page);
     }
-    canvas_backdrop(t, page)
+    canvas_backdrop(around, page)
 }
 
 fn canvas_backdrop(t: &Theme, page: El) -> El {
@@ -2421,6 +2501,7 @@ fn canvas_backdrop(t: &Theme, page: El) -> El {
 
 /// The host-owned Export PNG and Close buttons of a canvas title row.
 fn canvas_actions(t: &Theme, chrome: &CanvasChrome) -> El {
+    let look = control_look(t, Part::Button, false);
     let button = |key: &str, icon_name: &str, label: &str, primary: bool, cmd: UiCommand| {
         row()
             .key(key.to_owned())
@@ -2433,17 +2514,18 @@ fn canvas_actions(t: &Theme, chrome: &CanvasChrome) -> El {
             .border(1.0, if primary { t.accent } else { t.hairline_strong })
             .hover_brightness(1.06)
             .press_scale(0.97)
+            .wear(&look)
             .label(label.to_owned())
             .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-            .child(icons::glyph(
-                icon_name,
-                14.0,
-                if primary { t.on_accent } else { t.muted },
-            ))
+            .child(
+                icons::glyph(icon_name, 14.0, if primary { t.on_accent } else { t.muted })
+                    .ink(&look),
+            )
             .child(
                 text(label.to_owned())
-                    .font(TextStyle::new(12.0, 600.0))
-                    .color(if primary { t.on_accent } else { t.text }),
+                    .font(look.font(TextStyle::new(12.0, 600.0)))
+                    .color(if primary { t.on_accent } else { t.text })
+                    .ink(&look),
             )
     };
     row()
@@ -2465,11 +2547,13 @@ fn canvas_actions(t: &Theme, chrome: &CanvasChrome) -> El {
 
 /// The page title: the first root `Header`, large, with any host actions on the right.
 fn canvas_title(t: &Theme, n: &UiNode, chrome: &CanvasChrome) -> El {
+    let look = t.look(Part::PanelTitle, None);
     row()
         .w_full()
         .min_w(0.0)
         .gap(16.0)
         .center_y()
+        .wear(&look)
         .child(
             col()
                 .grow(1.0)
@@ -2477,8 +2561,9 @@ fn canvas_title(t: &Theme, n: &UiNode, chrome: &CanvasChrome) -> El {
                 .gap(4.0)
                 .child(
                     text(n.text.clone())
-                        .font(TextStyle::new(30.0, 760.0))
+                        .font(look.font(TextStyle::new(30.0, 760.0)))
                         .color(t.text)
+                        .ink(&look)
                         .min_w(0.0)
                         .truncate(),
                 )
@@ -2486,6 +2571,7 @@ fn canvas_title(t: &Theme, n: &UiNode, chrome: &CanvasChrome) -> El {
                     text(n.detail.clone())
                         .font(TextStyle::new(13.0, 500.0))
                         .color(t.muted)
+                        .ink(&look)
                 })),
         )
         .children((!chrome.is_empty()).then(|| canvas_actions(t, chrome)))
@@ -2790,6 +2876,7 @@ fn badge_shelf(t: &Theme, doc: &UiDocument, n: &UiNode) -> El {
             "sparkles"
         };
         let tone = accent_tone(t, b.face);
+        let look = t.look(Part::Badge, None);
         r = r.child(
             row()
                 .px(12.0)
@@ -2799,11 +2886,13 @@ fn badge_shelf(t: &Theme, doc: &UiDocument, n: &UiNode) -> El {
                 .center_y()
                 .fill(t.raised)
                 .border(1.0, t.hairline_strong)
-                .child(icons::glyph(icon_name, 14.0, tone))
+                .wear(&look)
+                .child(icons::glyph(icon_name, 14.0, tone).ink_face(&look, b.face))
                 .child(
                     text(b.text.clone())
-                        .font(TextStyle::new(12.0, 600.0))
+                        .font(look.font(TextStyle::new(12.0, 600.0)))
                         .color(t.text)
+                        .ink(&look)
                         .nowrap(),
                 ),
         );

@@ -10,6 +10,7 @@
 use rune::tok::TextStyle;
 use rune::{Align, Color, El, ScrollSpec, Span, Transition, col, el, row, text};
 use zeile_core::{KeyInput, LogicalKey};
+use zeile_protocol::{Part, PartState};
 use zeile_protocol::{
     SETTINGS_CATALOG, SettingCategory, SettingControl, SettingDescriptor, SettingValue,
 };
@@ -20,6 +21,7 @@ use crate::host::{FontOption, SettingsCategoryTab, SettingsCmd, SettingsView, Ui
 use crate::icons;
 use crate::motion;
 use crate::state::UiState;
+use crate::style::Wear;
 use crate::theme::Theme;
 
 /// Height of the top bar.
@@ -513,6 +515,7 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
 /// count, and a clear button.
 fn search_box(t: &Theme, v: &SettingsView) -> El {
     let focused = v.focused_setting_id.is_none() && v.editing_text_id.is_none();
+    let look = t.look(Part::Input, focused.then_some(PartState::Focused));
     let mut field = row()
         .key("settings-search")
         .w(380.0)
@@ -533,6 +536,7 @@ fn search_box(t: &Theme, v: &SettingsView) -> El {
                 t.hairline_strong
             },
         )
+        .wear(&look)
         .label("Search settings")
         .on_press(|s: &mut UiState| s.host.command(settings(SettingsCmd::FocusSetting(None))))
         .child(icons::glyph(
@@ -555,7 +559,7 @@ fn search_box(t: &Theme, v: &SettingsView) -> El {
         }
         field = field.child(
             text("Search settings, fonts, keys…")
-                .font(TextStyle::new(12.5, 450.0))
+                .font(look.font(TextStyle::new(12.5, 450.0)))
                 .color(t.dim)
                 .grow(1.0)
                 .min_w(0.0)
@@ -566,8 +570,9 @@ fn search_box(t: &Theme, v: &SettingsView) -> El {
             .child(
                 text(v.query.clone())
                     .key("settings-query")
-                    .font(TextStyle::new(12.5, 550.0))
+                    .font(look.font(TextStyle::new(12.5, 550.0)))
                     .color(t.text)
+                    .ink(&look)
                     .min_w(0.0)
                     .truncate_head(),
             )
@@ -608,9 +613,10 @@ fn bar_button(
     primary: bool,
     cmd: UiCommand,
 ) -> El {
+    let look = t.look(Part::Button, None);
     let mut b = row()
         .key(key)
-        .h(28.0)
+        .h(look.fit(28.0))
         .pl(9.0)
         .pr(if keys.is_some() { 5.0 } else { 10.0 })
         .gap(7.0)
@@ -632,18 +638,16 @@ fn bar_button(
         )
         .hover_fill(if primary { t.accent_soft } else { t.raised })
         .press_scale(0.96)
+        .wear(&look)
         .label(label)
         .help(label)
         .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-        .child(icons::glyph(
-            icon,
-            13.0,
-            if primary { t.accent } else { t.muted },
-        ))
+        .child(icons::glyph(icon, 13.0, if primary { t.accent } else { t.muted }).ink(&look))
         .child(
             text(label)
-                .font(TextStyle::new(12.0, 600.0))
+                .font(look.font(TextStyle::new(12.0, 600.0)))
                 .color(if primary { t.accent } else { t.text })
+                .ink(&look)
                 .nowrap(),
         );
     if let Some(k) = keys {
@@ -688,27 +692,26 @@ fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab) -> El {
         SettingsCategoryTab::Category(c) => (category_icon(c), c.label(), c.settings().count()),
         SettingsCategoryTab::MorrowSource => ("code", "Morrow Source", 0),
     };
+    let look = t.row_look(on);
     let mut item = row()
         .key(tab_key(tab))
         .w_full()
-        .h(30.0)
+        .h(look.fit(30.0))
         .px(9.0)
         .gap(9.0)
         .radius(7.0)
         .center_y()
         .fill(if on { t.raised } else { Color::TRANSPARENT })
         .hover_fill(t.raised)
+        .wear(&look)
         .label(label)
         .on_press(move |s: &mut UiState| s.host.command(settings(SettingsCmd::SetTab(tab))))
-        .child(icons::glyph(
-            icon,
-            14.0,
-            if on { t.accent } else { t.muted },
-        ))
+        .child(icons::glyph(icon, 14.0, if on { t.accent } else { t.muted }).ink(&look))
         .child(
             text(label)
-                .font(TextStyle::new(12.5, if on { 650.0 } else { 500.0 }))
+                .font(look.font(TextStyle::new(12.5, if on { 650.0 } else { 500.0 })))
                 .color(if on { t.text } else { t.muted })
+                .ink(&look)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
@@ -718,6 +721,7 @@ fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab) -> El {
             text(count.to_string())
                 .font(TextStyle::new(10.5, 600.0))
                 .color(t.dim)
+                .ink(&look)
                 .shrink_by(0.0),
         );
     }
@@ -888,6 +892,8 @@ fn category_section(
 fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
     let focused = v.focused_setting_id.as_deref() == Some(d.id);
     let id = d.id.to_owned();
+    let look = t.row_look(focused).lines();
+    let badge = t.look(Part::Badge, None);
     let mut r = row()
         .key(setting_key(d.id))
         .w_full()
@@ -900,6 +906,7 @@ fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
         } else {
             Color::TRANSPARENT
         })
+        .wear(&look)
         .label(d.title)
         .on_press(move |s: &mut UiState| {
             s.host
@@ -917,8 +924,9 @@ fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                         .center_y()
                         .child(
                             text(d.title)
-                                .font(TextStyle::new(13.0, 600.0))
+                                .font(look.font(TextStyle::new(13.0, 600.0)))
                                 .color(t.text)
+                                .ink(&look)
                                 .shrink_by(0.0),
                         )
                         .child(
@@ -929,10 +937,12 @@ fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                                 .shrink_by(0.0)
                                 .fill(t.float)
                                 .border(1.0, t.hairline)
+                                .wear(&badge)
                                 .child(
                                     text(d.mr_field)
-                                        .font(TextStyle::new(10.0, 500.0).mono())
-                                        .color(t.dim),
+                                        .font(badge.font(TextStyle::new(10.0, 500.0).mono()))
+                                        .color(t.dim)
+                                        .ink(&badge),
                                 ),
                         ),
                 )
@@ -940,6 +950,7 @@ fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                     text(d.description)
                         .font(TextStyle::new(11.5, 400.0))
                         .color(t.muted)
+                        .ink(&look)
                         .wrap(),
                 ),
         )
@@ -999,6 +1010,7 @@ fn stepper(
         Some(SettingValue::Int(n)) => n,
         _ => min,
     };
+    let look = t.look(Part::Button, None).square();
     let button =
         |key: String, icon: &'static str, label: &'static str, delta: i64, enabled: bool| {
             let id = d.id.to_owned();
@@ -1010,6 +1022,7 @@ fn stepper(
                     .fill(Color::TRANSPARENT)
                     .hover_fill(if enabled { t.float } else { Color::TRANSPARENT })
                     .press_scale(0.92)
+                    .wear(&look)
                     .label(label)
                     .on_press(move |s: &mut UiState| {
                         if enabled {
@@ -1019,11 +1032,10 @@ fn stepper(
                             }));
                         }
                     })
-                    .child(icons::glyph(
-                        icon,
-                        13.0,
-                        if enabled { t.text } else { t.dim.alpha(0.5) },
-                    )),
+                    .child(
+                        icons::glyph(icon, 13.0, if enabled { t.text } else { t.dim.alpha(0.5) })
+                            .ink(&look),
+                    ),
             )
         };
     row()
@@ -1075,6 +1087,7 @@ fn choice(t: &Theme, v: &SettingsView, d: &SettingDescriptor, options: &[&str]) 
         let on = opt.eq_ignore_ascii_case(&current);
         let id = d.id.to_owned();
         let value = (*opt).to_owned();
+        let look = t.look_on(Part::Button, on);
         seg = seg.child(motion::quick(
             el().key(format!("setting-choice-{}-{opt}", d.id))
                 .h(24.0)
@@ -1087,6 +1100,7 @@ fn choice(t: &Theme, v: &SettingsView, d: &SettingDescriptor, options: &[&str]) 
                     Color::TRANSPARENT
                 })
                 .hover_fill(if on { t.accent_soft } else { t.raised })
+                .wear(&look)
                 .label(*opt)
                 .on_press(move |s: &mut UiState| {
                     s.host.command(settings(SettingsCmd::SetString {
@@ -1096,8 +1110,9 @@ fn choice(t: &Theme, v: &SettingsView, d: &SettingDescriptor, options: &[&str]) 
                 })
                 .child(
                     text(title_case(opt))
-                        .font(TextStyle::new(11.5, if on { 650.0 } else { 500.0 }))
-                        .color(if on { t.accent } else { t.muted }),
+                        .font(look.font(TextStyle::new(11.5, if on { 650.0 } else { 500.0 })))
+                        .color(if on { t.accent } else { t.muted })
+                        .ink(&look),
                 ),
         ));
     }
@@ -1116,17 +1131,20 @@ fn title_case(s: &str) -> String {
 }
 
 /// A small `NF` / `Lig` badge.
-fn tiny_badge(label: &str, tone: Color) -> El {
+fn tiny_badge(t: &Theme, label: &str, tone: Color) -> El {
+    let look = t.look(Part::Badge, None);
     el().px(4.0)
         .h(14.0)
         .radius(3.5)
         .center()
         .shrink_by(0.0)
         .fill(tone.alpha(0.15))
+        .wear(&look)
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(9.0, 750.0))
-                .color(tone),
+                .font(look.font(TextStyle::new(9.0, 750.0)))
+                .color(tone)
+                .ink(&look),
         )
 }
 
@@ -1144,6 +1162,7 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
     let mono = d.id != "ui_font_family";
     let chip = |key: String, label: String, value: String, on: bool, nf: bool, lig: bool| {
         let id = d.id.to_owned();
+        let look = t.look_on(Part::Button, on);
         let mut c = row()
             .key(key)
             .h(26.0)
@@ -1162,6 +1181,7 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             )
             .hover_border(t.accent.alpha(0.45))
             .press_scale(0.96)
+            .wear(&look)
             .label(label.clone())
             .on_press(move |s: &mut UiState| {
                 s.host.command(settings(SettingsCmd::SetString {
@@ -1171,16 +1191,17 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             })
             .child(
                 text(label)
-                    .font(TextStyle::new(11.5, if on { 650.0 } else { 500.0 }))
+                    .font(look.font(TextStyle::new(11.5, if on { 650.0 } else { 500.0 })))
                     .color(if on { t.accent } else { t.text })
+                    .ink(&look)
                     .max_w(200.0)
                     .truncate(),
             );
         if nf {
-            c = c.child(tiny_badge("NF", t.agent));
+            c = c.child(tiny_badge(t, "NF", t.agent));
         }
         if lig {
-            c = c.child(tiny_badge("Lig", t.success));
+            c = c.child(tiny_badge(t, "Lig", t.success));
         }
         motion::quick(c)
     };
@@ -1241,6 +1262,7 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
 }
 
 fn theme_control(t: &Theme, v: &SettingsView) -> El {
+    let look = t.look(Part::Button, None);
     let swatches = [t.accent, t.success, t.agent, t.warning, t.caret];
     let mut dots = row().gap(3.0).center_y().shrink_by(0.0);
     for c in swatches {
@@ -1281,15 +1303,17 @@ fn theme_control(t: &Theme, v: &SettingsView) -> El {
                 .fill(t.accent_soft)
                 .border(1.0, t.accent.alpha(0.4))
                 .press_scale(0.96)
+                .wear(&look)
                 .label("Browse themes")
                 .on_press(|s: &mut UiState| {
                     s.host.command(settings(SettingsCmd::OpenThemePicker));
                 })
-                .child(icons::glyph("palette", 13.0, t.accent))
+                .child(icons::glyph("palette", 13.0, t.accent).ink(&look))
                 .child(
                     text("Browse themes")
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(t.accent),
+                        .font(look.font(TextStyle::new(12.0, 600.0)))
+                        .color(t.accent)
+                        .ink(&look),
                 ),
         ))
 }
@@ -1297,6 +1321,8 @@ fn theme_control(t: &Theme, v: &SettingsView) -> El {
 fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
     let editing = v.editing_text_id.as_deref() == Some(d.id);
     let id = d.id.to_owned();
+    let look = t.look(Part::Input, editing.then_some(PartState::Focused));
+    let press = t.look(Part::Button, None).square();
     if editing {
         let caret = el()
             .w(1.5)
@@ -1320,11 +1346,13 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                     .center_y()
                     .fill(t.bg)
                     .border(1.5, t.accent.alpha(0.7))
+                    .wear(&look)
                     .child(
                         text(v.text_draft.clone())
                             .key(format!("setting-draft-{}", d.id))
-                            .font(TextStyle::new(12.0, 500.0).mono())
+                            .font(look.font(TextStyle::new(12.0, 500.0).mono()))
                             .color(t.text)
+                            .ink(&look)
                             .min_w(0.0)
                             .truncate_head(),
                     )
@@ -1336,11 +1364,12 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                     .radius(6.0)
                     .center()
                     .fill(t.accent_soft)
+                    .wear(&press)
                     .label("Save")
                     .on_press(|s: &mut UiState| {
                         s.host.command(settings(SettingsCmd::CommitTextEdit))
                     })
-                    .child(icons::glyph("check", 13.0, t.accent)),
+                    .child(icons::glyph("check", 13.0, t.accent).ink(&press)),
             ))
             .child(motion::quick(
                 el().key(format!("setting-text-cancel-{}", d.id))
@@ -1348,11 +1377,12 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                     .radius(6.0)
                     .center()
                     .hover_fill(t.raised)
+                    .wear(&press)
                     .label("Cancel")
                     .on_press(|s: &mut UiState| {
                         s.host.command(settings(SettingsCmd::CancelTextEdit))
                     })
-                    .child(icons::glyph("x", 13.0, t.muted)),
+                    .child(icons::glyph("x", 13.0, t.muted).ink(&press)),
             ));
     }
     let value = v.config.get_setting_display(d.id);
@@ -1370,6 +1400,7 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             .fill(t.bg)
             .border(1.0, t.hairline_strong)
             .hover_border(t.accent.alpha(0.45))
+            .wear(&look)
             .label(format!("Edit {}", d.title))
             .on_press(move |s: &mut UiState| {
                 s.host
@@ -1377,8 +1408,9 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             })
             .child(
                 text(if unset { "Not set".to_owned() } else { value })
-                    .font(TextStyle::new(12.0, 500.0).mono())
+                    .font(look.font(TextStyle::new(12.0, 500.0).mono()))
                     .color(if unset { t.dim } else { t.text })
+                    .ink(&look)
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate(),
@@ -1465,7 +1497,7 @@ fn typography_preview(t: &Theme, v: &SettingsView) -> El {
                     .truncate(),
             );
         if nerd {
-            b = b.child(tiny_badge("NF", t.agent));
+            b = b.child(tiny_badge(t, "NF", t.agent));
         }
         b.child(
             text(if c.ligatures {

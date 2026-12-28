@@ -4,15 +4,14 @@
 //! [`StyleTable`] that [`Theme`] carries. A view draws its built-in look first and then calls
 //! [`Dress::dress`] with the part's style, which only touches what a rule sets.
 
-// Views take this up one by one.
-#![allow(dead_code)]
-
+use std::borrow::Cow;
 use std::rc::Rc;
 
+use rune::tok::TextStyle;
 use rune::{Color, El};
 use zeile_protocol::{
-    Part, PartState, PartStyle, Rgba, StyleSheet, StyleTable, THEME_BASE_TOKENS, THEME_TOKENS,
-    TokenTable,
+    Face, Part, PartState, PartStyle, Rgba, StyleSheet, StyleTable, THEME_BASE_TOKENS,
+    THEME_TOKENS, TokenTable,
 };
 
 use crate::host::StyleStack;
@@ -92,6 +91,279 @@ impl Theme {
     /// The style of `part`, in `state` while `on`.
     pub(crate) fn part_when(&self, part: Part, state: PartState, on: bool) -> &PartStyle {
         self.styles.get(part, on.then_some(state))
+    }
+
+    /// Everything a control needs to wear the style of `part`, in `state` or at rest.
+    pub(crate) fn look(&self, part: Part, state: Option<PartState>) -> Look {
+        if !self.styles.touches(part) {
+            return Look::PLAIN;
+        }
+        self.look_as(part, *self.styles.get(part, state))
+    }
+
+    /// [`Self::look`] of something that is chosen while `on`.
+    pub(crate) fn look_on(&self, part: Part, on: bool) -> Look {
+        self.look(part, on.then_some(PartState::Selected))
+    }
+
+    /// The look of a row in a panel or in one of Zeile's own views. A `panel.row` that only
+    /// sets a background is written for a panel, so it takes the panel's text colour along.
+    pub(crate) fn row_look(&self, on: bool) -> Look {
+        let mut look = self.look_on(Part::PanelRow, on);
+        let ink = self.part(Part::Panel).fg;
+        for state in [&mut look.now, &mut look.hover, &mut look.press] {
+            if state.bg.is_some() {
+                state.fg = state.fg.or(ink);
+            }
+        }
+        look
+    }
+
+    /// The look of the chosen `part` in a window without the keyboard: what its `inactive`
+    /// rules say, over its `selected` look.
+    pub(crate) fn look_away(&self, part: Part) -> Look {
+        if !self.styles.touches(part) {
+            return Look::PLAIN;
+        }
+        let selected = self.part_in(part, PartState::Selected);
+        let away = self.part_in(part, PartState::Inactive);
+        self.look_as(part, over(selected, self.part(part), away))
+    }
+
+    fn look_as(&self, part: Part, now: PartStyle) -> Look {
+        let rest = self.part(part);
+        // What the state it is in says stays under the pointer.
+        let hover = over(self.part_in(part, PartState::Hover), rest, &now);
+        Look {
+            touched: true,
+            now,
+            hover,
+            press: over(&hover, rest, self.part_in(part, PartState::Pressed)),
+            lines: false,
+            line: self.hairline_strong,
+        }
+    }
+
+    /// This theme for what sits inside `style`. Neutral text and icons take its text colour.
+    /// With a background of its own too, the quiet fills become a tint of that text, so they
+    /// stay readable on it. Colours with a meaning keep it.
+    pub(crate) fn inside(&self, style: &PartStyle) -> Cow<'_, Self> {
+        let Some(ink) = style.fg.map(paint) else {
+            return Cow::Borrowed(self);
+        };
+        let mut t = self.clone();
+        (t.text, t.muted, t.text_inactive) = (ink, ink, ink);
+        t.dim = ink.alpha(ink.a * 0.7);
+        if style.bg.is_some() {
+            let tint = |strength: f32| ink.alpha(ink.a * strength);
+            (t.bg, t.surface_alt, t.active_row) = (tint(0.07), tint(0.1), tint(0.1));
+            (t.raised, t.float) = (tint(0.13), tint(0.19));
+        }
+        Cow::Owned(t)
+    }
+}
+
+/// `top` wherever it differs from `rest`, and `under` everywhere else.
+fn over(under: &PartStyle, rest: &PartStyle, top: &PartStyle) -> PartStyle {
+    macro_rules! pick {
+        ($($field:ident),+ $(,)?) => {
+            PartStyle {
+                $($field: if top.$field == rest.$field { under.$field } else { top.$field },)+
+            }
+        };
+    }
+    pick!(
+        fg,
+        bg,
+        border,
+        border_width,
+        radius,
+        pad_x,
+        pad_y,
+        gap,
+        width,
+        height,
+        size,
+        weight,
+        italic,
+        underline,
+        opacity,
+        spacing,
+        shape,
+        motion_ms,
+    )
+}
+
+/// The finished style of one control: how it looks now, under the pointer and pressed.
+///
+/// Rune paints hover and press without a new layout, so those two change colours, the border
+/// colour and the radius.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Look {
+    touched: bool,
+    now: PartStyle,
+    hover: PartStyle,
+    press: PartStyle,
+    /// It holds several lines, so a height is the least it takes.
+    lines: bool,
+    /// The border colour of a rule that only sets a width.
+    line: Color,
+}
+
+impl Look {
+    const PLAIN: Self = Self {
+        touched: false,
+        now: PartStyle::PLAIN,
+        hover: PartStyle::PLAIN,
+        press: PartStyle::PLAIN,
+        lines: false,
+        line: Color::TRANSPARENT,
+    };
+
+    pub(crate) const fn now(&self) -> &PartStyle {
+        &self.now
+    }
+
+    /// `font` with the size, weight and slant a rule sets.
+    pub(crate) fn font(&self, mut font: TextStyle) -> TextStyle {
+        font.size = self.now.size.map_or(font.size, f32::from);
+        font.weight = self.now.weight.map_or(font.weight, f32::from);
+        font.italic = self.now.italic.unwrap_or(font.italic);
+        font
+    }
+
+    /// `height`, or more when a rule makes the text too large for it.
+    pub(crate) fn fit(&self, height: f32) -> f32 {
+        let text = self.now.size.map_or(0.0, |s| (f32::from(s) * 1.4).ceil());
+        height.max(text)
+    }
+
+    /// For a button that only holds an icon: it stays square and its icon centred.
+    pub(crate) const fn square(mut self) -> Self {
+        self.now.width = self.now.height;
+        self.now.pad_x = None;
+        self
+    }
+
+    /// For a row that holds several lines: a height never cuts them off.
+    pub(crate) const fn lines(mut self) -> Self {
+        self.lines = true;
+        self
+    }
+
+    /// Only what this look says about text: the box stays as built.
+    pub(crate) fn text_only(self) -> Self {
+        let text = PartStyle {
+            size: self.now.size,
+            weight: self.now.weight,
+            italic: self.now.italic,
+            ..PartStyle::PLAIN
+        };
+        Self {
+            now: text,
+            ..Self::PLAIN
+        }
+    }
+
+    /// This look in a bar or panel whose own text has another size, weight or slant.
+    pub(crate) fn within(mut self, bar: &PartStyle) -> Self {
+        self.now.size = self.now.size.or(bar.size);
+        self.now.weight = self.now.weight.or(bar.weight);
+        self.now.italic = self.now.italic.or(bar.italic);
+        self
+    }
+}
+
+/// Puts a [`Look`] on a control and on what it holds.
+pub(crate) trait Wear: Sized {
+    /// The box, with its hover and press looks.
+    fn wear(self, look: &Look) -> Self;
+    /// Text or an icon inside that box.
+    fn ink(self, look: &Look) -> Self;
+    /// [`Wear::ink`], unless a plugin chose `face` to say good, bad, added or removed. On a
+    /// background of the rule's own that colour could vanish, so there the rule's text wins.
+    fn ink_face(self, look: &Look, face: Face) -> Self {
+        match face {
+            Face::Success | Face::Warning | Face::Error | Face::DiffAdd | Face::DiffDel
+                if look.now.bg.is_none() =>
+            {
+                self
+            }
+            _ => self.ink(look),
+        }
+    }
+    /// A bar whose border is one line on `sides`.
+    fn wear_bar(self, style: &PartStyle, sides: [f32; 4], line: Color) -> Self;
+}
+
+impl Wear for El {
+    fn wear(self, look: &Look) -> Self {
+        if !look.touched {
+            return self;
+        }
+        let Look {
+            now, hover, press, ..
+        } = look;
+        let mut e = if let (true, Some(height)) = (look.lines, now.height) {
+            let free = PartStyle {
+                height: None,
+                ..*now
+            };
+            self.dress(&free).min_h(f32::from(height))
+        } else {
+            self.dress(now)
+        };
+        if let (Some(width @ 1..), None) = (now.border_width, now.border) {
+            e = e.border(f32::from(width), look.line);
+        }
+        if hover.fg != now.fg {
+            e = e.hover_group_pointer();
+        }
+        if let Some(color) = hover.bg {
+            e = e.hover_fill(paint(color));
+        }
+        if let Some(color) = hover.border {
+            // A border that only shows under the pointer needs its width at rest.
+            if let (Some(width), None, None) = (hover.border_width, now.border_width, now.border) {
+                e = e.border(f32::from(width), Color::TRANSPARENT);
+            }
+            e = e.hover_border(paint(color));
+        }
+        if let Some(radius) = hover.radius {
+            e = e.hover_radius(f32::from(radius));
+        }
+        if let Some(color) = press.bg {
+            e = e.press_fill(paint(color));
+        }
+        if let Some(color) = press.border {
+            e = e.press_border(paint(color));
+        }
+        if let Some(color) = press.fg.filter(|_| press.fg != hover.fg) {
+            e = e.press_color(paint(color));
+        }
+        e
+    }
+
+    fn ink(mut self, look: &Look) -> Self {
+        if let Some(color) = look.now.fg {
+            self = self.color(paint(color));
+        }
+        if let Some(color) = look.hover.fg.filter(|_| look.hover.fg != look.now.fg) {
+            self = self.group_color(paint(color));
+        }
+        self
+    }
+
+    fn wear_bar(self, style: &PartStyle, sides: [f32; 4], line: Color) -> Self {
+        let width = style.border_width.map_or(1.0, f32::from);
+        let line = style.border.map_or(line, paint);
+        let frame = PartStyle {
+            border: None,
+            border_width: None,
+            ..*style
+        };
+        self.border_sides(sides.map(|side| side * width), line)
+            .dress(&frame)
     }
 }
 

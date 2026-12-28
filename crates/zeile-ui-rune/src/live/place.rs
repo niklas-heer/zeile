@@ -293,7 +293,10 @@ pub(super) fn anchor(s: &UiState, cx: &Cx<UiState>) -> Anchor {
                     whole(bottom, None)
                 }
             }
-            _ => whole(crate::metrics::STATUS_H + GAP, None),
+            _ => whole(
+                crate::metrics::Bars::of(&s.theme(), false).status + GAP,
+                None,
+            ),
         };
     }
     let canvas = s.host.git_workbench().is_some() || s.host.settings_view().is_some();
@@ -304,7 +307,10 @@ pub(super) fn anchor(s: &UiState, cx: &Cx<UiState>) -> Anchor {
     if canvas {
         return match cx.window_layout("body") {
             Some([_, y, _, ah]) if ah > 0.0 => whole((h - (y + ah)).max(0.0) + GAP, None),
-            _ => whole(crate::metrics::STATUS_H + GAP, None),
+            _ => whole(
+                crate::metrics::Bars::of(&s.theme(), false).status + GAP,
+                None,
+            ),
         };
     }
     let area = cx
@@ -326,7 +332,10 @@ pub(super) fn anchor(s: &UiState, cx: &Cx<UiState>) -> Anchor {
                 whole(bottom, top)
             }
         }
-        _ => whole(crate::metrics::STATUS_H + GAP, None),
+        _ => whole(
+            crate::metrics::Bars::of(&s.theme(), false).status + GAP,
+            None,
+        ),
     }
 }
 

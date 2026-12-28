@@ -16,8 +16,8 @@ use crate::graph::{GRAPH_PLUGIN, graph_pane};
 use crate::host::{BufferTab, ChromeInfo, CodeEmbedPreview, UiCommand};
 use crate::icons;
 use crate::metrics::{
-    CRUMB_H, CodeMetrics, FOLD_W, MARK_W, MAX_GUIDES, MD_FONT, MD_PAD_X, MERMAID_MAX_W,
-    MERMAID_MIN_W, PROSE_MAX_W, TEXT_GAP, tab_h,
+    Bars, CodeMetrics, FOLD_W, MARK_W, MAX_GUIDES, MD_FONT, MD_PAD_X, MERMAID_MAX_W, MERMAID_MIN_W,
+    PROSE_MAX_W, TEXT_GAP, pane_inset,
 };
 use crate::motion;
 use crate::panel::{render_canvas_with_inputs, render_document_with_inputs, render_source_block};
@@ -25,7 +25,7 @@ use crate::parts::PartTag as _;
 use crate::pointer;
 use crate::ruler::{follow_scroll, overview_ruler};
 use crate::state::UiState;
-use crate::style::paint;
+use crate::style::{Dress, Wear, paint};
 use crate::theme::Theme;
 
 /// Width reserved at the right of generated rows for the action chevron.
@@ -70,9 +70,10 @@ pub(crate) fn styled_text(c: ComposedText, font: TextStyle, color: Color) -> El 
 }
 
 fn segment(t: &Theme, key: String, label: &str, on: bool, compact: bool, cmd: UiCommand) -> El {
+    let look = t.look_on(Part::Button, on).within(t.part(Part::Tabs));
     motion::quick(
         el().key(key)
-            .h(if compact { 18.0 } else { 20.0 })
+            .h(look.fit(if compact { 18.0 } else { 20.0 }))
             .px(if compact { 6.0 } else { 8.0 })
             .radius(if compact { 4.0 } else { 5.0 })
             .center()
@@ -86,14 +87,16 @@ fn segment(t: &Theme, key: String, label: &str, on: bool, compact: bool, cmd: Ui
                 },
             )
             .hover_fill(if on { t.bg } else { t.raised })
+            .wear(&look)
             .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
             .child(
                 text(label)
-                    .font(TextStyle::new(
+                    .font(look.font(TextStyle::new(
                         if compact { 10.5 } else { 11.0 },
                         if on { 600.0 } else { 500.0 },
-                    ))
-                    .color(if on { t.text } else { t.muted }),
+                    )))
+                    .color(if on { t.text } else { t.muted })
+                    .ink(&look),
             ),
     )
 }
@@ -173,6 +176,12 @@ fn tab(
         (true, false) => t.muted,
         _ => t.text_inactive,
     };
+    let look = if tab.active && !focused {
+        t.look_away(Part::Tab)
+    } else {
+        t.look_on(Part::Tab, tab.active)
+    }
+    .within(t.part(Part::Tabs));
     let close_sz = if compact { 14.0 } else { 16.0 };
     let dot_sz = if compact { 6.0 } else { 7.0 };
     let close = el()
@@ -184,11 +193,7 @@ fn tab(
         .label("Close tab")
         .on_press(move |s: &mut UiState| s.host.command(UiCommand::CloseBuffer(buffer)));
     let trailing = if hovered {
-        close.child(icons::glyph(
-            "x",
-            if compact { 10.0 } else { 11.0 },
-            t.muted,
-        ))
+        close.child(icons::glyph("x", if compact { 10.0 } else { 11.0 }, t.muted).ink(&look))
     } else if tab.dirty {
         close.child(
             el().key(format!("tab-dirty-{}-{}", pane_id.0, buffer.0))
@@ -202,7 +207,7 @@ fn tab(
     let mut e = row()
         .key(format!("tab-{}-{}", pane_id.0, buffer.0))
         .part_tag(Part::Tab, tab.active.then_some(PartState::Selected))
-        .h(tab_h(compact))
+        .h(Bars::of(t, compact).tabs)
         .pl(if compact { 8.0 } else { 11.0 })
         .pr(if compact { 4.0 } else { 6.0 })
         .gap(if compact { 5.0 } else { 6.0 })
@@ -211,6 +216,7 @@ fn tab(
         .fill(if tab.active { t.bg } else { Color::TRANSPARENT })
         .hover_fill(if tab.active { t.bg } else { t.raised })
         .border_sides([0.0, 1.0, 0.0, 0.0], t.hairline)
+        .wear(&look)
         .label(tab.title.clone())
         .on_hover_change(move |s: &mut UiState, on: bool, _tx: &mut Tx| {
             if on {
@@ -226,22 +232,26 @@ fn tab(
             });
         })
         .on_middle_press(move |s: &mut UiState| s.host.command(UiCommand::CloseBuffer(buffer)))
-        .child(icons::glyph(
-            icon_name,
-            if compact { 12.0 } else { 13.0 },
-            if tab.active {
-                icons::file_tone(t, icon_name)
-            } else {
-                t.dim
-            },
-        ))
+        .child(
+            icons::glyph(
+                icon_name,
+                if compact { 12.0 } else { 13.0 },
+                if tab.active {
+                    icons::file_tone(t, icon_name)
+                } else {
+                    t.dim
+                },
+            )
+            .ink(&look),
+        )
         .child(
             text(tab.title.clone())
-                .font(TextStyle::new(
+                .font(look.font(TextStyle::new(
                     if compact { 11.5 } else { 12.0 },
                     if tab.active { 600.0 } else { 480.0 },
-                ))
+                )))
                 .color(name_color)
+                .ink(&look)
                 .max_w(if compact { 180.0 } else { 220.0 })
                 .truncate_middle()
                 .help_when_truncated(tab.title.clone()),
@@ -298,6 +308,9 @@ fn compact_crumb(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -
         (None, Some(sym)) => sym.to_owned(),
         (None, None) => format!("Switch file ({project})"),
     };
+    // It sits in the tab strip here, so only the text follows the breadcrumb's style.
+    let bar = t.look(Part::Breadcrumb, None).within(t.part(Part::Tabs));
+    let t = &*t.inside(bar.now());
     let mut r = row()
         .key(format!("compact-crumb-{}", pane_id.0))
         .h(18.0)
@@ -318,7 +331,7 @@ fn compact_crumb(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -
     if let Some(dir) = &dir_label {
         r = r.child(
             text(dir.clone())
-                .font(TextStyle::new(11.0, 450.0))
+                .font(bar.font(TextStyle::new(11.0, 450.0)))
                 .color(t.dim)
                 .shrink_by(0.0)
                 .nowrap(),
@@ -326,7 +339,7 @@ fn compact_crumb(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -
     } else if symbol.is_none() {
         r = r.child(
             text(project.to_owned())
-                .font(TextStyle::new(11.0, 450.0))
+                .font(bar.font(TextStyle::new(11.0, 450.0)))
                 .color(t.dim)
                 .shrink_by(0.0)
                 .nowrap(),
@@ -338,7 +351,7 @@ fn compact_crumb(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -
         }
         r = r.child(icons::glyph("symbol", 10.0, t.dim)).child(
             text(sym.to_owned())
-                .font(TextStyle::new(11.0, 550.0))
+                .font(bar.font(TextStyle::new(11.0, 550.0)))
                 .color(t.muted)
                 .shrink_by(0.0)
                 .nowrap(),
@@ -356,11 +369,23 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> El
     };
     let compact = chrome.compact_chrome;
     let focused = pane_id == ws.active_pane_id();
+    let line = t.hairline;
+    // The gap is the space between the tabs.
+    let bar = PartStyle {
+        gap: None,
+        ..*t.part(Part::Tabs)
+    };
+    let gap = t.part(Part::Tabs).gap.map_or(0.0, f32::from);
+    let strip = t.look(Part::Tabs, None);
+    let t = &*t.inside(&bar);
     let mut tabs = row()
         .key(format!("tabs-{}", pane_id.0))
         .grow(1.0)
         .min_w(0.0)
         .h_full()
+        .gap(gap)
+        // Tabs with a height of their own float in the strip.
+        .center_y()
         .clip_x()
         .clip_fade_x_edges(0.0, 18.0);
     if focused
@@ -368,7 +393,6 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> El
         && let Some(items) = crate::surface::replacement_items(s, t, "tab", plugin, 11.0, 20.0)
     {
         tabs = tabs
-            .center_y()
             .child(items)
             .child(crate::surface::restore_default(t, "tabs", 20.0, plugin));
     } else {
@@ -421,7 +445,7 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> El
                     .child(icons::glyph("sparkles", 12.0, t.dim))
                     .child(
                         text(format!("morrow · {}", g.plugin_id()))
-                            .font(TextStyle::new(11.0, 500.0))
+                            .font(strip.font(TextStyle::new(11.0, 500.0)))
                             .color(t.dim),
                     ),
             );
@@ -429,7 +453,7 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> El
         Some(BufferKind::Panel(p)) => {
             right = right.child(
                 text(format!("panel · {}", p.plugin_id))
-                    .font(TextStyle::new(11.0, 500.0))
+                    .font(strip.font(TextStyle::new(11.0, 500.0)))
                     .color(t.dim),
             );
         }
@@ -438,17 +462,18 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> El
     row()
         .key(format!("pane-header-{}", pane_id.0))
         .w_full()
-        .h(tab_h(compact))
+        .h(Bars::of(t, compact).tabs)
         .shrink_by(0.0)
         .center_y()
         .fill(t.chrome)
-        .border_sides(
+        .wear_bar(
+            &bar,
             if chrome.layout.tabs.is_bottom() {
                 [1.0, 0.0, 0.0, 0.0]
             } else {
                 [0.0, 0.0, 1.0, 0.0]
             },
-            t.hairline,
+            line,
         )
         .on_press(move |s: &mut UiState| s.host.command(UiCommand::FocusPane(pane_id)))
         .child(tabs)
@@ -481,15 +506,18 @@ fn breadcrumb(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         parts.push((chrome.active_symbol.clone(), Some("symbol")));
     }
     let last = parts.len() - 1;
+    let bar = t.look(Part::Breadcrumb, None);
+    let t = &*t.inside(bar.now());
     let mut r = row()
         .key(format!("crumb-{}", pane_id.0))
         .w_full()
-        .h(CRUMB_H)
+        .h(Bars::of(t, false).crumb)
         .shrink_by(0.0)
         .px(12.0)
         .gap(5.0)
         .center_y()
         .fill(t.bg)
+        .wear(&bar)
         .clip_x()
         .clip_fade_x_edges(0.0, 18.0);
     if focused
@@ -513,13 +541,69 @@ fn breadcrumb(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         }
         r = r.child(
             text(label)
-                .font(TextStyle::new(11.5, if i == last { 550.0 } else { 450.0 }))
+                .font(bar.font(TextStyle::new(11.5, if i == last { 550.0 } else { 450.0 })))
                 .color(if i == last { t.muted } else { t.dim })
                 .shrink_by(0.0)
                 .nowrap(),
         );
     }
     r
+}
+
+/// The style of a pane, with or without the keyboard.
+pub(crate) fn pane_style(t: &Theme, focused: bool) -> &PartStyle {
+    let state = if focused {
+        PartState::Focused
+    } else {
+        PartState::Inactive
+    };
+    t.part_in(Part::Pane, state)
+}
+
+/// The theme inside a pane, whose own background is the canvas there.
+fn pane_theme<'a>(t: &'a Theme, style: &PartStyle) -> Cow<'a, Theme> {
+    let mut own = Cow::Borrowed(t);
+    if let Some(color) = style.bg {
+        own.to_mut().bg = paint(color);
+    }
+    own
+}
+
+/// The border, corners and free space a style puts around `pane`.
+fn pane_frame(pane: El, style: &PartStyle, line: Color, canvas: Color) -> El {
+    let inset = pane_inset(style);
+    if inset == 0.0 && style.radius.is_none() {
+        return pane;
+    }
+    let gap = style.gap.map_or(0.0, f32::from);
+    let radius = style.radius.map_or(0.0, f32::from);
+    let border = inset - gap;
+    let frame = PartStyle {
+        gap: None,
+        ..*style
+    };
+    // The canvas shows in the gap, and the border lies around the content, not under it.
+    col()
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(gap)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .padding(border)
+                .fill(canvas)
+                .border(border, line)
+                .dress(&frame)
+                .child(
+                    pane.h(0.0)
+                        .grow(1.0)
+                        .clip_rounded((radius - border).max(0.0)),
+                ),
+        )
 }
 
 /// One pane: tab strip, breadcrumb, then its body (rows, a panel, or the graph) beside the
@@ -530,6 +614,9 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         return el();
     };
     let focused = pane_id == ws.active_pane_id();
+    let style = pane_style(t, focused);
+    let line = t.hairline_strong;
+    let t = &*pane_theme(t, style);
     let has_actions = s
         .host
         .panel_document(pane.buffer_id)
@@ -659,7 +746,7 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         .on_press(move |s: &mut UiState| s.host.command(UiCommand::FocusPane(pane_id)));
     // The graph draws its own richer header; a second generic one would repeat it.
     if graph {
-        return pane_el.child(body);
+        return pane_frame(pane_el.child(body), style, line, t.bg);
     }
     let chrome = s.host.chrome();
     // The layout places the tab strip above the text, below it, or nowhere; the breadcrumb
@@ -683,12 +770,11 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
     } else {
         row().w_full().grow(1.0).min_h(0.0).child(body.h_full())
     };
-    let pane_el = pane_el.child(content);
+    let mut pane_el = pane_el.child(content);
     if tabs.is_bottom() {
-        pane_el.child(tab_strip(s, t, pane_id, &chrome))
-    } else {
-        pane_el
+        pane_el = pane_el.child(tab_strip(s, t, pane_id, &chrome));
     }
+    pane_frame(pane_el, style, line, t.bg)
 }
 
 fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
@@ -846,6 +932,8 @@ fn ime_marker(s: &UiState, x: f32, y: f32, h: f32) -> El {
 
 fn render_row(s: &UiState, pane_id: PaneId, row_idx: usize) -> El {
     let t = s.theme();
+    let active = pane_id == s.host.workspace().active_pane_id();
+    let t = pane_theme(&t, pane_style(&t, active));
     let line_h = s.metrics().line_h;
     let Some(spec) = s.row_spec(pane_id, row_idx) else {
         return el().w_full().h(line_h);

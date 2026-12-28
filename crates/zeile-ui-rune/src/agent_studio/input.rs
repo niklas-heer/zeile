@@ -17,15 +17,18 @@ fn changed(s: &mut UiState) {
 }
 
 pub(super) fn control(t: &Theme, key: &str, label: &str, active: bool) -> El {
+    let look = t.look(Part::Button, None);
     text(label.to_owned())
         .key(key.to_owned())
         .role("button")
-        .font(TextStyle::new(12., 600.))
+        .font(look.font(TextStyle::new(12., 600.)))
         .color(if active { t.caret } else { t.muted })
         .px(7.)
         .py(4.)
         .radius(5.)
         .hover_fill(t.chrome)
+        .wear(&look)
+        .ink(&look)
         .cursor(rune::Cursor::Pointer)
 }
 
@@ -43,11 +46,13 @@ pub(super) fn field(t: &Theme, v: &AgentStudioView, ui: &StudioUi) -> El {
         model.1.focused = focused;
     }
     let editing = model.1.focused;
-    let input = rune::text_input(&model.1, TextStyle::new(14., 450.))
+    let look = t.look(Part::Input, editing.then_some(PartState::Focused));
+    let input = rune::text_input(&model.1, look.font(TextStyle::new(14., 450.)))
         .key("agent-composer-text")
         .w_full()
         .min_w(0.)
         .color(t.text)
+        .ink(&look)
         .no_focus_ring()
         .caret(t.caret, t.selection)
         .label("Message the agent")

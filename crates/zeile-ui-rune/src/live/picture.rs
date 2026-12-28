@@ -16,7 +16,7 @@ use zeile_protocol::{EditorLayout, PanelLayout, SidebarSide, UiDocument};
 
 use super::{LiveChangeView, LiveUi};
 use crate::host::{SidebarPanel, SurfaceItem, ViewPrefs};
-use crate::metrics::{FOLD_W, STATUS_H, strip_h};
+use crate::metrics::{Bars, FOLD_W};
 use crate::simple::SimpleHost;
 use crate::state::UiState;
 use crate::theme::{Theme, ThemePalette};
@@ -458,14 +458,14 @@ fn strip(s: &UiState, t: &Theme) -> Option<El> {
                 "Status line",
                 11.0,
                 18.0,
-                STATUS_H,
+                Bars::of(t, false).status,
             ))
             .children(bar(
                 SurfaceItem::TOOLBAR,
                 "Toolbar",
                 12.0,
                 26.0,
-                strip_h(false),
+                Bars::of(t, false).strip,
             ))
             .children(bar(SurfaceItem::TAB, "Tabs", 11.0, 20.0, 30.0))
             .children(bar(SurfaceItem::BREADCRUMB, "Breadcrumb", 11.0, 18.0, 24.0))

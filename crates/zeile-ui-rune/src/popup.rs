@@ -520,7 +520,7 @@ pub(crate) fn command_card(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
                 Some(12.0),
                 None,
                 Some(12.0),
-                Some(crate::metrics::STATUS_H + 10.0),
+                Some(crate::metrics::Bars::of(t, false).status + 10.0),
             )
             .child(row().w_full().justify_center().child(card)),
     )

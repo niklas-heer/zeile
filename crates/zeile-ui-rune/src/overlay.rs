@@ -15,7 +15,7 @@ use crate::host::{
     ThemeRow, UiCommand, UiOverlay,
 };
 use crate::icons;
-use crate::metrics::{PREVIEW_MIN_WINDOW_W, STATUS_H, THEME_SHEET_W};
+use crate::metrics::{Bars, PREVIEW_MIN_WINDOW_W, THEME_SHEET_W};
 use crate::motion;
 use crate::pane::caret_key;
 use crate::parts::{PartTag as _, part_of_key};
@@ -1855,7 +1855,12 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme, window: (f32, f32)) -> El {
     let anchor = motion::morph_in(
         row()
             .key("pending-anchor")
-            .pin(Some(16.0), None, Some(16.0), Some(STATUS_H + 10.0))
+            .pin(
+                Some(16.0),
+                None,
+                Some(16.0),
+                Some(Bars::of(t, false).status + 10.0),
+            )
             .justify_center()
             .child(sheet),
     );

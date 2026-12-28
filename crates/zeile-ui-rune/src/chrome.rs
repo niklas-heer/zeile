@@ -5,12 +5,14 @@
 use rune::tok::TextStyle;
 use rune::{Color, El, el, row, text};
 use zeile_core::{CommandId, KeyAction, KeyInput, KeyTrie, KeymapPreset, Workspace};
+use zeile_protocol::{Part, PartState};
 
 use crate::host::{ChromeInfo, UiCommand, UiOverlay};
 use crate::icons;
-use crate::metrics::strip_h;
+use crate::metrics::Bars;
 use crate::motion;
 use crate::state::UiState;
+use crate::style::Wear;
 use crate::theme::Theme;
 
 /// The strip.
@@ -20,6 +22,9 @@ use crate::theme::Theme;
 pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: f32) -> El {
     let tight = width < 600.0;
     let tiny = width < 460.0;
+    let bar = *t.part(Part::Toolbar);
+    let outside = t;
+    let t = &*t.inside(&bar);
     let ws = s.host.workspace();
     let compact = chrome.compact_chrome;
     let open = |name: &str| chrome.open_plugins.iter().any(|p| p == name);
@@ -224,7 +229,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
     row()
         .key("top-bar")
         .w_full()
-        .h(strip_h(compact))
+        .h(Bars::of(t, compact).strip)
         .shrink_by(0.0)
         .px(if tiny {
             6.0
@@ -243,13 +248,14 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: 
         .center_y()
         .fill(t.chrome)
         // The hairline faces the panes, whichever edge the layout docks the strip to.
-        .border_sides(
+        .wear_bar(
+            &bar,
             if chrome.layout.toolbar.is_bottom() {
                 [1.0, 0.0, 0.0, 0.0]
             } else {
                 [0.0, 0.0, 1.0, 0.0]
             },
-            t.hairline,
+            outside.hairline,
         )
         .child(left)
         .child(center)
@@ -275,6 +281,7 @@ fn brand_mark(t: &Theme, compact: bool) -> El {
 /// `zeile ▾`: opens the Projects picker.
 fn project_selector(t: &Theme, chrome: &ChromeInfo, open: bool, compact: bool) -> El {
     let name = crate::view::project_label(&chrome.project).unwrap_or("zeile");
+    let look = t.look_on(Part::Button, open).within(t.part(Part::Toolbar));
     let r = row()
         .key("project-selector")
         .h(if compact { 20.0 } else { 24.0 })
@@ -286,21 +293,21 @@ fn project_selector(t: &Theme, chrome: &ChromeInfo, open: bool, compact: bool) -
         .shrink()
         .fill(if open { t.raised } else { Color::TRANSPARENT })
         .hover_fill(t.raised)
+        .wear(&look)
         .label(format!("Project {name}"))
         .help("Switch project")
         .on_press(|s: &mut UiState| s.host.command(UiCommand::OpenProjects))
         .child(
             text(name.to_owned())
-                .font(TextStyle::new(if compact { 11.5 } else { 12.5 }, 600.0))
+                .font(look.font(TextStyle::new(if compact { 11.5 } else { 12.5 }, 600.0)))
                 .color(t.text)
+                .ink(&look)
                 .min_w(0.0)
                 .truncate(),
         );
-    motion::quick(r.child(icons::glyph(
-        "chevron-down",
-        if compact { 11.0 } else { 12.0 },
-        t.dim,
-    )))
+    motion::quick(
+        r.child(icons::glyph("chevron-down", if compact { 11.0 } else { 12.0 }, t.dim).ink(&look)),
+    )
 }
 
 /// `⎇ main`: the current branch; opens the Git Workbench.
@@ -314,6 +321,7 @@ fn branch_badge(
     if chrome.branch.is_empty() {
         return None;
     }
+    let look = t.look_on(Part::Button, open).within(t.part(Part::Toolbar));
     let mut b = row()
         .key("project-branch-button")
         .h(if compact { 20.0 } else { 24.0 })
@@ -325,6 +333,7 @@ fn branch_badge(
         .shrink()
         .fill(if open { t.raised } else { Color::TRANSPARENT })
         .hover_fill(t.raised)
+        .wear(&look)
         .label(format!("Git branch {}", chrome.branch))
         .help("Git Workbench");
     if let Some(k) = hint_keys(ws, CommandId::OpenGitWorkbench) {
@@ -335,16 +344,20 @@ fn branch_badge(
             s.host
                 .command(UiCommand::RunCommand(CommandId::OpenGitWorkbench));
         })
-        .child(icons::glyph(
-            "git-branch",
-            if compact { 11.0 } else { 12.0 },
-            if open { t.accent } else { t.muted },
-        ))
+        .child(
+            icons::glyph(
+                "git-branch",
+                if compact { 11.0 } else { 12.0 },
+                if open { t.accent } else { t.muted },
+            )
+            .ink(&look),
+        )
         .child(
             text(chrome.branch.clone())
                 .key("project-branch")
-                .font(TextStyle::new(if compact { 11.5 } else { 12.0 }, 500.0))
+                .font(look.font(TextStyle::new(if compact { 11.5 } else { 12.0 }, 500.0)))
                 .color(t.muted)
+                .ink(&look)
                 .min_w(0.0)
                 .truncate(),
         ),
@@ -354,6 +367,10 @@ fn branch_badge(
 /// The capsule that opens the command palette.
 fn palette_launcher(t: &Theme, ws: &Workspace, open: bool, compact: bool, icon: bool) -> El {
     let keys = hint_keys(ws, CommandId::OpenCommandPalette);
+    // It opens the palette, but people see the field they are about to type in.
+    let look = t
+        .look(Part::Input, open.then_some(PartState::Focused))
+        .within(t.part(Part::Toolbar));
     let mut r = row()
         .key("palette-launcher")
         .w(match (icon, compact) {
@@ -372,20 +389,18 @@ fn palette_launcher(t: &Theme, ws: &Workspace, open: bool, compact: bool, icon: 
         .fill(if open { t.float } else { t.raised })
         .border(1.0, if open { t.hairline_strong } else { t.hairline })
         .hover_border(t.hairline_strong)
+        .wear(&look)
         .label("Search files, commands, symbols")
         .on_press(|s: &mut UiState| s.host.command(UiCommand::OpenCommandPalette))
-        .child(icons::glyph(
-            "search",
-            if compact { 12.0 } else { 13.0 },
-            t.dim,
-        ));
+        .child(icons::glyph("search", if compact { 12.0 } else { 13.0 }, t.dim).ink(&look));
     if icon {
         return motion::quick(r.help("Search"));
     }
     r = r.child(
         text("Search files, commands, symbols…")
-            .font(TextStyle::new(if compact { 11.5 } else { 12.0 }, 450.0))
+            .font(look.font(TextStyle::new(if compact { 11.5 } else { 12.0 }, 450.0)))
             .color(t.dim)
+            .ink(&look)
             .grow(1.0)
             .min_w(0.0)
             .truncate(),
@@ -411,20 +426,23 @@ pub(crate) fn keycaps(t: &Theme, keys: &str, key: &str) -> El {
 
 /// Smaller keycaps for the 20pt compact palette launcher.
 fn compact_keycaps(t: &Theme, keys: &str, key: &str) -> El {
+    let look = t.look(Part::Key, None);
     let mut r = row().key(key.to_owned()).gap(2.0).center_y().shrink_by(0.0);
     for k in keys.split(' ').filter(|k| !k.is_empty()) {
         r = r.child(
             el().px(4.0)
-                .h(15.0)
+                .h(look.fit(15.0))
                 .min_w(15.0)
                 .radius(3.5)
                 .center()
                 .fill(t.float)
                 .border(1.0, t.hairline_strong)
+                .wear(&look)
                 .child(
                     text(k.to_owned())
-                        .font(TextStyle::new(9.5, 600.0).mono())
+                        .font(look.font(TextStyle::new(9.5, 600.0).mono()))
                         .color(t.muted)
+                        .ink(&look)
                         .nowrap(),
                 ),
         );
@@ -434,17 +452,20 @@ fn compact_keycaps(t: &Theme, keys: &str, key: &str) -> El {
 
 /// One keycap: mono label on the raised fill with a stronger hairline under it.
 pub(crate) fn keycap(t: &Theme, k: &str) -> El {
+    let look = t.look(Part::Key, None);
     el().px(5.0)
-        .h(17.0)
+        .h(look.fit(17.0))
         .min_w(17.0)
         .radius(4.0)
         .center()
         .fill(t.float)
         .border(1.0, t.hairline_strong)
+        .wear(&look)
         .child(
             text(k.to_owned())
-                .font(TextStyle::new(10.5, 600.0).mono())
+                .font(look.font(TextStyle::new(10.5, 600.0).mono()))
                 .color(t.muted)
+                .ink(&look)
                 .nowrap(),
         )
 }
@@ -475,6 +496,7 @@ fn icon_button(t: &Theme, ws: &Workspace, compact: bool, b: IconButton) -> El {
         dot,
     } = b;
     let size = if compact { 22.0 } else { 26.0 };
+    let look = t.look_on(Part::Button, active).square();
     let mut e = el()
         .key(key)
         .size(size, size)
@@ -483,6 +505,7 @@ fn icon_button(t: &Theme, ws: &Workspace, compact: bool, b: IconButton) -> El {
         .fill(if active { t.raised } else { Color::TRANSPARENT })
         .hover_fill(t.raised)
         .press_scale(0.94)
+        .wear(&look)
         .label(label)
         .help(help);
     if let Some(command) = command
@@ -492,11 +515,14 @@ fn icon_button(t: &Theme, ws: &Workspace, compact: bool, b: IconButton) -> El {
     }
     e = e
         .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-        .child(icons::glyph(
-            icon,
-            if compact { 13.5 } else { 15.0 },
-            if active { t.text } else { t.muted },
-        ));
+        .child(
+            icons::glyph(
+                icon,
+                if compact { 13.5 } else { 15.0 },
+                if active { t.text } else { t.muted },
+            )
+            .ink(&look),
+        );
     if let Some(c) = dot {
         let (dx, dy, ds) = if compact {
             (14.0, 3.0, 5.0)

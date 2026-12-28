@@ -6,7 +6,7 @@ use zeile_protocol::{Part, PopupData, PopupItem, UiToast};
 
 use crate::host::UiCommand;
 use crate::icons;
-use crate::metrics::STATUS_H;
+use crate::metrics::Bars;
 use crate::motion;
 use crate::popup::{Ink, Popup, document, drawn};
 use crate::state::UiState;
@@ -37,7 +37,7 @@ pub(crate) fn toast_stack(s: &UiState, t: &Theme, lift: f32, last: Option<El>) -
                 None,
                 None,
                 Some(16.0),
-                Some((STATUS_H + 14.0).max(lift + 10.0)),
+                Some((Bars::of(t, false).status + 14.0).max(lift + 10.0)),
             )
             .child(stack),
     )
