@@ -1,0 +1,419 @@
+//! Headless tests for the Style view of inspect mode: what a click finds, which layer wins,
+//! previews that become one change or none, and the buttons.
+
+use std::sync::Arc;
+
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use zeile_core::Workspace;
+use zeile_display::{BufferDecorations, DisplayFace};
+use zeile_protocol::{Prop, StyleRule, StyleSheet};
+use zeile_ui_rune::{
+    CapabilityPrompt, EditorHost, LaunchSpec, LiveCmd, LiveUi, SimpleHost, StyleEdit, StyleLayer,
+    StyleOwner, UiCommand, UiState,
+};
+
+const RUST: &str = "fn main() {\n    let answer = 42;\n    println!(\"{answer}\");\n}\n";
+
+fn rule(part: &str, state: &str, props: &[(Prop, &str)]) -> StyleRule {
+    let mut rule = StyleRule {
+        part: part.into(),
+        state: state.into(),
+        ..StyleRule::default()
+    };
+    for (prop, value) in props {
+        rule.set(*prop, Some(value)).unwrap();
+    }
+    rule
+}
+
+fn layer(owner: StyleOwner, rules: Vec<StyleRule>) -> StyleLayer {
+    StyleLayer {
+        owner,
+        sheet: Arc::new(StyleSheet {
+            rules,
+            ..StyleSheet::default()
+        }),
+    }
+}
+
+/// A window whose status line is restyled by the config and a plugin, in the Style view.
+fn styling() -> Runtime<UiState> {
+    let ws = Workspace::with_text(RUST);
+    let buffer = ws.active_buffer_id();
+    let mut host = SimpleHost::new(ws);
+    host.set_decorations(
+        buffer,
+        BufferDecorations {
+            syntax_runs_by_line: [(1, vec![(4, 7, DisplayFace::Keyword)])].into(),
+            ..BufferDecorations::default()
+        },
+    );
+    host.set_style(vec![
+        layer(
+            StyleOwner::Config,
+            vec![rule(
+                "status",
+                "",
+                &[(Prop::Height, "24"), (Prop::Bg, "#203040")],
+            )],
+        ),
+        layer(
+            StyleOwner::Plugin("neon".into()),
+            vec![rule("status", "", &[(Prop::Height, "30")])],
+        ),
+    ]);
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime((1280.0, 800.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+    chord(&mut rt);
+    press(&mut rt, Key::Text("s".into()));
+    rt
+}
+
+fn settle(rt: &mut Runtime<UiState>) {
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn host(rt: &Runtime<UiState>) -> &SimpleHost {
+    rt.state.host_as::<SimpleHost>().expect("simple host")
+}
+
+fn host_mut(rt: &mut Runtime<UiState>) -> &mut SimpleHost {
+    rt.state.host_as_mut::<SimpleHost>().expect("simple host")
+}
+
+fn text_of(rt: &Runtime<UiState>) -> String {
+    let document = host(rt).workspace().active_document();
+    document.map(|d| d.text().to_string()).unwrap_or_default()
+}
+
+fn press(rt: &mut Runtime<UiState>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Mods::default(),
+    });
+    settle(rt);
+}
+
+/// `Ctrl+Shift+I`.
+fn chord(rt: &mut Runtime<UiState>) {
+    rt.key(KeyEvent {
+        key: Key::Text("I".into()),
+        mods: Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    settle(rt);
+}
+
+fn at(rt: &Runtime<UiState>, key: &str) -> (f32, f32) {
+    rt.find(key).unwrap_or_else(|| panic!("{key} is laid out"))
+}
+
+fn click(rt: &mut Runtime<UiState>, (x, y): (f32, f32)) {
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+/// Points at the empty middle of the status line.
+fn choose_status(rt: &mut Runtime<UiState>) {
+    let [x, y, w, h] = rect(rt, "status-bar");
+    click(rt, (x + w * 0.45, y + h / 2.0));
+    assert_eq!(words(rt, "inspect-style-part"), "status");
+}
+
+fn element(rt: &Runtime<UiState>, key: &str) -> Option<([f32; 4], Option<String>)> {
+    let mut all = rt.elements().into_iter();
+    all.find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .map(|e| (e.rect, e.text))
+}
+
+fn rect(rt: &Runtime<UiState>, key: &str) -> [f32; 4] {
+    element(rt, key)
+        .unwrap_or_else(|| panic!("{key} is laid out"))
+        .0
+}
+
+fn words(rt: &Runtime<UiState>, key: &str) -> String {
+    element(rt, key)
+        .and_then(|(_, text)| text)
+        .unwrap_or_default()
+}
+
+fn shown(rt: &Runtime<UiState>, key: &str) -> bool {
+    element(rt, key).is_some()
+}
+
+fn edits(rt: &Runtime<UiState>) -> Vec<StyleEdit> {
+    let commands = host(rt).commands().iter();
+    commands
+        .filter_map(|c| match c {
+            UiCommand::Live(LiveCmd::Style(edit)) => Some((**edit).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn sets(rt: &Runtime<UiState>) -> Vec<StyleRule> {
+    edits(rt)
+        .into_iter()
+        .filter_map(|edit| match edit {
+            StyleEdit::Set(rule) => Some(rule),
+            StyleEdit::Preview(_) => None,
+        })
+        .collect()
+}
+
+/// Holds the height of the status line and moves it `dx` points to the right.
+fn drag_height(rt: &mut Runtime<UiState>, dx: f32) -> (f32, f32) {
+    let (x, y) = at(rt, "inspect-style-number-height");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    for i in 1..=4_u8 {
+        rt.pointer_move(x + dx * f32::from(i) / 4.0, y);
+        rt.frame(1.0 / 60.0);
+    }
+    (x + dx, y)
+}
+
+#[test]
+fn a_click_shows_the_part_and_who_decided_its_look() {
+    let mut rt = styling();
+    let before = text_of(&rt);
+    choose_status(&mut rt);
+    assert!(shown(&rt, "inspect-shield"), "a choice stays in the mode");
+    assert!(
+        !host(&rt)
+            .commands()
+            .iter()
+            .any(|c| matches!(c, UiCommand::InspectElement { .. }))
+    );
+    assert_eq!(words(&rt, "inspect-style-from-height"), "plugin neon");
+    assert_eq!(words(&rt, "inspect-style-over-height-0"), "24  config.mr");
+    assert_eq!(words(&rt, "inspect-style-from-bg"), "config.mr");
+    assert!(!shown(&rt, "inspect-style-from-gap"), "nobody set it");
+    // The card leaves the part free.
+    let (card, status) = (rect(&rt, "inspect-style-card"), rect(&rt, "status-bar"));
+    assert!(card[1] + card[3] <= status[1]);
+
+    // Another part, with the states it has.
+    let pill = at(&rt, "mode-pill");
+    click(&mut rt, pill);
+    assert_eq!(words(&rt, "inspect-style-part"), "status.mode");
+    assert!(shown(&rt, "inspect-style-state-insert"));
+    // And from there up to what is around it.
+    let up = at(&rt, "inspect-style-at-1");
+    click(&mut rt, up);
+    assert_eq!(words(&rt, "inspect-style-part"), "status");
+    assert_eq!(text_of(&rt), before);
+}
+
+#[test]
+fn a_letter_in_the_text_is_its_syntax_and_the_line_is_around_it() {
+    let mut rt = styling();
+    let [x, y, _, h] = rect(&rt, "row-txt-1-1");
+    let advance = rect(&rt, "row-txt-1-1")[2] / 20.0;
+    // The `e` of `let`, after four spaces.
+    click(&mut rt, (x + advance * 5.5, y + h / 2.0));
+    assert_eq!(words(&rt, "inspect-style-part"), "syntax.keyword");
+    let up = at(&rt, "inspect-style-at-1");
+    click(&mut rt, up);
+    assert_eq!(words(&rt, "inspect-style-part"), "editor.text");
+    let up = at(&rt, "inspect-style-at-2");
+    click(&mut rt, up);
+    assert_eq!(words(&rt, "inspect-style-part"), "editor");
+
+    // The caret lies in the text and is found first, in the state of the mode.
+    let [x, y, w, h] = rect(&rt, "caret-1");
+    click(&mut rt, (x + w / 2.0, y + h / 2.0));
+    assert_eq!(words(&rt, "inspect-style-part"), "editor.caret");
+    press(&mut rt, Key::Escape);
+    press(&mut rt, Key::Escape);
+    assert!(!shown(&rt, "inspect-shield"));
+}
+
+#[test]
+fn a_drag_previews_and_commits_once() {
+    let mut rt = styling();
+    choose_status(&mut rt);
+    let (x, y) = drag_height(&mut rt, 40.0);
+    let tried = edits(&rt);
+    assert!(tried.len() > 1 && sets(&rt).is_empty(), "{tried:?}");
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    let set = sets(&rt);
+    assert_eq!(set.len(), 1, "{set:?}");
+    assert!(set[0].height > 30, "{set:?}");
+    assert_eq!(
+        set[0],
+        rule("status", "", &[(Prop::Height, &set[0].height.to_string())])
+    );
+    assert_eq!(words(&rt, "inspect-style-from-height"), "you");
+    assert_eq!(words(&rt, "inspect-style-over-height-0"), "30  plugin neon");
+
+    // A press that goes nowhere is no change, and one step is one.
+    let number = at(&rt, "inspect-style-number-height");
+    click(&mut rt, number);
+    assert_eq!(sets(&rt).len(), 1);
+    let more = at(&rt, "inspect-style-more-height");
+    click(&mut rt, more);
+    assert_eq!(sets(&rt)[1].height, set[0].height + 1);
+    let clear = at(&rt, "inspect-style-clear-height");
+    click(&mut rt, clear);
+    assert!(sets(&rt)[2].is_empty());
+    assert_eq!(words(&rt, "inspect-style-from-height"), "plugin neon");
+}
+
+#[test]
+fn escape_takes_a_drag_back_then_closes_the_card_then_leaves() {
+    let mut rt = styling();
+    choose_status(&mut rt);
+    let (x, y) = drag_height(&mut rt, 40.0);
+    assert_eq!(words(&rt, "inspect-style-from-height"), "you");
+    press(&mut rt, Key::Escape);
+    assert_eq!(edits(&rt).last(), Some(&StyleEdit::Preview(None)));
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert!(sets(&rt).is_empty());
+    assert_eq!(words(&rt, "inspect-style-from-height"), "plugin neon");
+    press(&mut rt, Key::Escape);
+    assert!(!shown(&rt, "inspect-style-card") && shown(&rt, "inspect-shield"));
+    press(&mut rt, Key::Escape);
+    assert!(!shown(&rt, "inspect-shield"));
+}
+
+#[test]
+fn a_colour_is_typed_picked_and_faded() {
+    let mut rt = styling();
+    choose_status(&mut rt);
+    let color = at(&rt, "inspect-style-color-fg");
+    click(&mut rt, color);
+    let field = at(&rt, "inspect-style-field");
+    click(&mut rt, field);
+    for c in "$accent".chars() {
+        press(&mut rt, Key::Text(c.to_string()));
+    }
+    assert!(sets(&rt).is_empty());
+    let tried = Some(StyleEdit::Preview(Some(rule(
+        "status",
+        "",
+        &[(Prop::Fg, "$accent")],
+    ))));
+    assert_eq!(edits(&rt).last(), tried.as_ref());
+    // Half a name is no colour, so the preview goes.
+    press(&mut rt, Key::Backspace);
+    assert_eq!(edits(&rt).last(), Some(&StyleEdit::Preview(None)));
+    press(&mut rt, Key::Text("t".into()));
+    press(&mut rt, Key::Enter);
+    assert_eq!(sets(&rt), [rule("status", "", &[(Prop::Fg, "$accent")])]);
+    assert_eq!(text_of(&rt), RUST, "nothing was typed into the file");
+
+    let token = at(&rt, "inspect-style-token-error");
+    click(&mut rt, token);
+    assert_eq!(sets(&rt)[1].fg, "$error");
+    let [x, y, w, h] = rect(&rt, "inspect-style-tone-opacity");
+    click(&mut rt, (x + w * 0.5, y + h / 2.0));
+    assert_eq!(sets(&rt)[2].fg, "$error/50");
+    let [x, y, w, h] = rect(&rt, "inspect-style-tone-lightness");
+    click(&mut rt, (x + w * 0.5, y + h / 2.0));
+    assert!(sets(&rt)[3].fg.starts_with('#'), "{:?}", sets(&rt)[3]);
+    assert_eq!(sets(&rt).len(), 4);
+}
+
+#[test]
+fn keep_reset_and_copy_do_what_they_say() {
+    let mut rt = styling();
+    choose_status(&mut rt);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    let copy = at(&rt, "inspect-style-copy");
+    click(&mut rt, copy);
+    assert_eq!(
+        clipboard.text().unwrap().as_str(),
+        r##"editor.StyleRule(part: "status", bg: "#203040", height: 30)"##
+    );
+    // Nothing is live yet, so there is nothing to keep or to reset.
+    for key in ["inspect-style-keep", "inspect-style-reset"] {
+        let before = host(&rt).commands().len();
+        let button = at(&rt, key);
+        click(&mut rt, button);
+        assert_eq!(host(&rt).commands().len(), before, "{key}");
+    }
+    let more = at(&rt, "inspect-style-more-height");
+    click(&mut rt, more);
+    let keep = at(&rt, "inspect-style-keep");
+    click(&mut rt, keep);
+    let module = Some(String::new());
+    assert_eq!(
+        host(&rt).commands().last(),
+        Some(&UiCommand::Live(LiveCmd::Keep { module }))
+    );
+    let reset = at(&rt, "inspect-style-reset");
+    click(&mut rt, reset);
+    assert_eq!(sets(&rt).last(), Some(&rule("status", "", &[])));
+}
+
+#[test]
+fn a_pause_locks_the_values_and_a_prompt_takes_the_preview_down() {
+    let mut rt = styling();
+    host_mut(&mut rt).set_live(Some(LiveUi {
+        paused: true,
+        ..LiveUi::default()
+    }));
+    choose_status(&mut rt);
+    assert!(shown(&rt, "inspect-style-paused"));
+    drag_height(&mut rt, 40.0);
+    rt.pointer_up(0.0, 0.0);
+    settle(&mut rt);
+    assert!(edits(&rt).is_empty());
+    let resume = at(&rt, "inspect-style-resume");
+    click(&mut rt, resume);
+    assert!(!shown(&rt, "inspect-style-paused"));
+
+    drag_height(&mut rt, 40.0);
+    assert!(matches!(
+        edits(&rt).last(),
+        Some(StyleEdit::Preview(Some(_)))
+    ));
+    host_mut(&mut rt).set_capability_prompt(Some(CapabilityPrompt::default()));
+    settle(&mut rt);
+    assert!(!shown(&rt, "inspect-shield"));
+    assert_eq!(edits(&rt).last(), Some(&StyleEdit::Preview(None)));
+    assert!(sets(&rt).is_empty());
+}
+
+#[test]
+fn the_keyboard_reaches_every_part_of_it() {
+    let mut rt = styling();
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    assert_eq!(words(&rt, "inspect-style-part"), "toolbar");
+    // Into the card, and through its controls to the first number.
+    for _ in 0..40 {
+        press(&mut rt, Key::Tab);
+        let focused = rt.elements().into_iter().find(|e| e.focused);
+        let key = focused.and_then(|e| e.key).unwrap_or_default();
+        if key.starts_with("inspect-style-number-") {
+            break;
+        }
+    }
+    press(&mut rt, Key::Right);
+    assert_eq!(sets(&rt).len(), 1);
+    assert_eq!(sets(&rt)[0].part, "toolbar");
+    press(&mut rt, Key::Escape);
+    assert!(!shown(&rt, "inspect-style-card"));
+    press(&mut rt, Key::Text("s".into()));
+    let git = at(&rt, "btn-git");
+    click(&mut rt, git);
+    assert!(
+        matches!(host(&rt).commands().last(), Some(UiCommand::InspectElement { target, .. }) if target == "toolbar")
+    );
+}

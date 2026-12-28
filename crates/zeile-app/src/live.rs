@@ -1765,7 +1765,7 @@ impl Controller {
             LiveCmd::Undo { to } => self.undo_live_changes(to),
             LiveCmd::Pause => self.pause_live(),
             LiveCmd::Resume => self.resume_live(),
-            LiveCmd::Style(edit) => self.edit_style(edit),
+            LiveCmd::Style(edit) => self.edit_style(*edit),
             LiveCmd::Review { module } => self.review_permission(&module),
             LiveCmd::EnterPrompt => self.enter_prompt(),
             LiveCmd::PutAside => self.put_prompt_aside(),

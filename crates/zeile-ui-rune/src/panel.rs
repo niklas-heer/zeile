@@ -22,6 +22,7 @@ use zeile_protocol::{Action, Face, MAX_UI_DEPTH, MAX_UI_NODES, NodeKind, UiDocum
 
 use crate::host::UiCommand;
 use crate::icons;
+use crate::parts::PartTag as _;
 use crate::state::UiState;
 use crate::theme::Theme;
 
@@ -414,6 +415,7 @@ fn mark_node<S: 'static>(
             plugin: crate::inspect::scope_owner(plugin).to_owned(),
             node: id,
         });
+        let built = built.part_tag(crate::parts::node_part(node.kind), None);
         inspectable(built, plugin, node, bindings)
     } else {
         built

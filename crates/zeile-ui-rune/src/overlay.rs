@@ -17,6 +17,7 @@ use crate::icons;
 use crate::metrics::{PREVIEW_MIN_WINDOW_W, STATUS_H, THEME_SHEET_W};
 use crate::motion;
 use crate::pane::caret_key;
+use crate::parts::{PartTag as _, part_of_key};
 use crate::state::UiState;
 use crate::theme::{Theme, ThemePalette, lin};
 
@@ -126,6 +127,10 @@ fn query_line(
 fn list_row(t: &Theme, key: String, selected: bool, index: usize) -> El {
     motion::quick(
         row()
+            .part_tag(
+                part_of_key(&key),
+                selected.then_some(zeile_protocol::PartState::Selected),
+            )
             .key(key)
             .w_full()
             .h(30.0)

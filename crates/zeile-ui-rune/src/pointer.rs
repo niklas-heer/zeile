@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use rune::{Drag, DragAutoScroll, Phase, TextHit, Tx};
 use zeile_core::{BufferKind, ByteOffset, Mode, PaneId};
+use zeile_display::DisplayFace;
 
 use crate::host::UiCommand;
 use crate::pane::{metrics_offset, row_of_key, scroll_key, source_offset, text_key};
@@ -178,6 +179,24 @@ fn locate(
             None => s.host.command(UiCommand::FocusPane(pane)),
         },
     );
+}
+
+/// The face of the letter at `hit`, `None` beside the text.
+pub(crate) fn face_at(s: &UiState, pane: PaneId, hit: &TextHit) -> Option<DisplayFace> {
+    let row = hit
+        .path()
+        .split('/')
+        .find_map(|part| row_of_key(pane, part))?;
+    if hit.key() != Some(text_key(pane, row).as_str()) {
+        return None;
+    }
+    let spec = &s.hit_row(pane, row)?.spec;
+    let at = offset_of(s, pane, hit, 0.0)?
+        .0
+        .checked_sub(spec.source_byte_start)?;
+    let mut runs = spec.runs.iter();
+    let run = runs.find(|run| (run.start..run.end).contains(&at));
+    Some(run.map_or(DisplayFace::Plain, |run| run.face))
 }
 
 fn offset_of(s: &UiState, pane: PaneId, hit: &TextHit, x: f32) -> Option<ByteOffset> {

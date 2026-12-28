@@ -18,12 +18,35 @@ While the mode is on, a hint at the bottom of the window says how to use it, and
 | `Tab`, `Down`, `Right` | Highlights the next region of the window. |
 | `Shift+Tab`, `Up`, `Left` | Highlights the previous region. |
 | `Enter` or `Space` | Sends `InspectElement` for the highlighted element and leaves inspect mode. |
+| `S` | Switches to the [Style view](#change-how-a-part-looks) and back. |
 | `Escape`, secondary click, or the toggle | Leaves inspect mode without sending anything. |
 | Scroll wheel | Still scrolls the pane, list, or panel under the pointer. |
 
 A click in inspect mode never reaches the element underneath. Clicking the Git button inspects it but does not open the Git Workbench, and clicking a plugin button does not run its action. Plain keys stay with inspect mode too, so typing cannot edit the buffer. `Ctrl` and `Cmd` chords other than the toggle still reach the editor.
 
 Keyboard stepping moves between whole regions: an open picker, the toolbar, each pane's tabs, breadcrumb, and text, the sidebar panels, and the status line. Use the pointer to reach a single button or plugin node.
+
+## Change how a part looks
+
+Press `S` in inspect mode, or click **Style** in the hint at the bottom. Now a click opens a card for the part under the pointer: the status line, a tab, the caret, a keyword in the text.
+
+The card lists everything you can change about that part. Under each value stands where it comes from: the theme, `config.mr`, a plugin, a live session, or you. Values that it covers are crossed out. "Built in" means that nobody changed it.
+
+- Click one of the names at the top to go from a part to the one around it, for example from the mode name to the whole status line.
+- Choose a state, such as `insert` or `selected`, to change the part only in that state. `always` is for all states.
+- Drag a number sideways, or use the `-` and `+` buttons. With the keyboard, `Tab` goes into the card and the arrow keys change the number.
+- Click a colour to type one (`#ff8800`, `$accent`, `$accent/40`), to take one from the theme, or to mix one with the sliders for hue, saturation, lightness and opacity.
+- The `x` beside a value takes back what you set.
+
+You see each change at once. While you drag or type it is a preview, and `Escape` takes it back. When you let go or press `Enter`, it becomes one change that `:live undo` can undo. `Escape` again closes the card, and once more leaves inspect mode.
+
+| Button | What it does |
+| --- | --- |
+| **Keep** | Writes your changes, and those of live sessions, to `config.mr`. If you write that file by hand, Zeile shows the lines to add instead. |
+| **Reset** | Takes back everything you changed for this part in this state. |
+| **Copy as Morrow** | Copies the values in the card as a rule for `config.mr` or a plugin. |
+
+Your changes lie over those of every plugin and live session. They last until you quit Zeile or choose **End**, unless you keep them. While live changes are paused, the card only shows values.
 
 ## Trusted prompts
 

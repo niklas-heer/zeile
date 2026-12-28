@@ -26,7 +26,7 @@ fn restyle(tokens: &[(&str, &str)], rules: &[StyleRule]) -> LiveRequest {
 }
 
 fn edit(edit: StyleEdit) -> LiveCmd {
-    LiveCmd::Style(edit)
+    LiveCmd::Style(Box::new(edit))
 }
 
 fn keep_look() -> LiveCmd {

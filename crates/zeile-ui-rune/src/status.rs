@@ -12,6 +12,7 @@ use crate::host::{ChromeInfo, UiCommand};
 use crate::icons;
 use crate::metrics::STATUS_H;
 use crate::motion;
+use crate::parts::PartTag as _;
 use crate::state::UiState;
 use crate::theme::Theme;
 
@@ -116,6 +117,10 @@ pub(crate) fn mode_pill(t: &Theme, mode: Mode, terminal: bool, preset: KeymapPre
     };
     motion::quick(
         el().key("mode-pill")
+            .part_tag(
+                zeile_protocol::Part::StatusMode,
+                crate::parts::mode_state(mode),
+            )
             .h(17.0)
             .px(7.0)
             .radius(4.0)

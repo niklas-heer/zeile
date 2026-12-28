@@ -7,7 +7,7 @@ use rune::tok::TextStyle;
 use rune::{Color, Drag, El, GrowthSpec, ScrollPos, ScrollSpec, Tx, col, el, row, text};
 use zeile_core::{BufferKind, ByteOffset, LanguageId, LineIdx, Mode, PaneId, ProjectionKind};
 use zeile_display::{COMPACT_BLANK_SCALE, IslandKind, RowKind, RowSpec, floor_char_boundary};
-use zeile_protocol::PanelLayout;
+use zeile_protocol::{PanelLayout, Part, PartState};
 
 use crate::compose::{CaretStyle, ComposedMap, ComposedText, compose_row};
 use crate::graph::{GRAPH_PLUGIN, graph_pane};
@@ -19,6 +19,7 @@ use crate::metrics::{
 };
 use crate::motion;
 use crate::panel::{render_canvas_with_inputs, render_document_with_inputs, render_source_block};
+use crate::parts::PartTag as _;
 use crate::pointer;
 use crate::ruler::{follow_scroll, overview_ruler};
 use crate::state::UiState;
@@ -197,6 +198,7 @@ fn tab(
     };
     let mut e = row()
         .key(format!("tab-{}-{}", pane_id.0, buffer.0))
+        .part_tag(Part::Tab, tab.active.then_some(PartState::Selected))
         .h(tab_h(compact))
         .pl(if compact { 8.0 } else { 11.0 })
         .pr(if compact { 4.0 } else { 6.0 })
@@ -909,6 +911,7 @@ fn caret_layer(
     let key = caret_key(pane);
     let mut e = el()
         .key(key.clone())
+        .part_tag(Part::Caret, caret_state(shape, focused))
         .absolute(x, y)
         .size(w, h)
         .radius(if shape == CaretShape::Block { 2.5 } else { 1.0 })
@@ -917,6 +920,15 @@ fn caret_layer(
         e = e.shadow(0.0, 10.0, t.caret.alpha(if t.dark { 0.45 } else { 0.3 }));
     }
     motion::caret(e, &key, glide)
+}
+
+/// The state a caret of this shape is drawn in, for the style inspector.
+const fn caret_state(shape: CaretShape, focused: bool) -> Option<PartState> {
+    match shape {
+        _ if !focused => Some(PartState::Inactive),
+        CaretShape::Bar => Some(PartState::Insert),
+        _ => Some(PartState::Normal),
+    }
 }
 
 /// Width, height, and top of the caret in a code row: a block one column wide, a 2pt bar,
@@ -944,6 +956,7 @@ fn indent_guides(
         .map(|l| {
             let active = spec.active_indent_level == Some(l);
             el().absolute((f32::from(l) * step - sx).round() + 0.5, 0.0)
+                .part_tag(Part::IndentGuide, active.then_some(PartState::Selected))
                 .w(1.0)
                 .h(m.line_h)
                 .fill(if active { t.guide_active } else { t.guide })
@@ -1036,6 +1049,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
         }
     }
     let mut r = row().w_full().h(m.line_h).center_y().fill(bg).clip_x();
+    r = r.part_tag(spec.is_active.then_some(Part::CurrentLine), None);
     // Plugin gutter marks and inline chips show on the active source pane only.
     let plugin_lines = crate::surface::shows_line_items(s, pane_id);
     if s.zen.get() {
@@ -1162,6 +1176,7 @@ fn gutter(
         el().size(FOLD_W, line_h)
     };
     row()
+        .part_tag(Part::Gutter, spec.is_active.then_some(PartState::Selected))
         .h(line_h)
         .shrink_by(0.0)
         .center_y()

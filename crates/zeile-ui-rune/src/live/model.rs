@@ -265,7 +265,7 @@ pub enum LiveCmd {
     Pause,
     Resume,
     /// The person restyles a part themselves. Also works where live sessions are not on offer.
-    Style(StyleEdit),
+    Style(Box<StyleEdit>),
     /// Show the question about this module now.
     Review {
         module: String,

@@ -353,6 +353,10 @@ fn point(s: &mut UiState, tx: &mut Tx) {
     }
 }
 
+pub(super) fn pointing(s: &UiState) -> bool {
+    s.live.ask.pointing
+}
+
 /// Inspect mode chose an element. `true` when the Ask field takes it.
 pub(super) fn pointed_at(s: &mut UiState, target: &str, node: &str) -> bool {
     let ask = &mut s.live.ask;

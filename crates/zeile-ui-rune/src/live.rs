@@ -340,6 +340,11 @@ pub(crate) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Whether inspect mode was started to say what a wish is about.
+pub(crate) fn pointing(s: &UiState) -> bool {
+    ask::pointing(s)
+}
+
 /// Inspect mode is about to report an element. `true` when the Ask field wanted it instead.
 pub(crate) fn pointed_at(s: &mut UiState, target: &str, node: &str) -> bool {
     ask::pointed_at(s, target, node)

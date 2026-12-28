@@ -25,6 +25,7 @@ mod option_key;
 mod overlay;
 mod pane;
 mod panel;
+mod parts;
 mod pointer;
 mod reader;
 mod ruler;
@@ -328,6 +329,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     changed |= shortcuts::poll(s, tx);
     changed |= pointer::tick(s, now, tx);
     changed |= live::poll(s, now, tx);
+    changed |= inspect::poll(s);
     if s.host.agent_studio().is_some_and(|v| {
         v.working()
             && v.thread
@@ -478,8 +480,8 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if shortcuts::key(s, keys[0], tx) {
         return true;
     }
-    if inspect::on_keys(s, &keys) {
-        return true;
+    if let Some(used) = inspect::on_keys(s, &keys, tx) {
+        return used;
     }
     if s.surface_menu.is_some() {
         if ev.key == rune::Key::Escape {
@@ -852,9 +854,9 @@ fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    // Text typed while inspecting goes nowhere.
-    if s.inspect.active() && matches!(ev, Ime::Commit(_)) {
-        return true;
+    // Text typed while inspecting goes nowhere but into the field of the style card.
+    if s.inspect.active() && (tx.text_focused() || matches!(ev, Ime::Commit(_))) {
+        return !tx.text_focused();
     }
     // The full canvases own text input too: committed text goes to their open field and
     // never into the buffer underneath; preedit stays with the input method.
