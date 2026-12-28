@@ -261,6 +261,41 @@ fn the_palette_and_the_file_picker_fit_the_narrowest_window() {
     }
 }
 
+/// What a setting is about and its control never cover each other, and both can be used.
+#[test]
+fn settings_and_their_controls_keep_apart() {
+    let mut host = host();
+    host.set_settings_view(Some(SettingsView::default()));
+    let mut rt = runtime(host, SMALLEST);
+    let controls = [
+        ("theme", "setting-theme-browse"),
+        ("zen_width", "setting-stepper-zen_width"),
+        ("font_family", "setting-fontpicker-font_family"),
+        ("keymap", "setting-choice-keymap"),
+    ];
+    for width in [420.0, 520.0, 599.0, 600.0, 700.0, 799.0, 800.0, 1200.0] {
+        // Tall enough for every setting, so nothing is scrolled away.
+        let size = (width, 6000.0);
+        resize(&mut rt, size);
+        let all = rt.elements();
+        for (id, control) in controls {
+            let about = zeile_protocol::SETTINGS_CATALOG.iter().find(|d| d.id == id);
+            let about = text(&all, about.unwrap().description);
+            let control = el(&all, control);
+            assert_apart(&[about.clone(), control.clone()], size);
+            let card = el(&all, &format!("setting-{id}"));
+            for part in [&about, &control] {
+                assert!(
+                    part.rect[0] + part.rect[2] <= card.rect[0] + card.rect[2] + 0.6,
+                    "{id} leaves its card at {size:?}: {:?}",
+                    part.rect
+                );
+            }
+            assert!(about.rect[2] >= 100.0, "{id} at {size:?}: {:?}", about.rect);
+        }
+    }
+}
+
 #[test]
 fn the_header_of_settings_never_overlaps_itself() {
     let mut host = host();

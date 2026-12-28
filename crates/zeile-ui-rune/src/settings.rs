@@ -28,8 +28,13 @@ use crate::theme::Theme;
 pub(crate) const TOP_H: f32 = 48.0;
 /// Width of the category rail.
 pub(crate) const RAIL_W: f32 = 186.0;
+const ICON_RAIL_W: f32 = 53.0;
 /// The studio canvas never runs wider than this.
 const CANVAS_MAX_W: f32 = 780.0;
+/// In a narrower window a wide control lies below what it is about and not beside it.
+const STACKED_WINDOW_W: f32 = 800.0;
+/// In a narrower window the rail only shows icons.
+const ICON_RAIL_WINDOW_W: f32 = 600.0;
 /// Width of the live `config.mr` column beside the canvas.
 const SOURCE_COL_W: f32 = 340.0;
 /// Windows at least this wide show the live `config.mr` beside the canvas.
@@ -374,8 +379,8 @@ pub(crate) fn settings_studio(s: &UiState, t: &Theme, v: &SettingsView, window_w
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(rail(t, v))
-        .child(canvas(s, t, v, split));
+        .child(rail(t, v, window_w < ICON_RAIL_WINDOW_W))
+        .child(canvas(s, t, v, split, window_w < STACKED_WINDOW_W));
     if split {
         body = body.child(source_column(t, v));
     }
@@ -702,11 +707,12 @@ fn bar_button(
 
 // ----- Rail --------------------------------------------------------------------------------
 
-fn rail(t: &Theme, v: &SettingsView) -> El {
+fn rail(t: &Theme, v: &SettingsView, icons: bool) -> El {
+    let width = if icons { ICON_RAIL_W } else { RAIL_W };
     let mut r = col()
         .key("settings-rail")
-        .w(RAIL_W)
-        .min_w(RAIL_W)
+        .w(width)
+        .min_w(width)
         .h_full()
         .shrink_by(0.0)
         .px(10.0)
@@ -718,7 +724,10 @@ fn rail(t: &Theme, v: &SettingsView) -> El {
         if tab == SettingsCategoryTab::MorrowSource {
             r = r.child(el().w_full().h(1.0).my(8.0).fill(t.hairline));
         }
-        r = r.child(rail_item(t, v, tab));
+        r = r.child(rail_item(t, v, tab, icons));
+    }
+    if icons {
+        return r;
     }
     r.child(el().grow(1.0)).child(
         text("Changes apply instantly and are written to config.mr.")
@@ -729,7 +738,7 @@ fn rail(t: &Theme, v: &SettingsView) -> El {
     )
 }
 
-fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab) -> El {
+fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab, icon_only: bool) -> El {
     let on = v.tab == tab && v.query.trim().is_empty();
     let (icon, label, count) = match tab {
         SettingsCategoryTab::All => ("sliders", "All settings", SETTINGS_CATALOG.len()),
@@ -750,8 +759,11 @@ fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab) -> El {
         .wear(&look)
         .label(label)
         .on_press(move |s: &mut UiState| s.host.command(settings(SettingsCmd::SetTab(tab))))
-        .child(icons::glyph(icon, 14.0, if on { t.accent } else { t.muted }).ink(&look))
-        .child(
+        .child(icons::glyph(icon, 14.0, if on { t.accent } else { t.muted }).ink(&look));
+    if icon_only {
+        item = item.help(label);
+    } else {
+        item = item.child(
             text(label)
                 .font(look.font(TextStyle::new(12.5, if on { 650.0 } else { 500.0 })))
                 .color(if on { t.text } else { t.muted })
@@ -760,7 +772,8 @@ fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab) -> El {
                 .min_w(0.0)
                 .truncate(),
         );
-    if tab != SettingsCategoryTab::MorrowSource {
+    }
+    if tab != SettingsCategoryTab::MorrowSource && !icon_only {
         item = item.child(
             text(count.to_string())
                 .font(TextStyle::new(10.5, 600.0))
@@ -782,7 +795,7 @@ fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab) -> El {
 
 // ----- Canvas ------------------------------------------------------------------------------
 
-fn canvas(s: &UiState, t: &Theme, v: &SettingsView, split: bool) -> El {
+fn canvas(s: &UiState, t: &Theme, v: &SettingsView, split: bool, stacked: bool) -> El {
     let mut inner = col()
         .key("settings-column")
         .w_full()
@@ -844,7 +857,7 @@ fn canvas(s: &UiState, t: &Theme, v: &SettingsView, split: bool) -> El {
                 .filter(|d| d.category == cat)
                 .collect();
             if !rows.is_empty() {
-                inner = inner.child(category_section(t, v, cat, &rows));
+                inner = inner.child(category_section(t, v, cat, &rows, stacked));
             }
         }
         if v.tab == SettingsCategoryTab::All && query.is_empty() && !split {
@@ -889,6 +902,7 @@ fn category_section(
     v: &SettingsView,
     cat: SettingCategory,
     rows: &[&SettingDescriptor],
+    stacked: bool,
 ) -> El {
     let mut card = col()
         .key(format!(
@@ -904,7 +918,7 @@ fn category_section(
         if i > 0 {
             card = card.child(el().w_full().h(1.0).fill(t.hairline));
         }
-        card = card.child(setting_row(t, v, d));
+        card = card.child(setting_row(t, v, d, stacked));
     }
     col()
         .w_full()
@@ -933,18 +947,24 @@ fn category_section(
         .child(card)
 }
 
-fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
+fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor, stacked: bool) -> El {
+    // The small ones have room at the side in any window.
+    let small = matches!(
+        d.control,
+        SettingControl::Toggle | SettingControl::Stepper { .. }
+    );
+    let stacked = stacked && !small;
     let focused = v.focused_setting_id.as_deref() == Some(d.id);
     let id = d.id.to_owned();
     let look = t.row_look(focused);
     let badge = t.look(Part::Badge, None);
-    let mut r = row()
+    let frame = if stacked { col() } else { row().center_y() };
+    let mut r = frame
         .key(setting_key(d.id))
         .w_full()
         .px(16.0)
         .py(12.0)
-        .gap(18.0)
-        .center_y()
+        .gap(if stacked { 10.0 } else { 18.0 })
         .fill(if focused {
             t.accent_soft
         } else {
@@ -957,48 +977,50 @@ fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                 .command(settings(SettingsCmd::FocusSetting(Some(id.clone()))));
         })
         .child(
-            col()
-                .grow(1.0)
-                .w(0.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(d.title)
-                                .font(look.font(TextStyle::new(13.0, 600.0)))
-                                .color(t.text)
-                                .ink(&look)
-                                .shrink_by(0.0),
-                        )
-                        .child(
-                            el().px(5.0)
-                                .tall(16.0, &badge)
-                                .radius(4.0)
-                                .center()
-                                .shrink_by(0.0)
-                                .fill(t.float)
-                                .border(1.0, t.hairline)
-                                .wear(&badge)
-                                .child(
-                                    text(d.mr_field)
-                                        .font(badge.font(TextStyle::new(10.0, 500.0).mono()))
-                                        .color(t.dim)
-                                        .ink(&badge),
-                                ),
-                        ),
-                )
-                .child(
-                    text(d.description)
-                        .font(TextStyle::new(11.5, 400.0))
-                        .color(t.muted)
-                        .ink(&look)
-                        .wrap(),
-                ),
+            if stacked {
+                col().w_full()
+            } else {
+                col().grow(1.0).w(0.0)
+            }
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(d.title)
+                            .font(look.font(TextStyle::new(13.0, 600.0)))
+                            .color(t.text)
+                            .ink(&look)
+                            .shrink_by(0.0),
+                    )
+                    .child(
+                        el().px(5.0)
+                            .tall(16.0, &badge)
+                            .radius(4.0)
+                            .center()
+                            .shrink_by(0.0)
+                            .fill(t.float)
+                            .border(1.0, t.hairline)
+                            .wear(&badge)
+                            .child(
+                                text(d.mr_field)
+                                    .font(badge.font(TextStyle::new(10.0, 500.0).mono()))
+                                    .color(t.dim)
+                                    .ink(&badge),
+                            ),
+                    ),
+            )
+            .child(
+                text(d.description)
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(t.muted)
+                    .ink(&look)
+                    .wrap(),
+            ),
         )
-        .child(control(t, v, d));
+        .child(control(t, v, d, stacked));
     if focused {
         r = r.child(
             el().key(format!("setting-indicator-{}", d.id))
@@ -1012,13 +1034,16 @@ fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
 }
 
 /// The control of setting `d`.
-fn control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
+fn control(t: &Theme, v: &SettingsView, d: &SettingDescriptor, stacked: bool) -> El {
+    // In a column of its own a control may take all of the width, and more than one line.
+    let own_line = |e: El| if stacked { e.w_full().flex_wrap() } else { e };
     match d.control {
         SettingControl::Toggle => toggle_control(t, v, d),
         SettingControl::Stepper { min, max, step, .. } => stepper(t, v, d, min, max, step),
-        SettingControl::Choice(options) => choice(t, v, d, options),
-        SettingControl::FontPicker => font_picker(t, v, d),
-        SettingControl::ThemePicker => theme_control(t, v),
+        SettingControl::Choice(options) => own_line(choice(t, v, d, options)),
+        SettingControl::FontPicker => font_picker(t, v, d, stacked),
+        SettingControl::ThemePicker => own_line(theme_control(t, v)),
+        SettingControl::Text if stacked => text_control(t, v, d).w_full(),
         SettingControl::Text => text_control(t, v, d),
     }
 }
@@ -1192,7 +1217,7 @@ fn tiny_badge(t: &Theme, label: &str, tone: Color) -> El {
         )
 }
 
-fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
+fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor, stacked: bool) -> El {
     let current = current_str(v, d.id);
     let auto = current.trim().is_empty()
         || current
@@ -1254,7 +1279,6 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
         .w_full()
         .gap(6.0)
         .flex_wrap()
-        .justify_end()
         .child(chip(
             format!("setting-font-{}-auto", d.id),
             if resolved.is_empty() {
@@ -1279,13 +1303,16 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             mono && f.supports_ligatures,
         ));
     }
-    let mut c = col()
+    let c = col()
         .key(format!("setting-fontpicker-{}", d.id))
-        .w(340.0)
         .shrink_by(0.0)
-        .gap(6.0)
-        .items_end()
-        .child(chips);
+        .gap(6.0);
+    let (mut c, chips) = if stacked {
+        (c.w_full(), chips)
+    } else {
+        (c.w(340.0).items_end(), chips.justify_end())
+    };
+    c = c.child(chips);
     if options.len() > MAX_FONT_CHIPS {
         c = c.child(
             text(format!(
@@ -1525,6 +1552,8 @@ fn typography_preview(t: &Theme, v: &SettingsView) -> El {
     let badge = {
         let mut b = row()
             .key("settings-font-badge")
+            .shrink_by(1.0)
+            .clip_x()
             .h(22.0)
             .px(8.0)
             .gap(6.0)
