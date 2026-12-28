@@ -126,6 +126,9 @@ struct PaneCache {
     rows: HashMap<usize, RowSpec>,
 }
 
+/// How many drawn rows to remember, far more than a screen shows.
+const HIT_ROWS: usize = 2048;
+
 /// The state Rune owns: the editor host and render caches.
 pub struct UiState {
     pub(crate) host: Box<dyn EditorHost>,
@@ -193,6 +196,10 @@ pub struct UiState {
     /// Inspect mode: the hover highlight and the keyboard's region cursor.
     pub(crate) guide: crate::shortcuts::Guide,
     pub(crate) clipboard: crate::clipboard::Clipboard,
+    /// The rows drawn last, for clicks and drags in their text.
+    hit_rows: RefCell<HashMap<(PaneId, usize), Rc<crate::pane::HitRow>>>,
+    /// The mouse button is down in a pane's text.
+    pub(crate) text_drag: Option<crate::pointer::TextDrag>,
     pub(crate) inspect: crate::inspect::Inspect,
     /// Session rail geometry: a dragged size and the floating panel's position.
     pub(crate) dock: crate::dock::DockState,
@@ -249,6 +256,8 @@ impl UiState {
             inspect: Default::default(),
             guide: Default::default(),
             clipboard: Default::default(),
+            hit_rows: Default::default(),
+            text_drag: None,
             dock: crate::dock::DockState::default(),
             extra_docks: Default::default(),
             windows: Default::default(),
@@ -606,6 +615,22 @@ impl UiState {
 
     /// Whether the Agent Studio, the Git Workbench or Settings fill the window, so that the
     /// panes and everything docked are out of sight.
+    pub(crate) fn note_hit_row(&self, pane: PaneId, row: crate::pane::HitRow) {
+        let mut rows = self.hit_rows.borrow_mut();
+        let at = row.spec.row_idx;
+        if rows.len() >= HIT_ROWS {
+            rows.retain(|&(p, r), _| p != pane || r.abs_diff(at) < HIT_ROWS / 8);
+        }
+        if rows.len() >= HIT_ROWS {
+            rows.retain(|&(p, _), _| p == pane);
+        }
+        rows.insert((pane, at), Rc::new(row));
+    }
+
+    pub(crate) fn hit_row(&self, pane: PaneId, row: usize) -> Option<Rc<crate::pane::HitRow>> {
+        self.hit_rows.borrow().get(&(pane, row)).cloned()
+    }
+
     pub(crate) fn full_canvas(&self) -> bool {
         self.host.agent_studio().is_some()
             || self.host.git_workbench().is_some()

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use rune::tok::TextStyle;
-use rune::{Color, El, GrowthSpec, ScrollPos, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, Drag, El, GrowthSpec, ScrollPos, ScrollSpec, Tx, col, el, row, text};
 use zeile_core::{BufferKind, ByteOffset, LanguageId, LineIdx, Mode, PaneId, ProjectionKind};
 use zeile_display::{COMPACT_BLANK_SCALE, IslandKind, RowKind, RowSpec, floor_char_boundary};
 use zeile_protocol::PanelLayout;
@@ -19,6 +19,7 @@ use crate::metrics::{
 };
 use crate::motion;
 use crate::panel::{render_canvas_with_inputs, render_document_with_inputs, render_source_block};
+use crate::pointer;
 use crate::ruler::{follow_scroll, overview_ruler};
 use crate::state::UiState;
 use crate::theme::Theme;
@@ -737,6 +738,7 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         .on_secondary_press(move |s: &mut UiState, p: rune::PointerPress, _: &mut Tx| {
             crate::surface::open_menu(s, pane_id, p);
         })
+        .on_drag(move |s: &mut UiState, d: &mut Drag, tx: &mut Tx| pointer::drag(s, pane_id, d, tx))
         .child(viewport.child(list))
 }
 
@@ -754,7 +756,7 @@ pub(crate) fn row_aligned_height(available: f32, line_h: f32) -> f32 {
 
 /// The authored offset of row offset `row_offset`, normalized across concealed markers the
 /// way the display maps them, as an absolute buffer offset.
-fn source_offset(spec: &RowSpec, row_offset: usize) -> ByteOffset {
+pub(crate) fn source_offset(spec: &RowSpec, row_offset: usize) -> ByteOffset {
     let map = spec.display_map();
     let local = map.display_to_source(map.source_to_display(row_offset.min(spec.text.len())));
     let local = floor_char_boundary(&spec.text, local.min(spec.text.len()));
@@ -763,7 +765,7 @@ fn source_offset(spec: &RowSpec, row_offset: usize) -> ByteOffset {
 
 /// The metrics fallback when Rune cannot hit-test the text: `x` is the pointer's distance
 /// from the text's left edge, `advance` the approximate width of one column.
-fn metrics_offset(spec: &RowSpec, x: f32, advance: f32) -> ByteOffset {
+pub(crate) fn metrics_offset(spec: &RowSpec, x: f32, advance: f32) -> ByteOffset {
     if spec.is_island() || !x.is_finite() {
         return ByteOffset(spec.source_byte_start);
     }
@@ -779,46 +781,17 @@ fn metrics_offset(spec: &RowSpec, x: f32, advance: f32) -> ByteOffset {
 
 /// Where a row's text starts and how wide a column is, for the metrics fallback.
 #[derive(Debug, Clone, Copy)]
-struct TextOrigin {
+pub(crate) struct TextOrigin {
     /// Row-local x of the first column (after horizontal scroll).
-    x: f32,
-    advance: f32,
+    pub(crate) x: f32,
+    pub(crate) advance: f32,
 }
 
-/// A press handler that puts the caret where the pointer hit the row's text. Rune hit-tests
-/// the laid-out text named `key` at the press point (so wrapped lines, proportional glyphs,
-/// and concealed markers land exactly); the column metrics are only a fallback.
-fn click_to_caret(
-    pane_id: PaneId,
-    key: String,
-    spec: RowSpec,
-    map: ComposedMap,
-    origin: TextOrigin,
-) -> impl Fn(&mut UiState, &mut Tx) + 'static {
-    move |s: &mut UiState, tx: &mut Tx| {
-        let Some(p) = tx.press_point() else {
-            s.host.command(UiCommand::Click {
-                pane: pane_id,
-                offset: ByteOffset(spec.source_byte_start),
-            });
-            return;
-        };
-        let fallback = metrics_offset(&spec, p.x - origin.x, origin.advance);
-        let spec = spec.clone();
-        let map = map.clone();
-        tx.text_offset_at(
-            key.clone(),
-            p.window_x,
-            p.window_y,
-            move |s: &mut UiState, at: Option<usize>, _tx: &mut Tx| {
-                let offset = at.map_or(fallback, |c| source_offset(&spec, map.row_offset(c)));
-                s.host.command(UiCommand::Click {
-                    pane: pane_id,
-                    offset,
-                });
-            },
-        );
-    }
+/// What a row on screen drew, to turn a place in its text back into a buffer offset.
+pub(crate) struct HitRow {
+    pub(crate) spec: RowSpec,
+    pub(crate) map: ComposedMap,
+    pub(crate) origin: TextOrigin,
 }
 
 /// Visible columns before the primary caret of `spec`, when the row has it.
@@ -1087,7 +1060,8 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
         x: text_x - sx,
         advance: m.char_w,
     };
-    r.on_press(click_to_caret(pane_id, key, spec, map, origin))
+    s.note_hit_row(pane_id, HitRow { spec, map, origin });
+    r
 }
 
 /// The gutter: a 3pt rounded git hunk bar, the line number, then the fold chevron or a
@@ -1242,33 +1216,23 @@ fn generated_row(
             (m.line_h - 6.0).max(2.0),
         ));
     }
-    let line = spec.source_line;
     let origin = TextOrigin {
         x: indent - sx,
         advance: m.char_w,
     };
-    r.on_press(click_to_caret(pane_id, key, spec, map, origin))
-        .on_double_press(move |s: &mut UiState| {
-            s.host.command(UiCommand::ActivateLine {
-                pane: pane_id,
-                line,
-            });
-        })
+    s.note_hit_row(pane_id, HitRow { spec, map, origin });
+    r
 }
 
 fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: bool) -> El {
     let m = s.metrics();
     // A run of blank lines collapses to a sliver; it still takes clicks for its line.
     if spec.compact_blank {
-        let offset = ByteOffset(spec.source_byte_start);
-        return el().w_full().h(MD_LINE_H * COMPACT_BLANK_SCALE).on_press(
-            move |s: &mut UiState| {
-                s.host.command(UiCommand::Click {
-                    pane: pane_id,
-                    offset,
-                });
-            },
-        );
+        return el()
+            .w_full()
+            .h(MD_LINE_H * COMPACT_BLANK_SCALE)
+            .clip_x()
+            .child(text("").key(text_key(pane_id, spec.row_idx)));
     }
     let caret_row = spec.carets.iter().any(|c| c.is_primary);
     let (size, weight, mono, pt, pb) = match &spec.kind {
@@ -1415,7 +1379,8 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
         x: MD_PAD_X + lead,
         advance,
     };
-    r.on_press(click_to_caret(pane_id, key, spec, map, origin))
+    s.note_hit_row(pane_id, HitRow { spec, map, origin });
+    r
 }
 
 fn card(t: &Theme) -> El {

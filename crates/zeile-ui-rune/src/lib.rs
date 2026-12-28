@@ -25,6 +25,7 @@ mod option_key;
 mod overlay;
 mod pane;
 mod panel;
+mod pointer;
 mod ruler;
 mod settings;
 mod shortcuts;
@@ -154,6 +155,10 @@ fn follow_caret(s: &UiState, tx: &mut Tx) {
         return;
     }
     s.followed.set(Some(key));
+    // Under a held mouse button the text stays put; the edges of the pane scroll it.
+    if s.text_drag.is_some() {
+        return;
+    }
     let last = meta.row_count.saturating_sub(1);
     let above = row.saturating_sub(SCROLLOFF_ROWS);
     let below = (row + SCROLLOFF_ROWS).min(last);
@@ -319,6 +324,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     }
     let mut changed = s.host.poll(now) || switched;
     changed |= shortcuts::poll(s, tx);
+    changed |= pointer::tick(s, now, tx);
     changed |= live::poll(s, now, tx);
     if s.host.agent_studio().is_some_and(|v| {
         v.working()

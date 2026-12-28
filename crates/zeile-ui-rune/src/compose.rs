@@ -51,16 +51,28 @@ pub(crate) struct ComposedText {
     pub map: ComposedMap,
 }
 
-/// Maps a byte offset of the composed text (with carets and preedit inserted) back to the
-/// row's authored text.
+/// Maps a byte offset of the text on screen (with carets and preedit inserted, and without
+/// the hidden markers) back to the row's authored text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ComposedMap {
     /// Composed range of each insertion with the row offset it was inserted at, sorted.
     inserts: Vec<(Range<usize>, usize)>,
+    /// Composed ranges that take no room on screen, sorted.
+    hidden: Vec<Range<usize>>,
     row_len: usize,
 }
 
 impl ComposedMap {
+    /// The row offset of the offset `shown` that Rune's hit test gives, which counts only what
+    /// is on screen.
+    #[must_use]
+    pub(crate) fn hit(&self, shown: usize) -> usize {
+        let composed = self.hidden.iter().fold(shown, |at, hidden| {
+            at + if hidden.start <= at { hidden.len() } else { 0 }
+        });
+        self.row_offset(composed)
+    }
+
     /// The row offset of composed offset `composed`; offsets inside an insertion map to the
     /// offset it was inserted at.
     #[must_use]
@@ -241,7 +253,8 @@ pub(crate) fn compose_row(
         placed.push((start..out.len(), ins.kind));
     }
     out.push_str(&text[cursor..]);
-    let back = ComposedMap {
+    let mut back = ComposedMap {
+        hidden: Vec::new(),
         inserts: placed
             .iter()
             .zip(&inserts)
@@ -407,7 +420,7 @@ pub(crate) fn compose_row(
         }
     }
 
-    let conceal = row
+    let mut conceal: Vec<Range<usize>> = row
         .conceal
         .iter()
         .filter(|c| c.start < c.end)
@@ -419,6 +432,13 @@ pub(crate) fn compose_row(
         })
         .filter(|r| r.start < r.end)
         .collect();
+    conceal.sort_unstable_by_key(|r| (r.start, r.end));
+    for next in &conceal {
+        match back.hidden.last_mut() {
+            Some(last) if next.start <= last.end => last.end = last.end.max(next.end),
+            _ => back.hidden.push(next.clone()),
+        }
+    }
 
     ComposedText {
         text: out,

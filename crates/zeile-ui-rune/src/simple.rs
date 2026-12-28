@@ -453,16 +453,7 @@ impl SimpleHost {
     /// Extends the primary selection's head to `offset`.
     fn drag_select(&mut self, pane: PaneId, offset: ByteOffset) {
         self.ws.focus_pane(pane);
-        let Some(text) = self.ws.active_text() else {
-            return;
-        };
-        let head = text.snap(offset.min(ByteOffset(text.len_bytes())));
-        let anchor = self
-            .ws
-            .pane(pane)
-            .map_or(head, |p| p.selections.primary().anchor);
-        self.ws
-            .set_selections(SelectionSet::from_range(SelectionRange::new(anchor, head)));
+        self.ws.extend_selection_to_offset(offset);
     }
 
     /// The canvas typography follows the open Config Studio's config.

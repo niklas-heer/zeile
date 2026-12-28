@@ -1,0 +1,182 @@
+//! Clicks and drags in a pane's text.
+//!
+//! The pane handles the mouse, not its rows: a selection crosses rows, and the row it started
+//! on leaves the screen once the drag scrolls.
+
+use std::time::Duration;
+
+use rune::{Drag, DragAutoScroll, Phase, TextHit, Tx};
+use zeile_core::{BufferKind, ByteOffset, Mode, PaneId};
+
+use crate::host::UiCommand;
+use crate::pane::{metrics_offset, row_of_key, scroll_key, source_offset, text_key};
+use crate::state::UiState;
+
+/// How far the pointer travels before a click becomes a drag, in points.
+const DRAG_START: f32 = 4.0;
+
+/// How close to the pane's edge a drag starts to scroll, in points.
+const EDGE: f32 = 20.0;
+/// How fast it scrolls at the edge and beyond, in points per second.
+const EDGE_SPEED: f32 = 900.0;
+
+pub(crate) struct TextDrag {
+    clicks: u32,
+    moved: bool,
+    pane: PaneId,
+    at: Spot,
+    /// When [`tick`] last scrolled.
+    scrolled: Option<f64>,
+}
+
+/// The pointer in the window and in the pane's text.
+#[derive(Clone, Copy)]
+struct Spot {
+    window: [f32; 2],
+    local: [f32; 2],
+    height: f32,
+}
+
+impl Spot {
+    fn of(d: &Drag) -> Self {
+        Self {
+            window: d.window_point(),
+            local: [d.x, d.y],
+            height: d.h,
+        }
+    }
+}
+
+pub(crate) fn drag(s: &mut UiState, pane: PaneId, d: &mut Drag, tx: &mut Tx) {
+    let at = Spot::of(d);
+    match d.phase {
+        Phase::Down => {
+            s.text_drag = Some(TextDrag {
+                clicks: d.clicks,
+                moved: false,
+                pane,
+                at,
+                scrolled: None,
+            });
+            let extend = d.press_mods().shift;
+            let clicks = d.clicks;
+            locate(s, pane, at, tx, move |s, offset| {
+                let word = !generated(s, pane);
+                s.host.command(match clicks {
+                    _ if extend => UiCommand::DragSelectCell { pane, offset },
+                    2 if word => UiCommand::DoubleClickCell { pane, offset },
+                    3 if word => UiCommand::TripleClickLine { pane, offset },
+                    _ => UiCommand::Click { pane, offset },
+                });
+            });
+        }
+        Phase::Move => {
+            let Some(held) = &mut s.text_drag else {
+                return;
+            };
+            held.at = at;
+            held.moved |= d.dx.hypot(d.dy) >= DRAG_START;
+            if held.moved {
+                extend_to(s, pane, at, tx);
+                tx.wake_after(Duration::ZERO);
+            }
+        }
+        Phase::Up => {
+            let held = s.text_drag.take();
+            let double = held.is_some_and(|h| h.clicks == 2 && !h.moved);
+            if double && !d.cancelled() && generated(s, pane) {
+                locate(s, pane, at, tx, move |s, offset| {
+                    let ws = s.host.workspace();
+                    let text = ws.pane(pane).and_then(|p| ws.buffer(p.buffer_id)?.text());
+                    if let Some(line) = text.map(|t| t.byte_to_line(offset).0) {
+                        s.host.command(UiCommand::ActivateLine { pane, line });
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn extend_to(s: &UiState, pane: PaneId, at: Spot, tx: &mut Tx) {
+    locate(s, pane, at, tx, move |s, offset| {
+        s.host.command(UiCommand::DragSelectCell { pane, offset });
+    });
+}
+
+/// Scrolls while a drag is held at or past the pane's edge, also when the mouse rests. Returns
+/// whether it did.
+pub(crate) fn tick(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
+    let Some(held) = s.text_drag.as_mut().filter(|held| held.moved) else {
+        return false;
+    };
+    let speed = DragAutoScroll::new(EDGE, EDGE_SPEED).speed(held.at.local[1], 0.0, held.at.height);
+    if speed == 0.0 {
+        held.scrolled = None;
+        return false;
+    }
+    let since = held.scrolled.replace(now).map_or(0.0, |last| now - last);
+    let (pane, at) = (held.pane, held.at);
+    let by = f64::from(speed) * since.clamp(0.0, 0.05);
+    tx.scroll_by_f64(scroll_key(pane), None, Some(by));
+    extend_to(s, pane, at, tx);
+    tx.wake_after(Duration::from_millis(8));
+    true
+}
+
+fn generated(s: &UiState, pane: PaneId) -> bool {
+    let ws = s.host.workspace();
+    ws.pane(pane)
+        .and_then(|p| ws.buffer(p.buffer_id))
+        .is_some_and(|b| matches!(b, BufferKind::Generated(_)))
+}
+
+/// Runs `f` with the buffer offset under the pointer, or the nearest one on screen.
+fn locate(
+    s: &UiState,
+    pane: PaneId,
+    at: Spot,
+    tx: &mut Tx,
+    f: impl FnOnce(&mut UiState, ByteOffset) + 'static,
+) {
+    let [mut x, y] = at.window;
+    let left = x - at.local[0];
+    let ws = s.host.workspace();
+    // A block caret sits on the character under the pointer, a bar goes to the nearest gap.
+    if !matches!(ws.mode(), Mode::Insert) && ws.resting_mode() != Mode::Insert {
+        x -= s.metrics().char_w / 2.0;
+    }
+    if s.pane_meta(pane).fixed_height {
+        // Off the line numbers, which are text too.
+        x = x.max(left + s.code_text_x());
+    }
+    tx.text_at_in(
+        scroll_key(pane),
+        x,
+        y,
+        true,
+        move |s: &mut UiState, hit: Option<TextHit>, _: &mut Tx| match hit
+            .and_then(|hit| offset_of(s, pane, &hit, x - left))
+        {
+            Some(offset) => f(s, offset),
+            None => s.host.command(UiCommand::FocusPane(pane)),
+        },
+    );
+}
+
+fn offset_of(s: &UiState, pane: PaneId, hit: &TextHit, x: f32) -> Option<ByteOffset> {
+    let row = hit
+        .path()
+        .split('/')
+        .find_map(|part| row_of_key(pane, part))?;
+    let Some(drawn) = s.hit_row(pane, row) else {
+        return s
+            .row_spec(pane, row)
+            .map(|spec| ByteOffset(spec.source_byte_start));
+    };
+    Some(if hit.key() == Some(text_key(pane, row).as_str()) {
+        source_offset(&drawn.spec, drawn.map.hit(hit.offset()))
+    } else {
+        // Beside the text: on a mark, a diagnostic, or a chip.
+        metrics_offset(&drawn.spec, x - drawn.origin.x, drawn.origin.advance)
+    })
+}
