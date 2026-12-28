@@ -142,6 +142,8 @@ pub(crate) struct StyleView {
     pinned: RefCell<Option<Pinned>>,
     /// The colour whose editor is open.
     open: RefCell<Option<Slot>>,
+    /// What the search said when that editor opened.
+    found_by: RefCell<String>,
     /// What the person types for it, and the text it was last compared with.
     field: TextEdit,
     seen: String,
@@ -1307,7 +1309,9 @@ fn color_button(s: &UiState, t: &Theme, p: &Property) -> El {
 fn toggle_editor(s: &mut UiState, slot: &Slot) -> bool {
     take_back(s);
     let shut = s.inspect.style.open.borrow().as_ref() != Some(slot);
-    s.inspect.style.open.replace(shut.then(|| slot.clone()));
+    let view = &s.inspect.style;
+    view.open.replace(shut.then(|| slot.clone()));
+    view.found_by.replace(view.search.text.to_string());
     fill_field(s);
     shut
 }

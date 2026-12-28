@@ -981,21 +981,52 @@ fn what_the_keyboard_reaches_is_in_sight_in_a_small_window() {
     );
 }
 
-#[test]
-fn a_colour_found_by_its_value_stays_while_the_value_changes() {
+/// The page with the colours, where a config added some.
+fn colours_with(added: &[(&str, &str)]) -> Runtime<UiState> {
     let mut rt = styling();
+    let tokens = added.iter().map(|(n, v)| ((*n).into(), (*v).into()));
     host_mut(&mut rt).set_style(vec![StyleLayer {
         owner: StyleOwner::Config,
         sheet: Arc::new(StyleSheet {
-            tokens: [("brand".to_owned(), "#123456".to_owned())].into(),
+            tokens: tokens.collect(),
             ..StyleSheet::default()
         }),
     }]);
     press(&mut rt, Key::Text("c".into()));
+    rt
+}
+
+#[test]
+fn a_colour_found_by_its_value_stays_while_the_value_changes() {
+    // The second search also finds `$accent` and two more by their names.
+    for (value, search, above) in [("#123456", "#123456", 0), ("#acc123", "acc", 3)] {
+        let mut rt = colours_with(&[("brand", value)]);
+        type_in(&mut rt, search);
+        for _ in 0..above {
+            press(&mut rt, Key::Down);
+        }
+        press(&mut rt, Key::Enter);
+        clear_field(&mut rt);
+        type_in(&mut rt, "#ff8800");
+        assert!(shown(&rt, "inspect-style-colour-brand"), "{search}");
+        press(&mut rt, Key::Enter);
+        assert_eq!(edits(&rt).last(), Some(&token("brand", "#ff8800")));
+    }
+}
+
+#[test]
+fn a_new_search_lets_go_of_the_open_colour() {
+    let mut rt = colours_with(&[("brand", "#123456"), ("other", "#654321")]);
     type_in(&mut rt, "#123456");
+    press(&mut rt, Key::Enter);
+    let search = at(&rt, "inspect-style-search");
+    click(&mut rt, search);
+    clear_field(&mut rt);
+    type_in(&mut rt, "#654321");
+    assert!(!shown(&rt, "inspect-style-colour-brand"));
     press(&mut rt, Key::Enter);
     clear_field(&mut rt);
     type_in(&mut rt, "#ff8800");
     press(&mut rt, Key::Enter);
-    assert_eq!(edits(&rt).last(), Some(&token("brand", "#ff8800")));
+    assert_eq!(edits(&rt).last(), Some(&token("other", "#ff8800")));
 }

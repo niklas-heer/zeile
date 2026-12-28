@@ -82,14 +82,14 @@ pub(super) fn rows(s: &UiState) -> Vec<Line> {
     {
         names.push(open.clone());
     }
-    // One found by its value stays while that value changes under the search.
-    let by_value = !names.iter().any(|known| known.contains(name));
+    // One found by its value stays while that value changes under the same search.
+    let same = *s.inspect.style.found_by.borrow() == *s.inspect.style.search.text;
     let known = names.iter().any(|known| **known == *name);
     let colours = colours(s);
     names.retain(|known| {
         let value = colours.get(known).map(|c| c.to_string());
         known.contains(name)
-            || (by_value && open.as_ref() == Some(known))
+            || (same && open.as_ref() == Some(known))
             || value.is_some_and(|value| value.contains(name))
     });
     let mut rows: Vec<Line> = names.into_iter().map(Line::Token).collect();
