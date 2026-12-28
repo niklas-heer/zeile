@@ -985,6 +985,8 @@ fn keep_leaves_text_alone_that_reads_like_the_module() {
         ("C-t", Some("open_plugin_buffer:live_binder")),
     ];
     w.binds(&mut agent, &keys);
+    w.say_yes();
+    w.frame();
     w.press(LiveCmd::Keep {
         module: Some("live_binder".into()),
     });
@@ -1022,4 +1024,81 @@ fn the_line_keeps_what_the_button_keeps() {
     w.press(LiveCmd::Pause);
     w.c.live_line("keep");
     assert_eq!(w.c.config.config().font_size, 21);
+}
+
+/// A free key may take nothing away and still run something that does.
+#[test]
+fn a_free_key_that_runs_a_sealed_command_is_asked_about_by_name() {
+    let mut w = Window::open("keys-sealed-target");
+    let mut agent = w.granted("Agent", INTERFACE);
+    for (command, says) in [
+        (
+            "close_buffer_force",
+            "`C-y` runs `close_buffer_force`, which throws unsaved changes away",
+        ),
+        ("buffer_close_force", "`close_buffer_force`"),
+        ("undo", "`C-y` runs `undo`"),
+        ("quit", "`C-y` runs `quit`"),
+    ] {
+        let keys = [
+            ("C-y", Some(command)),
+            ("insert:C-j", Some("toggle_zen_mode")),
+        ];
+        let status = w.binds(&mut agent, &keys);
+        assert!(status.keys.is_empty(), "{command}: all of it or nothing");
+        assert_eq!(status.keys_waiting.len(), 2, "{command}");
+        assert_eq!(w.bound("C-y"), None, "{command}");
+        w.enter();
+        let lines = w.c.capability_prompt().expect(command).lines.clone();
+        assert!(lines.len() == 1 && lines[0].contains(says), "{lines:?}");
+        w.say_no();
+        w.frame();
+        assert_eq!(w.bound("C-y"), None, "{command}");
+        w.c.live.denied_at = None;
+    }
+
+    w.binds(&mut agent, &[("C-y", Some("undo"))]);
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.bound("C-y").as_deref(), Some("undo"));
+    // The yes is about this command and no other.
+    let status = w.binds(&mut agent, &[("C-y", Some("close_buffer_force"))]);
+    assert_eq!(status.keys_waiting.len(), 1);
+    assert_eq!(w.bound("C-y").as_deref(), Some("undo"));
+}
+
+/// An action of another plugin has the permissions of that one, not those of the session.
+#[test]
+fn a_free_key_that_runs_what_somebody_else_made_is_asked_about() {
+    let mut w = Window::open("keys-foreign-target");
+    let mut one = w.granted("One", INTERFACE);
+    w.module(&mut one, put("binder", &binder(""), None, LivePlace::Right));
+    let status = w.binds(&mut one, &[("C-y", Some("binder:mark"))]);
+    assert!(status.keys_waiting.is_empty(), "its own is no question");
+    let mut two = w.granted("Two", INTERFACE);
+    let status = w.binds(&mut two, &[("C-t", Some("binder:mark"))]);
+    assert_eq!(status.keys_waiting.len(), 1, "{status:?}");
+    w.enter();
+    let lines = w.c.capability_prompt().unwrap().lines.join("\n");
+    assert!(lines.contains("plugin_command:live_binder:mark"), "{lines}");
+}
+
+/// The same for the keys a live module brings along, also when it had the key before.
+#[test]
+fn a_module_that_binds_a_sealed_command_asks_by_name() {
+    let mut w = Window::open("keys-module-sealed");
+    let mut agent = w.granted("Agent", INTERFACE);
+    let free = binder(r#""C-y": "mark""#);
+    let module = w.module(&mut agent, put("binder", &free, None, LivePlace::Right));
+    assert_eq!(module.health, LiveHealth::Running);
+    let sealed = binder(r#""C-y": "close_buffer_force""#);
+    w.module(&mut agent, change("binder", &sealed, module.generation));
+    assert_ne!(w.bound("C-y").as_deref(), Some("close_buffer_force"));
+    w.enter();
+    let lines = w.c.capability_prompt().unwrap().lines.join("\n");
+    assert!(lines.contains("`C-y` runs `close_buffer_force`"), "{lines}");
+    w.say_yes();
+    w.until("the key", |w| {
+        w.bound("C-y").as_deref() == Some("close_buffer_force")
+    });
 }

@@ -17,6 +17,8 @@ pub pure fn extensions() -> editor.Extensions {
 
 A key starts with its mode: `normal`, `insert` or `select`. Without one it counts in Normal mode. The value is one of the plugin's own `commands`, or a built-in command as in `keybindings` of `config.mr`.
 
+The permission question names each key. For a command that is not the plugin's own it names the command too, and says when that command throws unsaved changes away. If an update binds the key to another command, Zeile asks again.
+
 For a try in the open window, use your terminal:
 
 ```sh
@@ -24,7 +26,7 @@ zeile live bind insert:A-j move_down
 zeile live bind insert:A-j null
 ```
 
-The second line gives the key back. If the key did something before, Zeile asks you first and names both commands. It [asks again](live.md#try-a-key) when the key would take away something else later.
+The second line gives the key back. If the key did something before, Zeile asks you first and names both commands. It also asks before a free key gets a command such as `undo` or `close_buffer_force`. It [asks again](live.md#try-a-key) when the key would take away something else later.
 
 If one key of a plugin is wrong, Zeile uses none of its keys. `zeile plugin check` finds such keys before you install the plugin, and says what to do. It tries them on the keymap in your `config.mr`. If another keymap does not take them, you get a warning.
 

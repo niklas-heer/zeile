@@ -805,8 +805,9 @@ fn tools() -> Vec<Value> {
              {\"insert:C-j\": \"move_down\", \"g t\": \"todos:add\"}. The mode is normal, insert \
              or select. The value is a command of Zeile, or MODULE:COMMAND for one that a \
              module lists in `commands`. `null` gives the key back. All keys count or none. A \
-             free key works at once. When a key does something already, the person is asked, \
-             and the answer lists it under `keys_waiting`. zeile_api with `bind` and a word \
+             free key works at once. When a key does something already, or shall run a sealed \
+             command or one of somebody else's module, the person is asked, and the answer \
+             lists it under `keys_waiting`. zeile_api with `bind` and a word \
              lists commands.",
             (
                 json!({ "keys": {

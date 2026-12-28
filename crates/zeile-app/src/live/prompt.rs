@@ -10,9 +10,9 @@ use zeile_core::{Displaced, KeymapPreset};
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::live::LivePlace;
 use zeile_protocol::{
-    CapabilityKind, CapabilitySummary, POPUP_SURFACES, capability_of, describe_declared,
+    CapabilityKind, CapabilitySummary, POPUP_SURFACES, capability_of, describe_declared, reach_key,
 };
-use zeile_ui_rune::{CapabilityAsk, LIVE_KEYS, LiveNeed, LiveNews};
+use zeile_ui_rune::{CapabilityAsk, LiveNeed, LiveNews};
 
 use super::work::bare;
 use super::{keys, side_of};
@@ -71,8 +71,7 @@ pub(super) fn thing(module: &str, place: &LivePlace) -> String {
 /// a key takes away is in `lost`.
 fn reaches(asks: &CapabilitySummary, lost: &[Displaced], preset: KeymapPreset) -> Vec<String> {
     let takes = |name: &str| {
-        let key = name.strip_prefix(LIVE_KEYS);
-        key.is_some_and(|key| lost.iter().any(|lost| lost.is_of(key, preset)))
+        reach_key(name).is_some_and(|key| lost.iter().any(|lost| lost.is_of(key, preset)))
     };
     let mut lines = Vec::new();
     for kind in CapabilityKind::ALL {
@@ -240,7 +239,7 @@ impl Controller {
         let mut lost = lost.unwrap_or_default();
         let preset = self.ws.keymap().preset();
         let externs = self.asked(request).externs.iter();
-        let asked: Vec<&str> = externs.filter_map(|e| e.strip_prefix(LIVE_KEYS)).collect();
+        let asked: Vec<&str> = externs.filter_map(|e| reach_key(e)).collect();
         lost.retain(|lost| asked.iter().any(|key| lost.is_of(key, preset)));
         lost
     }

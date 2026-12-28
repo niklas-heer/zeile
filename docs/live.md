@@ -217,7 +217,11 @@ zeile> :bind C-y null
 
 A key counts in normal mode unless you put `insert:` or `select:` in front. The command is one you could write in `keybindings`, or `MODULE:COMMAND` for a command of a live module. `null` gives the key back. `:api bind` followed by a word searches the commands and says which ones are sealed.
 
-A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. The shortcuts for copy, cut and paste count too. Your yes holds until you undo the change or end the session. If you hand the work to another agent, the keys go.
+A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. The shortcuts for copy, cut and paste count too.
+
+Zeile also asks about a free key when its command matters more than the key. That is a command that [cannot be taken](overrides.md#what-cannot-be-taken), such as undo or quit, one that throws unsaved changes away, and a command of a plugin that the client did not make. The question names the command.
+
+Your yes holds until you undo the change or end the session. If you hand the work to another agent, the keys go.
 
 When a module goes, the keys that ran its commands do again what they did before. They are not kept either. If the client adds the module again, they work again.
 
@@ -259,7 +263,7 @@ Your edits last as long as the module. To have them next time, choose **Keep**. 
 
 You choose one of two answers when a client connects.
 
-- **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, [bind keys that did nothing before](#try-a-key), move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
+- **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, [bind most keys that did nothing before](#try-a-key), move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
 - **Allow the interface and text edits.** The same, and its buttons may edit open files when you press them.
 
 You can allow a client less when it connects again, or switch a thread in Agent Studio to **Window**. That also counts for what it made before. A module that edits text then stops, and Zeile asks you whether it may go on. Until you say yes, the client does not see what the module shows either. If you say no, the version before it comes back. Your no counts for one version, even when the one before has the same code. If that one needs your permission too, Zeile asks you about it next. The module goes when there is no earlier version.
