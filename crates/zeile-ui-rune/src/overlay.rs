@@ -1048,7 +1048,10 @@ pub(crate) fn render_overlay(
         UiOverlay::ThemePicker(p) => theme_picker(t, p, cx.window_size().1),
         UiOverlay::KeymapPicker(p) => keymap_picker(t, p),
         UiOverlay::EnvironmentChooser(p) => environment_chooser(t, p, cx.window_size().0),
-        UiOverlay::EnvironmentImport(p) => environment_import(t, p, cx.window_size().0),
+        // It says what a file from somewhere else may do.
+        UiOverlay::EnvironmentImport(p) => {
+            environment_import(&s.plain_theme(), p, cx.window_size().0)
+        }
     }
 }
 

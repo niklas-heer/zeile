@@ -743,6 +743,9 @@ fn button(t: &Theme, fit: &Fit, b: Button, press: impl Fn(&mut UiState, &mut Tx)
 fn end_button(s: &UiState, t: &Theme, live: &LiveUi, fit: &Fit) -> El {
     let n = live.changes.len();
     let sure = s.live.end_until.is_some() && n > 0;
+    // The question whether to lose them is Zeile's own, so no style can hide it.
+    let plain = s.plain_theme();
+    let t = if sure { &*plain } else { t };
     let label = match (sure, n) {
         (false, _) => "End".to_owned(),
         (true, 1) => "Discard 1 change?".to_owned(),
@@ -794,7 +797,14 @@ fn end_button(s: &UiState, t: &Theme, live: &LiveUi, fit: &Fit) -> El {
                 .nowrap(),
         );
     }
-    motion::quick(e)
+    let e = motion::quick(e);
+    if s.host.style().layers.is_empty() {
+        return e;
+    }
+    // Always there, so the button keeps the keyboard when it starts to ask.
+    let ground = el().shrink_by(0.0).radius(12.0);
+    let ground = if sure { ground.fill(t.bg) } else { ground };
+    ground.child(e)
 }
 
 /// The changes, newest first, with the open one spelled out.

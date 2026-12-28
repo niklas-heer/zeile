@@ -8,7 +8,7 @@ use zeile_protocol::{BarPosition, PanelLayout, Part, PartState};
 
 use crate::agent_studio::{agent_studio, question_sheet, watch_question};
 use crate::chrome::command_strip;
-use crate::git_workbench::git_workbench;
+use crate::git_workbench::{discard_question, git_workbench, question_fits};
 use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
 use crate::host::{ChromeInfo, ConflictBanner, UiCommand};
 use crate::icons;
@@ -84,6 +84,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             (win_h - rest - conflict.map_or(0.0, |[_, h]| h)).max(0.0),
         ]
     };
+    // A style can make the bars so high that nothing below them is left.
+    let conflict_first = win_h - body[1] > win_h * 0.6;
     let canvas_open = s.full_canvas();
     let docks = (!chrome.zen_mode && !canvas_open)
         .then(|| crate::dock::plan(s, &chrome.layout, body, has_rail(s)));
@@ -133,6 +135,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             cx.window_size(),
         ))
     } else if let Some(g) = s.host.git_workbench() {
+        let room = cx.window_layout("git-workbench");
+        s.git_crowded.set(!question_fits(room, cx.window_size()));
         Some(git_workbench(s, &t, g, cx.window_size().0))
     } else {
         s.host
@@ -155,21 +159,26 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if chrome.zen_mode {
         root = root.child(match full_canvas.take() {
             Some(c) => c,
-            None => zen_body(s, &t, &chrome),
+            None => zen_body(s, &t, &chrome, win_w),
         });
     } else {
         // The layout docks the toolbar and the status line to either edge. On a shared
         // edge the toolbar is the outer bar.
         let bars = ChromeBars::of(&chrome, ws.command_line().is_some());
+        let conflict = s.host.conflict().map(|c| conflict_banner(s, c, win_w));
+        let (above, below) = if conflict_first {
+            (conflict, None)
+        } else {
+            (None, conflict)
+        };
+        root = root.children(above);
         if bars.toolbar == Some(BarPosition::Top) {
             root = root.child(command_strip(s, &t, &chrome, cx.window_size().0));
         }
         if bars.status == Some(BarPosition::Top) {
             root = root.child(status_line(s, &t, &chrome));
         }
-        if let Some(c) = s.host.conflict() {
-            root = root.child(conflict_banner(s, &t, c));
-        }
+        root = root.children(below);
         if let Some(c) = full_canvas.take() {
             root = root.child(
                 row()
@@ -255,8 +264,10 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     root = root.children(crate::live::bar_layer(s, &t, cx, hud));
     let overlay = s.host.overlay();
     let modal = s.trusted_prompt();
-    // What the person opened lies over the question of an agent, and nothing else does.
-    let mut question = question_sheet(s, cx.window_size());
+    // What the person opened lies over a question that has no room of its own, and nothing
+    // else does.
+    let mut question =
+        question_sheet(s, cx.window_size()).or_else(|| discard_question(s, cx.window_size()));
     if overlay.is_some() || modal {
         root = root.children(question.take());
     }
@@ -340,7 +351,7 @@ pub(crate) fn has_rail(s: &UiState) -> bool {
 }
 
 /// Zen mode: only the active pane, centered in a quiet column, with a whisper of chrome.
-fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
+fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo, win_w: f32) -> El {
     let ws = s.host.workspace();
     let width = if chrome.zen_width.is_finite() && chrome.zen_width > 0.0 {
         chrome.zen_width
@@ -356,7 +367,7 @@ fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .animate_layout();
     // A dirty buffer changed on disk: never hide that decision behind the quiet page.
     if let Some(c) = s.host.conflict() {
-        body = body.child(conflict_banner(s, t, c));
+        body = body.child(conflict_banner(s, c, win_w));
     }
     body = body.child(
         row()
@@ -605,9 +616,14 @@ fn divider(t: &Theme, axis: SplitAxis, pane: zeile_core::PaneId, extent: Option<
     .child(line)
 }
 
-fn conflict_banner(s: &UiState, t: &Theme, c: &ConflictBanner) -> El {
+/// A window narrower than this shows the choices of the banner under its words.
+const CONFLICT_MIN_W: f32 = 560.0;
+
+/// Which of two versions stays. The other one is lost, so no style changes this.
+fn conflict_banner(s: &UiState, c: &ConflictBanner, win_w: f32) -> El {
+    let t = &s.plain_theme();
+    let narrow = win_w < CONFLICT_MIN_W;
     s.focus_zones.borrow_mut().push("conflict-banner".into());
-    let look = t.look(Part::Button, None);
     let button = |key: &str, label: &str, primary: bool, reload: bool| {
         live::pressable(el().key(key.to_owned()), t)
             .px(10.0)
@@ -615,7 +631,6 @@ fn conflict_banner(s: &UiState, t: &Theme, c: &ConflictBanner) -> El {
             .radius(6.0)
             .fill(if primary { t.warning } else { t.surface_alt })
             .border(1.0, if primary { t.warning } else { t.border })
-            .wear(&look)
             .label(label.to_owned())
             .on_press(move |s: &mut UiState, tx: &mut Tx| {
                 if tx.focus_within("conflict-banner") {
@@ -627,9 +642,8 @@ fn conflict_banner(s: &UiState, t: &Theme, c: &ConflictBanner) -> El {
             })
             .child(
                 text(label)
-                    .font(look.font(TextStyle::new(11.5, 650.0)))
+                    .font(TextStyle::new(11.5, 650.0))
                     .color(if primary { t.on_warning } else { t.text })
-                    .ink(&look)
                     .nowrap(),
             )
     };
@@ -654,27 +668,34 @@ fn conflict_banner(s: &UiState, t: &Theme, c: &ConflictBanner) -> El {
             )
         }
     };
-    row()
+    let words = text(format!("⚠  {what}"))
+        .font(TextStyle::new(12.5, 550.0))
+        .color(t.warning)
+        .min_w(0.0);
+    let banner = if narrow { col() } else { row().center_y() };
+    let banner = banner
         .key("conflict-banner")
         .w_full()
+        .shrink_by(0.0)
         .px(14.0)
         .py(7.0)
         .gap(10.0)
-        .center_y()
         .fill(t.warning.alpha(0.14))
         .transition(Transition::opacity())
         .role("group")
-        .label(what.clone())
-        .child(
-            text(format!("⚠  {what}"))
-                .font(TextStyle::new(12.5, 550.0))
-                .color(t.warning)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(theirs)
-        .child(mine)
+        .label(what);
+    let banner = if narrow {
+        let choices = row().w_full().gap(10.0).flex_wrap();
+        banner
+            .child(words.w_full().wrap())
+            .child(choices.child(theirs).child(mine))
+    } else {
+        banner
+            .child(words.grow(1.0).truncate())
+            .child(theirs)
+            .child(mine)
+    };
+    s.on_plain_ground(banner).w_full()
 }
 
 /// One view of the sidebar rail's switcher: icon, label, the command that opens it, and

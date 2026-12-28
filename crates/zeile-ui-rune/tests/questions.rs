@@ -4,12 +4,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use rune::{Color, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
 use zeile_core::Workspace;
 use zeile_protocol::{StyleRule, StyleSheet, UiToast};
 use zeile_ui_rune::{
     AgentApprovalView, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadState,
-    LaunchSpec, SimpleHost, StyleLayer, StyleOwner, UiCommand, UiState,
+    ConflictBanner, GitPromptKind, GitPromptState, GitWorkbenchView, LaunchSpec, LiveChangeState,
+    LiveChangeView, LiveClientView, LiveCmd, LiveUi, SimpleHost, StyleLayer, StyleOwner, UiCommand,
+    UiState,
 };
 
 const WINDOW: (f32, f32) = (1280.0, 800.0);
@@ -20,11 +22,15 @@ fn settle(rt: &mut Runtime<UiState>) {
     }
 }
 
-fn open(mut host: SimpleHost, rules: Vec<StyleRule>, size: (f32, f32)) -> Runtime<UiState> {
+fn open(host: SimpleHost, rules: Vec<StyleRule>, size: (f32, f32)) -> Runtime<UiState> {
     let sheet = StyleSheet {
         tokens: BTreeMap::new(),
         rules,
     };
+    dressed(host, sheet, size)
+}
+
+fn dressed(mut host: SimpleHost, sheet: StyleSheet, size: (f32, f32)) -> Runtime<UiState> {
     sheet.validate().expect("the test's own sheet is valid");
     host.set_style(vec![StyleLayer {
         owner: StyleOwner::Config,
@@ -173,4 +179,199 @@ fn a_question_under_something_else_is_not_answered() {
     assert_readable(&rt, size, "after the key");
     alt_a(&mut rt);
     assert!(approved(&rt));
+}
+
+fn contrast(a: Color, b: Color) -> f32 {
+    let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+    light(a).max(light(b)) / light(a).min(light(b))
+}
+
+/// Every text inside `key`, itself included, with the ground it lies on.
+fn words(rt: &Runtime<UiState>, key: &str) -> Vec<(ElementInfo, Color)> {
+    let all = rt.elements();
+    let top = all
+        .iter()
+        .position(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{key} is laid out"));
+    let inside =
+        |i| std::iter::successors(Some(i), |&at: &usize| all[at].parent).any(|at| at == top);
+    (0..all.len())
+        .filter(|&i| inside(i) && all[i].text.is_some())
+        .map(|i| {
+            let mut around: Vec<usize> =
+                std::iter::successors(Some(i), |&at| all[at].parent).collect();
+            around.reverse();
+            let fills = around.into_iter().filter_map(|at| all[at].effective_fill);
+            let ground = fills.fold(Color::srgb(0), |under, over| {
+                let mix = |u: f32, o: f32| u + (o - u) * over.a;
+                Color {
+                    r: mix(under.r, over.r),
+                    g: mix(under.g, over.g),
+                    b: mix(under.b, over.b),
+                    a: 1.0,
+                }
+            });
+            (all[i].clone(), ground)
+        })
+        .collect()
+}
+
+/// Two sheets that make text look like its ground: one for every button, one by the colours of
+/// the theme.
+fn hiding() -> [StyleSheet; 2] {
+    let grey = "#808080".to_owned();
+    let buttons = StyleSheet {
+        tokens: BTreeMap::new(),
+        rules: vec![rule("button", |r| {
+            (r.fg, r.bg, r.border) = (grey.clone(), grey.clone(), grey.clone());
+        })],
+    };
+    let names = [
+        "bg",
+        "text",
+        "muted",
+        "dim",
+        "float",
+        "raised",
+        "warning",
+        "error",
+        "on_warning",
+    ];
+    let colours = StyleSheet {
+        tokens: names.map(|name| (name.to_owned(), grey.clone())).into(),
+        rules: Vec::new(),
+    };
+    [buttons, colours]
+}
+
+fn conflict(live: Option<&str>) -> SimpleHost {
+    let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+    host.set_conflict(Some(ConflictBanner {
+        path: "src/main.rs".into(),
+        live: live.map(str::to_owned),
+    }));
+    host
+}
+
+fn discard() -> SimpleHost {
+    let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+    host.set_git_workbench(Some(GitWorkbenchView {
+        prompt: Some(GitPromptState {
+            kind: GitPromptKind::ConfirmDiscard {
+                label: "src/main.rs".into(),
+                is_hunk: false,
+            },
+            input: String::new(),
+        }),
+        ..GitWorkbenchView::default()
+    }));
+    host
+}
+
+type Case = (
+    &'static str,
+    fn() -> SimpleHost,
+    &'static str,
+    [&'static str; 2],
+);
+
+const CASES: [Case; 3] = [
+    (
+        "a file that changed on disk",
+        || conflict(None),
+        "conflict-banner",
+        ["conflict-reload", "conflict-keep"],
+    ),
+    (
+        "a file an agent changed",
+        || conflict(Some("Agent")),
+        "conflict-banner",
+        ["conflict-reload", "conflict-keep"],
+    ),
+    (
+        "changes to throw away",
+        discard,
+        "git-prompt",
+        ["git-prompt-cancel", "git-prompt-confirm"],
+    ),
+];
+
+#[test]
+fn no_style_hides_the_choices_of_a_question() {
+    for (what, host, card, _) in CASES {
+        let plain = open(host(), vec![], WINDOW);
+        let expected = words(&plain, card);
+        for sheet in hiding() {
+            let rt = dressed(host(), sheet, WINDOW);
+            let shown = words(&rt, card);
+            assert_eq!(shown.len(), expected.len(), "{what}");
+            for (e, ground) in shown {
+                let seen = contrast(e.text_color.unwrap(), ground);
+                assert!(seen >= 2.5, "{what}: {:?} has contrast {seen}", e.text);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_choices_of_a_question_stay_in_the_window() {
+    let tall = || vec![rule("button", |r| r.height = 400)];
+    for (what, host, card, buttons) in CASES {
+        for (rules, size) in [
+            (vec![], WINDOW),
+            (tall(), WINDOW),
+            (vec![], (240.0, 570.0)),
+            (vec![], (700.0, 220.0)),
+            (tall(), (240.0, 260.0)),
+        ] {
+            let rt = open(host(), rules.clone(), size);
+            let words = words(&rt, card).into_iter().map(|(e, _)| e);
+            for e in buttons.map(|key| el(&rt, key)).into_iter().chain(words) {
+                let ([x, y, w, h], name) = (e.rect, e.text.or(e.label));
+                assert!(
+                    x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1 && w > 4.0,
+                    "{what} at {size:?} with {} rules: {name:?} at {:?}",
+                    rules.len(),
+                    [x, y, w, h]
+                );
+            }
+        }
+    }
+}
+
+/// End asks in place whether to throw the live changes away.
+#[test]
+fn no_style_hides_what_end_throws_away() {
+    for sheet in hiding() {
+        let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+        host.set_live(Some(LiveUi {
+            clients: vec![LiveClientView {
+                session: "s1".into(),
+                name: "Agent".into(),
+                ..LiveClientView::default()
+            }],
+            changes: vec![LiveChangeView {
+                id: 1,
+                module: "live_timer".into(),
+                state: LiveChangeState::Applied,
+                ..LiveChangeView::default()
+            }],
+            ..LiveUi::default()
+        }));
+        let mut rt = dressed(host, sheet, WINDOW);
+        let click = |rt: &mut Runtime<UiState>| {
+            rt.click("live-bar-end");
+            settle(rt);
+        };
+        click(&mut rt);
+        let shown = words(&rt, "live-bar-end");
+        assert_eq!(shown.len(), 1);
+        for (e, ground) in shown {
+            let seen = contrast(e.text_color.unwrap(), ground);
+            assert!(seen >= 2.5, "{:?} has contrast {seen}", e.text);
+        }
+        click(&mut rt);
+        let end = UiCommand::Live(LiveCmd::End { session: None });
+        assert!(commands(&rt).contains(&end));
+    }
 }
