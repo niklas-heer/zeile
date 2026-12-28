@@ -25,7 +25,7 @@ replacements: [
 ],
 ```
 
-It asks for no permissions, because it only sees what the popup shows.
+It needs no permissions, because it only sees what the popup shows. Zeile still asks you once whether it may run, and lists "No access".
 
 ## Make your own
 

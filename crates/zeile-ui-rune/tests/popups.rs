@@ -753,3 +753,32 @@ fn what_a_plugin_draws_in_a_popup_looks_like_that_popup() {
     assert!(inside.iter().any(|e| close(e.fill, blue)));
     assert!(!rt.elements().iter().any(|e| close(e.fill, red)));
 }
+
+#[test]
+fn a_long_detail_leaves_room_for_the_name() {
+    let mut host = editor();
+    let signature = "record SelectionChange { buffer_id: Int, ranges: List<SelectionSpec> }";
+    let detail = format!("{signature}\nWhat `set_selections` takes.");
+    let row = move |_: &PopupData| {
+        Some(UiDocument {
+            roots: vec![0, 1],
+            nodes: vec![
+                UiNode::list_item("long", "editor.SelectionChange", &detail),
+                UiNode::list_item("short", "editor.SelectionChange.ranges", "12"),
+            ],
+            ..UiDocument::default()
+        })
+    };
+    host.set_popup("completion", Box::new(row));
+    host.set_overlay(Some(completion(2, 0)));
+    let rt = runtime(host);
+    let name = text(&rt, "editor.SelectionChange").rect;
+    let first_line = text(&rt, signature).rect;
+    assert!(name[2] > 120.0, "the name is whole: {name:?}");
+    assert!(
+        first_line[2] >= 48.0 && first_line[3] < 24.0,
+        "{first_line:?}"
+    );
+    let right = |r: [f32; 4]| r[0] + r[2];
+    assert!(right(first_line) <= right(text(&rt, "12").rect) + 1.0);
+}

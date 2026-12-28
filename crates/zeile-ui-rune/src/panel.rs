@@ -2033,8 +2033,11 @@ fn slider_widget<S: 'static>(
     .child(track)
 }
 
-/// One row of a list or tree: nesting, icon, truncated label, the whole detail on the
-/// right. The active row carries a soft accent wash and a 2pt bar at its left edge.
+/// A detail of a list row up to this long, such as a count or a time, is never cut.
+const SHORT_DETAIL: usize = 16;
+
+/// One row of a list or tree: nesting, icon, truncated label, the first line of the detail on
+/// the right. The active row carries a soft accent wash and a 2pt bar at its left edge.
 fn list_item(t: &Theme, n: &UiNode, pressable: bool) -> El {
     let indent = n.indent_level() as f32 * LIST_INDENT;
     let icon_name = valid_icon(n);
@@ -2091,27 +2094,33 @@ fn list_item(t: &Theme, n: &UiNode, pressable: bool) -> El {
     if !icon_name.is_empty() {
         r = r.child(icons::glyph(icon_name, 14.0, tint).ink_face(&look, shown));
     }
-    r.child(
-        text(n.text.clone())
-            .font(look.font(TextStyle::new(12.5, if n.active { 600.0 } else { 450.0 })))
-            .color(if n.active || n.face == Face::Default {
-                t.text
-            } else {
-                t.proto_face(n.face)
-            })
-            .ink_face(&look, shown)
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .truncate(),
-    )
-    .children((!n.detail.is_empty()).then(|| {
-        text(n.detail.clone())
+    let mut name = text(n.text.clone())
+        .font(look.font(TextStyle::new(12.5, if n.active { 600.0 } else { 450.0 })))
+        .color(if n.active || n.face == Face::Default {
+            t.text
+        } else {
+            t.proto_face(n.face)
+        })
+        .ink_face(&look, shown)
+        .shrink()
+        .min_w(0.0)
+        .truncate();
+    let line = n.detail.lines().next();
+    let long = line.is_some_and(|line| line.chars().count() > SHORT_DETAIL);
+    if !long {
+        name = name.grow(1.0);
+    }
+    r.child(name).children(line.map(|line| {
+        let detail = text(line.to_owned())
             .font(TextStyle::new(11.0, 500.0).mono())
             .color(t.dim)
-            .ink(&look)
-            .shrink_by(0.0)
-            .nowrap()
+            .ink(&look);
+        if long {
+            // What the name leaves.
+            detail.grow(1.0).min_w(0.0).truncate()
+        } else {
+            detail.shrink_by(0.0).nowrap()
+        }
     }))
 }
 
