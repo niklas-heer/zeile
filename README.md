@@ -8,6 +8,10 @@
 
 [Watch on YouTube](https://youtu.be/-THCfU3mV8U) · [Watch with the transcript](https://zeile.nheer.io/watch/) · Jump to [changing the file switcher](https://zeile.nheer.io/watch/?t=40) and [editing Markdown by dragging a chart](https://zeile.nheer.io/watch/?t=160).
 
+<a href="https://youtu.be/7AA0tN7sp44"><img src="site/public/assets/v17/watch.webp" width="560" alt="Watch I asked my text editor for a schema diagram, a 1 minute 26 second video about Zeile 1.7"></a>
+
+[See Zeile 1.7 on YouTube](https://youtu.be/7AA0tN7sp44): an agent builds a diagram of an SQL schema inside the editor. Drag a line between two tables, and Zeile writes the foreign key into the file.
+
 Upgrading? Keep your settings and plugins. The [compatibility guide](docs/compatibility.md) explains how to check your code against Zeile 1.7.
 
 ## Install
