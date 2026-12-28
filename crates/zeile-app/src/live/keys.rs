@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use zeile_core::{
-    CommandId, Displaced, KeyInput, KeyLayer, Keymap, KeymapError, KeymapPreset, Mode, Severity,
-    parse_binding,
+    CommandId, Displaced, KeyAction, KeyInput, KeyLayer, KeyTrie, Keymap, KeymapError,
+    KeymapPreset, Mode, Severity, parse_binding,
 };
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::CapabilitySummary;
@@ -814,87 +814,164 @@ impl Controller {
     }
 
     /// Writes the keys of `session`, or of all of them, into the person's `keybindings`,
-    /// because the person said so. A config they wrote themselves stays as it is, and they
-    /// learn what to add.
+    /// because the person said so. Only keys that work now and go on the same from there are
+    /// written, and the person learns which ones are not. A config they wrote themselves
+    /// stays as it is, and they learn what to add.
     pub(super) fn keep_live_keys(&mut self, session: &str) {
+        if self.live.paused {
+            self.status(Severity::Info, "Resume live changes to keep the keys");
+            return;
+        }
+        self.settle_layers();
         let preset = self.ws.keymap().preset();
-        let mut keys: BTreeMap<String, String> = BTreeMap::new();
+        let mut keys = Wishes::new();
+        let mut work = BTreeSet::new();
+        let mut off = BTreeSet::new();
+        // A live module is gone at the next start, and what a key does with it.
+        let mut not_yet = BTreeSet::new();
         for (id, own) in self.keys_in_order() {
-            if session.is_empty() || id == session {
-                let wants = own.into_iter().map(|(k, c)| (k, Some(c))).collect();
-                fold(&mut keys, &wants, preset);
+            for (key, command) in own {
+                if !session.is_empty() && id != session {
+                    continue;
+                }
+                if !self.is_in_force(&key, &command) {
+                    off.insert(key);
+                } else if let Some(module) = self.live_plugin_of(&command) {
+                    not_yet.insert(module);
+                } else if work.insert(key_of(&key, preset)) {
+                    keys.insert(key, Some(command));
+                }
             }
         }
-        // A live module is gone at the next start, and what a key does with it.
-        let live = |command: &String| self.live_plugin_of(command);
-        let not_yet: BTreeSet<String> = keys.values().filter_map(live).collect();
-        keys.retain(|_, command| self.live_plugin_of(command).is_none());
-        if self.live.paused || keys.is_empty() {
-            let why = if self.live.paused {
-                "Resume live changes to keep the keys"
-            } else if not_yet.is_empty() {
-                "No session bound a key"
+        // The same key of two sessions is left out only when neither works.
+        off.retain(|key| !work.contains(&key_of(key, preset)));
+        let under = self.leave_unkeepable(&mut keys);
+        let left = left_out(&off, &under, &not_yet);
+        if keys.is_empty() {
+            let why = if left.is_empty() {
+                "No session bound a key".to_owned()
             } else {
-                "Keep the module first. Its keys belong to it"
+                left
             };
             self.status(Severity::Info, why);
             return;
         }
         if self.config_is_handwritten() {
-            let lines: Vec<String> = keys
+            let mut lines: Vec<String> = keys
                 .iter()
-                .map(|(key, command)| format!("{key:?}: {command:?},"))
+                .map(|(key, command)| format!("{key:?}: {:?},", command.as_deref().unwrap_or("")))
                 .collect();
+            lines.extend((!left.is_empty()).then_some(left));
             let title = "Add this to keybindings in config.mr to keep the keys";
             self.toast_config_lines(title, &lines.join("\n"));
             return;
         }
         let mut next = self.config.config().clone();
-        let wants: Wishes = keys
-            .iter()
-            .map(|(k, c)| (k.clone(), Some(c.clone())))
-            .collect();
-        fold(&mut next.keybindings, &wants, preset);
+        fold(&mut next.keybindings, &keys, preset);
         if !self.commit_config(&next) {
             return;
         }
-        for own in &mut self.live.sessions.list {
-            own.keys
-                .retain(|key, command| keys.get(key) != Some(command));
+        self.keys_kept(&all_keys(keys.keys(), preset));
+        self.sweep_sessions();
+        self.live.changed();
+        let mut detail = "They are in your config.mr now.".to_owned();
+        if !left.is_empty() {
+            detail = format!("{detail} {left}");
         }
-        let kept = |wants: &Wishes| {
-            wants
-                .iter()
-                .all(|(key, command)| command.is_none() || command.as_ref() == keys.get(key))
+        self.toast("success", "Kept the keys", &detail);
+    }
+
+    /// Whether `key` runs `command` now, as its session means it.
+    fn is_in_force(&self, key: &str, command: &str) -> bool {
+        let km = self.ws.keymap();
+        let Ok((mode, keys)) = parse_binding(key, km.preset()) else {
+            return false;
         };
-        let gone: Vec<u64> = self
-            .live
-            .keys
-            .changes
+        match (km.lookup(mode, &keys), live_binding(command)) {
+            (Some(KeyTrie::Leaf(KeyAction::Command(now))), Some((command, _))) => *now == command,
+            (None, _) => command == "no_op",
+            _ => false,
+        }
+    }
+
+    /// Takes the keys out of `keys` that `config.mr` may not have, or that would not do the
+    /// same from there, and returns them.
+    fn leave_unkeepable(&self, keys: &mut Wishes) -> BTreeSet<String> {
+        if keys.is_empty() || self.can_keep(keys) {
+            return BTreeSet::new();
+        }
+        let mut left = BTreeSet::new();
+        for (key, command) in std::mem::take(keys) {
+            keys.insert(key.clone(), command);
+            if !self.can_keep(keys) {
+                keys.remove(&key);
+                left.insert(key);
+            }
+        }
+        left
+    }
+
+    /// Whether every key means the same with `keys` in the config and no longer live, and
+    /// none of them takes a protected one.
+    fn can_keep(&self, keys: &Wishes) -> bool {
+        let preset = self.ws.keymap().preset();
+        let kept = all_keys(keys.keys(), preset);
+        let without = |all: &BTreeMap<String, String>| {
+            let mut rest = all.clone();
+            rest.retain(|key, _| !kept.contains(&key_of(key, preset)));
+            rest
+        };
+        let config = &self.config.config().keybindings;
+        let bindings: BTreeMap<String, String> = keys
             .iter()
-            .filter(|(id, change)| {
-                let applied = |c: &Change| c.id == **id && c.state == LiveChangeState::Applied;
-                self.live.changes.iter().any(applied) && kept(&change.wants)
-            })
-            .map(|(id, _)| *id)
+            .filter_map(|(key, command)| Some((key.clone(), command.clone()?)))
             .collect();
+        let mut home = self.keymap_with(preset, &without(config)).0;
+        let layer = KeyLayer::parse("", &bindings, preset, live_binding);
+        if layer.and_then(|layer| home.apply_layer(&layer)).is_err() {
+            return false;
+        }
+        let mut next = config.clone();
+        fold(&mut next, keys, preset);
+        let live: Vec<_> = self
+            .live_key_layers()
+            .iter()
+            .map(|(owner, keys)| (owner.clone(), without(keys)))
+            .collect();
+        let after = self.keymap_over(self.keymap_with(preset, &next).0, &live);
+        let now = self.ws.keymap();
+        [Mode::Normal, Mode::Insert, Mode::Select]
+            .into_iter()
+            .all(|mode| now.bindings(mode) == after.bindings(mode))
+    }
+
+    /// `kept` are the person's own now. No session has them any more, and undo leaves them
+    /// alone.
+    fn keys_kept(&mut self, kept: &BTreeSet<Key>) {
+        let preset = self.ws.keymap().preset();
+        let others = |key: &String| !kept.contains(&key_of(key, preset));
+        for own in &mut self.live.sessions.list {
+            own.keys.retain(|key, _| others(key));
+            own.allowed.retain(|lost| others(&lost.raw()));
+        }
+        let mut gone = Vec::new();
+        for (id, change) in &mut self.live.keys.changes {
+            let applied = |c: &Change| c.id == *id && c.state == LiveChangeState::Applied;
+            if !self.live.changes.iter().any(applied) {
+                continue;
+            }
+            let all = change.wants.len();
+            change.wants.retain(|key, _| others(key));
+            change.before.retain(|key, _| others(key));
+            if change.wants.len() < all && change.wants.values().all(Option::is_none) {
+                gone.push(*id);
+            }
+        }
         for id in gone {
             self.drop_key_change(id);
         }
         self.live.keys.rev += 1;
         self.settle_layers();
-        self.sweep_sessions();
-        self.live.changed();
-        let detail = if not_yet.is_empty() {
-            "They are in your config.mr now.".to_owned()
-        } else {
-            let names: Vec<&str> = not_yet.iter().map(|name| bare(name)).collect();
-            format!(
-                "They are in your config.mr now, except the ones of {}. Keep that first.",
-                names.join(", ")
-            )
-        };
-        self.toast("success", "Kept the keys", &detail);
     }
 
     fn keys_in_order(&self) -> Vec<(String, BTreeMap<String, String>)> {
@@ -956,6 +1033,32 @@ impl Controller {
         }
         self.live.keys.rev += 1;
     }
+}
+
+/// Which keys Keep did not write, and why.
+fn left_out(
+    off: &BTreeSet<String>,
+    under: &BTreeSet<String>,
+    not_yet: &BTreeSet<String>,
+) -> String {
+    let named = |keys: &BTreeSet<String>| {
+        let keys: Vec<String> = keys.iter().map(|key| format!("`{key}`")).collect();
+        keys.join(", ")
+    };
+    let mut left = Vec::new();
+    if !off.is_empty() {
+        left.push(format!("Left out, not in force now: {}.", named(off)));
+    }
+    if !under.is_empty() {
+        let keys = named(under);
+        left.push(format!("Left out, not the same from config.mr: {keys}."));
+    }
+    if !not_yet.is_empty() {
+        let names: Vec<&str> = not_yet.iter().map(|name| bare(name)).collect();
+        let names = names.join(", ");
+        left.push(format!("Left out, keys of {names}. Keep that first."));
+    }
+    left.join(" ")
 }
 
 /// A change of keys in one line.

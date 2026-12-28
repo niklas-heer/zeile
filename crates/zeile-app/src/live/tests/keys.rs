@@ -450,6 +450,36 @@ fn a_clipboard_shortcut_is_not_free() {
 }
 
 #[test]
+fn keep_writes_no_key_that_is_refused() {
+    let mut w = Window::open("keys-keep-refused");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.binds(&mut agent, &[("insert:C-y", Some("move_down"))]);
+    w.c.switch_keymap_command(zeile_core::KeymapPreset::VsCode);
+    assert_eq!(w.bound("insert:C-y").as_deref(), Some("redo"));
+    w.press(LiveCmd::Keep {
+        module: Some("keys:".into()),
+    });
+    assert!(!w.config().contains("C-y"), "{}", w.config());
+    w.c.command(UiCommand::PauseOverrides);
+    assert_eq!(w.bound("insert:C-y").as_deref(), Some("redo"));
+}
+
+#[test]
+fn after_keep_the_same_command_wins() {
+    let mut w = Window::open("keys-keep-winner");
+    let mut one = w.granted("One", INTERFACE);
+    let mut two = w.granted("Two", INTERFACE);
+    w.binds(&mut one, &[("C-y", Some("move_up"))]);
+    w.binds(&mut two, &[("C-y", Some("move_down"))]);
+    w.say_yes();
+    w.frame();
+    w.press(LiveCmd::Keep {
+        module: Some("keys:".into()),
+    });
+    assert_eq!(w.bound("C-y").as_deref(), Some("move_down"));
+}
+
+#[test]
 fn another_agent_takes_over_no_key_and_no_yes() {
     let mut w = Window::open("keys-handover");
     let link = w.c.live_link("t1", INTERFACE).unwrap();
@@ -480,6 +510,12 @@ fn backspace_over_a_marked_region_always_deletes() {
         let e = w.refused(&mut agent, bind(&[(key, Some("move_down"))]));
         assert!(e.message.contains("always works"), "{key}: {}", e.message);
     }
+}
+
+fn keep(w: &mut Window) {
+    w.press(LiveCmd::Keep {
+        module: Some("keys:".into()),
+    });
 }
 
 fn write_config(w: &mut Window, keybindings: &str) {
@@ -726,6 +762,44 @@ fn a_request_is_measured_before_it_is_read() {
     let status = w.binds(&mut agent, &[("C-y", None), ("d", None)]);
     assert!(status.keys_waiting.is_empty(), "{status:?}");
     assert_eq!(status.keys.len(), 100);
+}
+
+#[test]
+fn keep_names_the_keys_it_left_out() {
+    let mut w = Window::open("keys-keep-left");
+    let mut agent = w.granted("Agent", INTERFACE);
+    // A plugin lies over the config, so a key it has cannot be kept there.
+    let source = binder(r#""C-t": "mark""#);
+    w.c.plugins.load_from_source("mine", &source).unwrap();
+    w.c.plugins.approve_plugin("mine").unwrap();
+    w.frame();
+    let keys = [("C-t", Some("move_down")), ("C-y", Some("toggle_zen_mode"))];
+    w.binds(&mut agent, &keys);
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.bound("C-t").as_deref(), Some("move_down"));
+    keep(&mut w);
+    let config = w.config();
+    assert!(config.contains(r#""C-y": "toggle_zen_mode""#), "{config}");
+    assert!(!config.contains("C-t"), "{config}");
+    let toasts = w.c.toasts();
+    let told = toasts.iter().find(|t| t.title == "Kept the keys").unwrap();
+    assert!(told.detail.contains("`C-t`"), "{}", told.detail);
+    assert!(!told.detail.contains("`C-y`"), "{}", told.detail);
+    assert_eq!(w.bound("C-t").as_deref(), Some("move_down"), "still live");
+    assert_eq!(w.status(&mut agent).keys.len(), 1);
+}
+
+#[test]
+fn undo_after_keep_leaves_the_kept_keys_alone() {
+    let mut w = Window::open("keys-keep-undo");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.binds(&mut agent, &[("C-y", Some("move_up"))]);
+    w.binds(&mut agent, &[("C-y", Some("move_down"))]);
+    keep(&mut w);
+    assert!(w.ui().changes.is_empty());
+    assert_eq!(w.bound("C-y").as_deref(), Some("move_down"));
+    assert!(w.status(&mut agent).keys.is_empty());
 }
 
 #[test]

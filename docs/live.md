@@ -190,7 +190,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Resume** | Brings them back. | `:live resume` |
 | **Keep** | Turns live modules into plugins after you approve them. Nothing is written to your plugins folder before that. If only the look changed, it writes that to `config.mr`. | `:live keep` |
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
-| **Keep the keys** | Writes the keys a client bound to `keybindings` in `config.mr`. Click a change of keys in the bar to find this button. | `:live keep keys` |
+| **Keep the keys** | Writes the keys a client bound to `keybindings` in `config.mr`. A key that does not work now, or would not do the same from there, is left out, and Zeile names it. Click a change of keys in the bar to find this button. | `:live keep keys` |
 | **End** | Stops the agents, disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
 `Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) works at any time and in every window, also while Zeile asks you something. It switches off the styles, keys, command changes and popups of every plugin and pauses live changes. What you set in `config.mr` stays. Use it when something gets in your way. Press it again to bring everything back. If live changes were paused before, they stay paused. If a client is just asking to connect, this also denies it.
