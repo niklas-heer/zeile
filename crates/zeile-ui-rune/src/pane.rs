@@ -729,17 +729,25 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         Some(h) => viewport.h(row_aligned_height(h, line_h)),
         None => viewport.grow(1.0).min_h(0.0),
     };
-    col()
+    let mut body = col()
         .key(body_key(pane_id))
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .fill(t.bg)
-        .on_secondary_press(move |s: &mut UiState, p: rune::PointerPress, _: &mut Tx| {
-            crate::surface::open_menu(s, pane_id, p);
-        })
-        .on_drag(move |s: &mut UiState, d: &mut Drag, tx: &mut Tx| pointer::drag(s, pane_id, d, tx))
-        .child(viewport.child(list))
+        .fill(t.bg);
+    if s.reader.on() {
+        // The reader's field is as tall as its text.
+        body = body.clip_rounded(0.0);
+        if pane_id == s.host.workspace().active_pane_id() {
+            body = body.drawn_rect_into(&s.body_at);
+        }
+    }
+    body.on_secondary_press(move |s: &mut UiState, p: rune::PointerPress, _: &mut Tx| {
+        crate::surface::open_menu(s, pane_id, p);
+    })
+    .on_drag(move |s: &mut UiState, d: &mut Drag, tx: &mut Tx| pointer::drag(s, pane_id, d, tx))
+    .child(viewport.child(list))
+    .children(crate::reader::document(s, pane_id))
 }
 
 /// The key of a pane's body, measured for its height.
@@ -787,6 +795,16 @@ pub(crate) struct TextOrigin {
     pub(crate) advance: f32,
 }
 
+/// Leaves `text` out of what a screen reader hears: it reads the whole text elsewhere
+/// ([`crate::reader`]).
+fn unread(s: &UiState, text: El) -> El {
+    if s.reader.on() {
+        text.a11y_hidden()
+    } else {
+        text
+    }
+}
+
 /// What a row on screen drew, to turn a place in its text back into a buffer offset.
 pub(crate) struct HitRow {
     pub(crate) spec: RowSpec,
@@ -807,8 +825,11 @@ fn caret_column(spec: &RowSpec) -> Option<usize> {
 
 /// A zero-ink marker at the caret that owns the input method, so candidate windows open at
 /// the caret rather than at the start of the row.
-fn ime_marker(x: f32, y: f32, h: f32) -> El {
-    el().absolute(x.max(0.0), y).size(2.0, h).ime_cursor()
+fn ime_marker(s: &UiState, x: f32, y: f32, h: f32) -> El {
+    el().absolute(x.max(0.0), y)
+        .size(2.0, h)
+        .ime_cursor()
+        .drawn_rect_into(&s.caret_at)
 }
 
 fn render_row(s: &UiState, pane_id: PaneId, row_idx: usize) -> El {
@@ -970,6 +991,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     .key(key.clone())
     .nowrap()
     .shrink_by(0.0);
+    let body = unread(s, body);
     // A line the followed agent just edited: a violet wash and a glowing left edge.
     let agent_edit = s.host.agent_follow().is_some_and(|b| {
         ws.pane(pane_id)
@@ -1054,7 +1076,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     }
     if focused && let Some(col) = caret_col {
         let x = text_x + col as f32 * m.char_w - sx;
-        r = r.child(ime_marker(x, 3.0, (m.line_h - 6.0).max(2.0)));
+        r = r.child(ime_marker(s, x, 3.0, (m.line_h - 6.0).max(2.0)));
     }
     let origin = TextOrigin {
         x: text_x - sx,
@@ -1139,7 +1161,7 @@ fn gutter(
         .child(el().w(4.0))
         .child(mark)
         .child(el().w(MARK_W - 7.0))
-        .child(row().w(m.gutter_w()).justify_end().child(number))
+        .child(row().w(m.gutter_w()).justify_end().child(unread(s, number)))
         .child(el().w(TEXT_GAP - FOLD_W))
         .child(fold_col)
 }
@@ -1179,6 +1201,7 @@ fn generated_row(
     .key(key.clone())
     .nowrap()
     .shrink_by(0.0);
+    let body = unread(s, body);
     let indent = 14.0 + f32::from(depth) * 16.0;
     let bg = if spec.is_active && focused {
         t.accent_soft
@@ -1211,6 +1234,7 @@ fn generated_row(
         && let Some(col) = caret_column(&spec)
     {
         r = r.child(ime_marker(
+            s,
             indent + col as f32 * m.char_w - sx,
             3.0,
             (m.line_h - 6.0).max(2.0),
@@ -1283,6 +1307,7 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
     if spec.hanging_indent_px > 0.0 {
         body = body.hanging_indent(spec.hanging_indent_px);
     }
+    let body = unread(s, body);
     let mut content = row().w_full().gap(10.0).items_start();
     let mut lead = 0.0;
     match &spec.kind {
@@ -1373,7 +1398,7 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
         // Proportional rows only know an estimate; the candidate window still opens on the
         // caret's line instead of the row's left edge.
         let x = MD_PAD_X + lead + col as f32 * advance;
-        r = r.child(ime_marker(x, pt, size * 1.3));
+        r = r.child(ime_marker(s, x, pt, size * 1.3));
     }
     let origin = TextOrigin {
         x: MD_PAD_X + lead,

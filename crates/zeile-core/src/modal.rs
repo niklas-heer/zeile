@@ -4037,6 +4037,31 @@ impl Workspace {
         true
     }
 
+    /// Selects exactly `range` and enters Select mode.
+    pub fn select_range(&mut self, range: SelectionRange) -> bool {
+        let Some(text) = self.active_text() else {
+            return false;
+        };
+        let range = SelectionRange::new(text.snap(range.anchor), text.snap(range.head));
+        self.mouse_select(range);
+        true
+    }
+
+    /// Puts `text` in place of `range`, as one edit, with the caret behind it.
+    pub fn replace_range(&mut self, range: SelectionRange, text: &str) -> CommandOutcome {
+        let outcome = self.edit(|t, _, _| {
+            let edit = Edit::new(t.snap(range.start()), t.snap(range.end()), text);
+            let behind = ByteOffset(edit.start.0 + text.len());
+            let changes = ChangeSet::new(vec![edit]).ok()?;
+            Some((changes, Some(SelectionSet::single(behind))))
+        });
+        if self.mode == Mode::Select {
+            self.mode = self.resting_mode();
+        }
+        self.finish_command();
+        outcome
+    }
+
     /// Replaces the selections with `range` and enters Select mode, closing
     /// an Insert-mode undo group or an open prompt first.
     fn mouse_select(&mut self, range: SelectionRange) {

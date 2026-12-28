@@ -70,8 +70,18 @@ fn window_of(len: usize, selected: usize, visible: usize) -> std::ops::Range<usi
     start..(start + visible).min(len)
 }
 
-fn query_line(t: &Theme, prompt: &str, query: &str, status: &str) -> El {
+/// `label` says to a screen reader what the field is for, `chosen` is the key of the row below
+/// that Enter would take.
+fn query_line(
+    t: &Theme,
+    prompt: &str,
+    query: &str,
+    status: &str,
+    label: &str,
+    chosen: Option<String>,
+) -> El {
     row()
+        .child(crate::reader::prompt(label, query, chosen))
         .w_full()
         .h(34.0)
         .px(10.0)
@@ -103,6 +113,7 @@ fn query_line(t: &Theme, prompt: &str, query: &str, status: &str) -> El {
                 .clip_x()
                 .children((!query.is_empty()).then(|| {
                     text(query.to_owned())
+                        .a11y_hidden()
                         .font(TextStyle::new(13.5, 450.0))
                         .color(t.text)
                         .nowrap()
@@ -128,6 +139,8 @@ fn list_row(t: &Theme, key: String, selected: bool, index: usize) -> El {
                 Color::TRANSPARENT
             })
             .hover_fill(if selected { t.accent_soft } else { t.raised })
+            .role("option")
+            .a11y_selected(selected)
             .on_press(move |s: &mut UiState| s.host.command(UiCommand::OverlayPick(index))),
     )
 }
@@ -239,7 +252,14 @@ fn picker(t: &Theme, p: &PickerOverlay, window_w: f32, features: CodeFeatures) -
     let header = col()
         .w_full()
         .gap(8.0)
-        .child(query_line(t, prompt, &p.query, &p.status))
+        .child(query_line(
+            t,
+            prompt,
+            &p.query,
+            &p.status,
+            &p.title,
+            (!p.rows.is_empty()).then(|| format!("picker-row-{}", p.selected)),
+        ))
         .children(
             matches!(p.kind, PickerKind::Commands | PickerKind::Files).then(|| prefix_hints(t)),
         );
@@ -335,8 +355,14 @@ fn preview_pane(t: &Theme, pv: &PalettePreview, features: CodeFeatures) -> El {
 }
 
 fn search(t: &Theme, s: &SearchOverlay) -> El {
-    let mut card =
-        panel_card(t, "search-card", 760.0).child(query_line(t, "#", &s.query, &s.status));
+    let mut card = panel_card(t, "search-card", 760.0).child(query_line(
+        t,
+        "#",
+        &s.query,
+        &s.status,
+        "Search in files",
+        (!s.rows.is_empty()).then(|| format!("search-row-{}", s.selected)),
+    ));
     for i in window(s.rows.len(), s.selected) {
         let r = &s.rows[i];
         let sel = i == s.selected;
@@ -496,7 +522,7 @@ fn prompt(t: &Theme, p: &PromptOverlay) -> El {
                         .color(t.dim),
                 ),
         )
-        .child(query_line(t, &p.label, &p.input, ""));
+        .child(query_line(t, &p.label, &p.input, "", &p.label, None));
     scrim(t, "overlay-prompt", true).pt(84.0).child(card)
 }
 
@@ -602,7 +628,16 @@ fn theme_picker(t: &Theme, p: &ThemePickerOverlay, height: f32) -> El {
                         .child(icons::glyph("x", 13.0, t.dim)),
                 ),
         )
-        .child(query_line(t, "theme", &p.query, &p.status))
+        .child(query_line(
+            t,
+            "theme",
+            &p.query,
+            &p.status,
+            "Theme",
+            shown
+                .contains(&p.selected)
+                .then(|| format!("theme-row-{}", p.selected)),
+        ))
         .child(
             row()
                 .gap(6.0)
@@ -722,6 +757,8 @@ fn theme_row(t: &Theme, r: &ThemeRow, i: usize, sel: bool) -> El {
     motion::quick(
         col()
             .key(format!("theme-row-{i}"))
+            .role("option")
+            .a11y_selected(sel)
             .w_full()
             .padding(6.0)
             .gap(6.0)
@@ -1377,7 +1414,14 @@ fn environment_import(t: &Theme, p: &EnvironmentImportOverlay, window_w: f32) ->
         .w_full()
         .min_w(0.0)
         .gap(5.0)
-        .child(query_line(t, "Profile", &p.profile_name, name_status));
+        .child(query_line(
+            t,
+            "Profile",
+            &p.profile_name,
+            name_status,
+            "Profile",
+            None,
+        ));
     if p.name_exists {
         name_section = name_section.child(
             row()

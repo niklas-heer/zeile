@@ -1,4 +1,4 @@
-# Accessibility: reaching plugin controls from the keyboard
+# Accessibility: keyboard and screen readers
 
 Press F6 to reach plugin controls without a mouse.
 The route uses F6, which no keymap preset binds, so Vim, Helix, VS Code and Zed keys all keep
@@ -73,3 +73,14 @@ Panels that share a column can become tabs. F6 stops at the tabs. Choose one wit
 In a small window the panels fold into a bar above the status line. F6 stops at this bar too. Choose a name with Tab and press Enter. The panel opens over your code and takes the focus. Escape folds it and returns to the editor. If you are in a text field of the panel, the first Escape leaves the field.
 
 Agent Studio, Git Workbench and Config Studio keep their own shortcuts while they fill the window.
+
+## Screen readers
+
+While a screen reader or another assistive tool is running, Zeile gives it each text pane as one text field. The field has the name of the file, the source text, the caret and the selection. A reader can follow the caret by character, word and line, move it, select text and type into the file. Rich Markdown is read as its source.
+
+- Zeile says the new mode when you switch between Normal, Insert and Select.
+- In Normal mode the block cursor counts as a caret. A selection is longer than one character.
+- In the command palette, the pickers and the `:` line, the reader follows the text you type and the chosen row.
+- In files over 64 KB, the field holds about 32 KB around the caret. It moves along with the caret.
+
+Zeile adds the field only while something reads the window. The suggestions while you type, Agent Studio, Git Workbench and Config Studio do not report a cursor position yet.

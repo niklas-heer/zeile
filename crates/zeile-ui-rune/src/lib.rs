@@ -26,6 +26,7 @@ mod overlay;
 mod pane;
 mod panel;
 mod pointer;
+mod reader;
 mod ruler;
 mod settings;
 mod shortcuts;
@@ -375,6 +376,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     s.now.set(now);
     clipboard::sync(s, tx);
     show_open_dialog(s, tx);
+    changed |= reader::poll(s, tx);
     follow_caret(s, tx);
     sync_pane_scroll(s, tx);
     follow_canvas_selection(s, tx);

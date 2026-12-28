@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zeile_core::{
-    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, Mode, PaneId, ProjectionKind, SplitAxis,
-    Workspace,
+    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, Mode, PaneId, ProjectionKind,
+    SelectionRange, SplitAxis, Workspace,
 };
 use zeile_display::{
     BufferDecorations, DisplayFace, RulerMark, RulerSources, StyledRun, collect_ruler_marks,
@@ -562,6 +562,17 @@ pub enum UiCommand {
     TripleClickLine {
         pane: PaneId,
         offset: ByteOffset,
+    },
+    /// A screen reader moves the caret or selects: exactly `range`, a caret when it is empty.
+    SelectRange {
+        pane: PaneId,
+        range: SelectionRange,
+    },
+    /// Text from a screen reader or from dictation, in place of `range`.
+    ReplaceRange {
+        pane: PaneId,
+        range: SelectionRange,
+        text: String,
     },
     /// Extend the primary selection to `offset` while the pointer drags.
     DragSelectCell {

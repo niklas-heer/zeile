@@ -198,6 +198,11 @@ pub struct UiState {
     pub(crate) clipboard: crate::clipboard::Clipboard,
     /// The rows drawn last, for clicks and drags in their text.
     hit_rows: RefCell<HashMap<(PaneId, usize), Rc<crate::pane::HitRow>>>,
+    pub(crate) reader: crate::reader::Reader,
+    /// Where the caret of the pane with the focus was drawn, in window points.
+    pub(crate) caret_at: Live<[f32; 4]>,
+    /// Where the body of that pane was drawn.
+    pub(crate) body_at: Live<[f32; 4]>,
     /// The mouse button is down in a pane's text.
     pub(crate) text_drag: Option<crate::pointer::TextDrag>,
     pub(crate) inspect: crate::inspect::Inspect,
@@ -257,6 +262,9 @@ impl UiState {
             guide: Default::default(),
             clipboard: Default::default(),
             hit_rows: Default::default(),
+            reader: Default::default(),
+            caret_at: Live::new([0.0; 4]),
+            body_at: Live::new([0.0; 4]),
             text_drag: None,
             dock: crate::dock::DockState::default(),
             extra_docks: Default::default(),
@@ -439,6 +447,13 @@ impl UiState {
     pub fn host_as<T: EditorHost>(&self) -> Option<&T> {
         let any: &dyn Any = self.host.as_ref();
         any.downcast_ref::<T>()
+    }
+
+    /// Where the caret was drawn, `[x, y, w, h]` in window points (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn caret_drawn(&self) -> [f32; 4] {
+        self.caret_at.get()
     }
 
     /// The host as its concrete type, mutably.

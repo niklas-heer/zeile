@@ -363,6 +363,14 @@ fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             row()
                 .gap(2.0)
                 .center_y()
+                .child(crate::reader::prompt(
+                    match cl.kind {
+                        PromptKind::Command => "Command",
+                        PromptKind::Search => "Search",
+                    },
+                    &cl.input,
+                    None,
+                ))
                 .child(
                     text(prefix)
                         .font(TextStyle::new(12.5, 800.0).mono())
@@ -370,6 +378,7 @@ fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                 )
                 .child(
                     text(format!("{}▏", cl.input))
+                        .a11y_hidden()
                         .font(TextStyle::new(12.5, 500.0).mono())
                         .color(t.text)
                         .nowrap(),

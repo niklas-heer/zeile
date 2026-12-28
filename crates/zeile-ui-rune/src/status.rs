@@ -266,6 +266,14 @@ fn status_center(s: &UiState, t: &Theme) -> El {
         return center.child(
             row()
                 .key("command-line")
+                .child(crate::reader::prompt(
+                    match cl.kind {
+                        PromptKind::Command => "Command",
+                        PromptKind::Search => "Search",
+                    },
+                    &cl.input,
+                    None,
+                ))
                 .gap(2.0)
                 .center_y()
                 .min_w(0.0)
@@ -276,6 +284,7 @@ fn status_center(s: &UiState, t: &Theme) -> El {
                 )
                 .child(
                     text(format!("{}▏", cl.input))
+                        .a11y_hidden()
                         .font(TextStyle::new(12.0, 500.0).mono())
                         .color(t.text)
                         .min_w(0.0)

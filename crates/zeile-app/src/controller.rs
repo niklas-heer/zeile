@@ -3844,6 +3844,20 @@ impl EditorHost for Controller {
             UiCommand::TripleClickLine { pane, offset } => {
                 self.pointer_select(pane, offset, PointerSelect::Line);
             }
+            UiCommand::SelectRange { pane, range } if range.is_empty() => {
+                self.click(pane, range.head);
+            }
+            UiCommand::SelectRange { pane, range } => {
+                self.ws.focus_pane(pane);
+                self.ws.select_range(range);
+                self.note_focus();
+            }
+            UiCommand::ReplaceRange { pane, range, text } => {
+                self.ws.focus_pane(pane);
+                let out = self.ws.replace_range(range, &text);
+                self.handle_outcome(out);
+                self.note_focus();
+            }
             UiCommand::DragSelectCell { pane, offset } => {
                 self.pointer_select(pane, offset, PointerSelect::Extend);
             }
