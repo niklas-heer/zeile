@@ -665,6 +665,7 @@ impl Controller {
             request,
             LiveRequest::Put { .. }
                 | LiveRequest::Style { .. }
+                | LiveRequest::Bind { .. }
                 | LiveRequest::Send { .. }
                 | LiveRequest::Undo { .. }
                 | LiveRequest::Remove { .. }
@@ -726,7 +727,11 @@ impl Controller {
                 }
                 Err(e) => Err(e),
             },
-            LiveRequest::Style { settings } => self
+            LiveRequest::Bind { .. } => Err(LiveError::new(
+                LiveErrorCode::Refused,
+                "Live keys are not here yet.",
+            )),
+            LiveRequest::Style { settings, sheet: _ } => self
                 .change_live_style(&session, settings)
                 .map(|()| self.live_status(&session)),
             LiveRequest::Eval { expression, module } => {

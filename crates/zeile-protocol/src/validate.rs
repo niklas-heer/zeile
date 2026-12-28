@@ -565,6 +565,8 @@ pub enum ThemeError {
     InvalidName(String),
     /// A color field is not a `#RRGGBB` hex string.
     InvalidColor { field: &'static str, value: String },
+    /// `style` names something that does not exist or is out of range.
+    Style(crate::StyleError),
 }
 
 impl fmt::Display for ThemeError {
@@ -577,6 +579,7 @@ impl fmt::Display for ThemeError {
             Self::InvalidColor { field, value } => {
                 write!(f, "`{field}` is `{value}`; expected a `#RRGGBB` hex color")
             }
+            Self::Style(error) => write!(f, "style: {error}"),
         }
     }
 }
@@ -602,7 +605,7 @@ impl ThemeDef {
                 });
             }
         }
-        Ok(())
+        self.style.validate().map_err(ThemeError::Style)
     }
 }
 
@@ -774,15 +777,23 @@ fn short_label(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
 
+/// Whether `id` can name an action.
+pub(crate) fn action_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
 impl crate::Extensions {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        let action = |id: &str| {
-            !id.is_empty()
-                && id.len() <= 96
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
-        };
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_registrations()?;
+        self.validate_overrides()
+    }
+
+    fn validate_registrations(&self) -> Result<(), &'static str> {
+        let action = action_id;
         if self.commands.len() > 128
             || self
                 .commands

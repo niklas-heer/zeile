@@ -38,6 +38,9 @@ const fn wish(kind: CapabilityKind) -> &'static str {
         CapabilityKind::SignalPlugins => "send signals to other plugins",
         CapabilityKind::ReadWorkspaceFiles => "read other files in the project",
         CapabilityKind::FetchWeb => "go online",
+        CapabilityKind::BindKeys => "change what some keys do",
+        CapabilityKind::AdviseCommands => "change what built-in commands do",
+        CapabilityKind::ReplaceInputChrome => "draw where you type commands",
     }
 }
 

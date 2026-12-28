@@ -80,7 +80,11 @@ impl LiveScope {
             | CapabilityKind::WriteForge
             | CapabilityKind::SignalPlugins
             | CapabilityKind::ReadWorkspaceFiles
-            | CapabilityKind::FetchWeb => LiveRule::Ask,
+            | CapabilityKind::FetchWeb
+            // The host leaves out keys that did nothing before, so a question names real loss.
+            | CapabilityKind::BindKeys
+            | CapabilityKind::AdviseCommands
+            | CapabilityKind::ReplaceInputChrome => LiveRule::Ask,
             CapabilityKind::Agent | CapabilityKind::ManagePlugins => LiveRule::Refused,
         }
     }
@@ -183,7 +187,18 @@ pub enum LiveRequest {
     },
     /// Change appearance and layout settings for this session, by settings-catalog id.
     /// `null` restores the person's own value.
-    Style { settings: BTreeMap<String, Value> },
+    Style {
+        #[serde(default)]
+        settings: BTreeMap<String, Value>,
+        /// Folded into what this session already styled ([`crate::StyleSheet::patch`]): an
+        /// empty token value and a rule without properties take back what they name.
+        #[serde(default, skip_serializing_if = "crate::StyleSheet::is_empty")]
+        sheet: crate::StyleSheet,
+    },
+    /// Bind keys for this session, as `"[mode:]keys"` to a command. `null` gives the key back.
+    Bind {
+        keys: BTreeMap<String, Option<String>>,
+    },
     /// Evaluate a Morrow expression against the running editor, without writes. With
     /// `module`, its functions are in scope and `state` is its current state.
     Eval {

@@ -360,6 +360,120 @@ pub record Extensions {
     /// drop pending plugin state. It does not run when the mode ends because the
     /// buffer, plugin, or generation changed.
     mode_exit: String = "",
+    /// Keys that work everywhere, such as ["insert:C-j": "move_down"]. The mode is
+    /// normal, insert or select, and normal when left out. The value is one of your
+    /// own commands or a built-in command. Saving, undo, Escape and the pause key
+    /// cannot be taken. The person agrees to every key by name.
+    keys: Map<String, String> = [:],
+    /// Actions to run before, after or instead of built-in commands.
+    advice: List<Advice> = [],
+    /// How this plugin restyles the editor while it runs. See `StyleSheet`.
+    style: StyleSheet = StyleSheet(),
+}
+
+pub enum AdviceKind {
+    Before,
+    After,
+    Instead,
+}
+
+/// Run `action` of this plugin around the built-in `command`, named as in
+/// `keybindings`. The action's text_arg is the command and its int_arg the count. With
+/// `Instead`, call `call_original()` to run the built-in command as well. When the
+/// action fails or takes too long, its changes are dropped and the built-in command runs.
+pub record Advice {
+    command: String,
+    kind: AdviceKind = AdviceKind::Before,
+    action: String,
+}
+
+/// One look change. Name a part, and only what changes. "" and -1 leave a property alone.
+/// Colors are "#RRGGBB", "#RRGGBBAA", "$token" or "$token/40" for 40 percent of its
+/// opacity. `zeile live api style` lists every part, state, property and token.
+///
+///     editor.StyleRule(part: "editor.caret", state: "insert", shape: "bar", width: 3)
+pub record StyleRule {
+    part: String,
+    /// Such as "hover", "selected", "inactive" or a mode. "" is the resting look.
+    state: String = "",
+    fg: String = "",
+    bg: String = "",
+    border: String = "",
+    border_width: Int = -1,
+    radius: Int = -1,
+    pad_x: Int = -1,
+    pad_y: Int = -1,
+    gap: Int = -1,
+    width: Int = -1,
+    height: Int = -1,
+    /// Text size in points.
+    size: Int = -1,
+    /// 100 to 900.
+    weight: Int = -1,
+    /// 1 on, 0 off.
+    italic: Int = -1,
+    /// 1 on, 0 off.
+    underline: Int = -1,
+    /// Percent, 30 to 100.
+    opacity: Int = -1,
+    /// Extra space between letters in tenths of a point.
+    spacing: Int = -1,
+    /// The caret: "block", "bar", "underline" or "hollow".
+    shape: String = "",
+    /// How long a change takes. 0 jumps.
+    motion_ms: Int = -1,
+}
+
+/// Colors and rules, like a small style sheet. A token named after a theme color
+/// recolors everything that uses it; any other name is yours to refer to as "$name".
+/// A state beats the resting look, and a part beats the part it starts from. After that
+/// the later layer wins: theme, config, plugins, live sessions.
+pub record StyleSheet {
+    tokens: Map<String, String> = [:],
+    rules: List<StyleRule> = [],
+}
+
+/// One row of a popup. `hint` is the shortcut, `matches` are byte offsets of the letters
+/// in `label` that match what the person typed.
+pub record PopupItem {
+    label: String,
+    detail: String = "",
+    hint: String = "",
+    kind: String = "",
+    matches: List<Int> = [],
+}
+
+/// What a popup shows. Draw it with an optional pure export:
+///
+///     pub pure fn popup(data: editor.PopupData) -> editor.UiDocument
+///
+/// and choose the plugin in config.mr with replacements: ["completion": "my_plugin"].
+/// Surfaces: completion, hover, which_key, command_palette, command_line, prompt,
+/// context_menu, toasts. Zeile keeps the text field, the filter and what a choice does.
+/// Buttons and rows may only use `popup_pick(index)` and `popup_dismiss()`.
+pub record PopupData {
+    surface: String,
+    title: String = "",
+    query: String = "",
+    /// Documentation in Markdown, or the text of a notice.
+    text: String = "",
+    /// The visible rows, up to 32.
+    items: List<PopupItem> = [],
+    /// Index into items, or -1.
+    selected: Int = -1,
+    /// Position of the first item in the whole list, and how long that list is.
+    first: Int = 0,
+    total: Int = 0,
+}
+
+/// Choose item `index` of `PopupData.items`.
+pub pure fn popup_pick(index: Int) -> Action {
+    Action(name: "pick", int_arg: index)
+}
+
+/// Close the popup.
+pub pure fn popup_dismiss() -> Action {
+    Action(name: "dismiss")
 }
 
 /// A named contribution. Use a single leaf with a stable id. For inline and
@@ -923,6 +1037,8 @@ pub record ThemeDef {
     purple: String = "#bb9af7",
     cyan: String = "#7dcfff",
     orange: String = "#ff9e64",
+    /// What the theme changes beyond its colors.
+    style: StyleSheet = StyleSheet(),
 }
 
 /// Where a horizontal bar of the window chrome sits: at the top edge, at the bottom
@@ -1057,6 +1173,8 @@ pub record EditorConfig {
     nerd_font: Bool = true,
     replacements: Map<String, String> = [:],
     layout: EditorLayout = EditorLayout(),
+    /// Your own look, on top of the theme.
+    style: StyleSheet = StyleSheet(),
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1593,6 +1711,15 @@ pub extern fn read_workspace_file(id: String, path: String) -> Bool
 /// seconds. One run may queue at most 4 data requests.
 pub extern fn fetch_https(id: String, url: String) -> Bool
     requires !id.is_empty() else "fetch_https needs a request id"
+
+// ---------------------------------------------------------------------------------------
+// Command overrides (capability: AdviseCommands)
+// ---------------------------------------------------------------------------------------
+
+/// Run the built-in command this action stands in for, once, after this run's own changes.
+/// Only an `Advice` action with `AdviceKind::Instead` may call it. Anywhere else, and the
+/// second time, it answers `false` and does nothing.
+pub extern fn call_original() -> Bool
 
 
 // ---------------------------------------------------------------------------------------

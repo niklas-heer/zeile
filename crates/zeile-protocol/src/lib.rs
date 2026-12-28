@@ -14,6 +14,8 @@
 //! - [`settings`]: the shared catalog of user-facing settings ([`SETTINGS_CATALOG`]).
 //! - [`modules`]: shared user modules (`import shared.<name>`) resolved from a user-owned
 //!   directory, with limits and a dependency-aware source hash.
+//! - [`style`]: rules that restyle the editor, and how layers of them resolve.
+//! - [`overrides`]: keys, commands and popups a plugin takes over.
 //! - [`config_codegen`]: an [`EditorConfig`] rendered back into verified `config.mr` source.
 //!
 //! This crate never depends on `rune`; it compiles Morrow sources and evaluates pure
@@ -21,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+#[macro_use]
 pub mod abi;
 pub mod capability;
 pub mod codec;
@@ -30,8 +33,10 @@ pub mod environment;
 pub mod external_data;
 pub mod live;
 pub mod modules;
+pub mod overrides;
 pub mod settings;
 pub mod sources;
+pub mod style;
 pub mod syntax_query;
 pub mod validate;
 
@@ -66,8 +71,8 @@ pub use capability::{
 };
 pub use codec::{DecodeError, HostCodec, from_host_value, to_host_value};
 pub use config_codegen::{
-    is_rendered_config_mr, render_and_verify_config_mr, render_config_mr, write_config_mr_atomic,
-    write_file_atomic,
+    is_rendered_config_mr, render_and_verify_config_mr, render_config_mr, rule_literal,
+    write_config_mr_atomic, write_file_atomic,
 };
 pub use contract::{editor_plugin_contract, editor_plugin_contract_json, verify_plugin_contract};
 pub use environment::{
@@ -82,6 +87,11 @@ pub use modules::{
     InMemoryModules, MAX_SHARED_MODULE_BYTES, MAX_SHARED_MODULES, MAX_SHARED_TOTAL_BYTES,
     ModuleProvider, NoModules, ResolvedSource, SHARED_NAMESPACE, SharedModuleDir, imported_modules,
     resolve_shared, shared_imports,
+};
+pub use overrides::{
+    Advice, AdviceKind, INPUT_POPUPS, MAX_POPUP_ITEMS, POPUP_DISMISS, POPUP_EXPORT, POPUP_PICK,
+    POPUP_SURFACES, PopupData, PopupItem, describe_declared, key_reach, popup_reach,
+    split_layer_key, validate_popup,
 };
 pub use settings::{
     MAX_FONT_FAMILY_CHARS, MAX_THEME_NAME_CHARS, SETTINGS_CATALOG, SOURCE_ONLY_FIELDS,
@@ -99,6 +109,10 @@ pub use sources::{
     compile_module, compile_plugin, decode_view, eval_config, eval_config_with_modules,
     eval_keymap_preset, eval_pure_export, eval_pure_resolved, eval_theme, is_valid_plugin_name,
     read_plugin_source, source_set, validate_config,
+};
+pub use style::{
+    Part, PartState, PartStyle, Prop, Rgba, Shape, StyleError, StyleRule, StyleSheet, StyleSource,
+    StyleTable, THEME_BASE_TOKENS, THEME_TOKENS, TokenTable, style_reference,
 };
 pub use syntax_query::{
     CheckedSyntaxQuery, DEFAULT_SYNTAX_QUERY_NODES, MAX_SYNTAX_KIND_BYTES,

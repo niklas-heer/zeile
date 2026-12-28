@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 use morrow::HostValue;
 use serde::{Deserialize, Serialize};
 
+use crate::overrides::Advice;
+use crate::style::StyleSheet;
+
 use crate::codec::{
     DecodeError, HostCodec, expect_payload, expect_record, expect_variant, field, record, variant,
 };
@@ -33,6 +36,9 @@ pub mod type_names {
     pub const BAR_POSITION: &str = "editor.BarPosition";
     pub const SIDEBAR_SIDE: &str = "editor.SidebarSide";
     pub const EDITOR_LAYOUT: &str = "editor.EditorLayout";
+    pub const STYLE_RULE: &str = "editor.StyleRule";
+    pub const STYLE_SHEET: &str = "editor.StyleSheet";
+    pub const POPUP_DATA: &str = "editor.PopupData";
 }
 
 /// Implements [`HostCodec`] for a payload-free enum, plus `ALL`, `name`, and `from_name`.
@@ -1547,8 +1553,18 @@ pub struct Extensions {
     /// Action dispatched when the user leaves the mode (Escape or toggle).
     #[serde(default)]
     pub mode_exit: String,
+    /// Keys that work everywhere, as `"[mode:]keys"`. A value is one of `commands` or a
+    /// built-in command.
+    #[serde(default)]
+    pub keys: BTreeMap<String, String>,
+    /// Actions to run before, after or instead of built-in commands.
+    #[serde(default)]
+    pub advice: Vec<Advice>,
+    /// How this plugin restyles the editor while it runs.
+    #[serde(default)]
+    pub style: StyleSheet,
 }
-record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live, 5 => prompts, 6 => language, 7 => signals, 8 => mode_typing, 9 => mode_exit]);
+record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live, 5 => prompts, 6 => language, 7 => signals, 8 => mode_typing, 9 => mode_exit, 10 => keys, 11 => advice, 12 => style]);
 
 /// Longest `editor.emit_signal` topic in bytes.
 pub const MAX_SIGNAL_TOPIC_BYTES: usize = 64;
@@ -1701,6 +1717,9 @@ pub struct EditorConfig {
     /// How the chrome is arranged around the panes; see [`EditorLayout`].
     #[serde(default)]
     pub layout: EditorLayout,
+    /// The person's own look, on top of the theme.
+    #[serde(default)]
+    pub style: StyleSheet,
 }
 
 /// Where a horizontal chrome bar sits (`editor.BarPosition`).
@@ -1875,8 +1894,8 @@ impl EditorLayout {
 }
 
 /// Surface ids `EditorConfig.replacements` accepts. Trusted prompts (capability
-/// approvals, quit confirmation), the command palette, the plugin manager, the inspector,
-/// and the terminal are never replaceable.
+/// approvals, quit confirmation), the plugin manager, the inspector, and the terminal are
+/// never replaceable. Popups are listed in [`crate::POPUP_SURFACES`].
 pub const REPLACEABLE_SURFACES: &[&str] = &[
     "start",
     "git",
@@ -2032,6 +2051,7 @@ record_codec!(
         21 => nerd_font,
         22 => replacements,
         23 => layout,
+        24 => style,
     ]
 );
 
@@ -2082,6 +2102,7 @@ impl Default for EditorConfig {
             nerd_font: true,
             replacements: BTreeMap::new(),
             layout: EditorLayout::default(),
+            style: StyleSheet::default(),
         }
     }
 }
@@ -2108,6 +2129,9 @@ pub struct ThemeDef {
     pub purple: String,
     pub cyan: String,
     pub orange: String,
+    /// What the theme changes beyond its colours.
+    #[serde(default)]
+    pub style: StyleSheet,
 }
 
 record_codec!(
@@ -2132,6 +2156,7 @@ record_codec!(
         15 => purple,
         16 => cyan,
         17 => orange,
+        18 => style,
     ]
 );
 
@@ -2156,6 +2181,7 @@ impl Default for ThemeDef {
             purple: "#bb9af7".to_owned(),
             cyan: "#7dcfff".to_owned(),
             orange: "#ff9e64".to_owned(),
+            style: StyleSheet::default(),
         }
     }
 }

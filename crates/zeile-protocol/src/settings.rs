@@ -27,6 +27,7 @@ pub const SOURCE_ONLY_FIELDS: &[&str] = &[
     "custom_themes",
     "replacements",
     "layout",
+    "style",
 ];
 
 /// A group of related settings, in the order the Config Studio lists them.

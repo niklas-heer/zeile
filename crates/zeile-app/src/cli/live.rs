@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use zeile_protocol::Action;
 use zeile_protocol::live::{
     LIVE_PROTOCOL, LiveAnswer, LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule,
     LiveOutcome, LivePlace, LiveRequest, LiveScope, LiveStatus, MAX_LIVE_SOURCE_BYTES,
     live_plugin_name,
 };
+use zeile_protocol::{Action, StyleSheet};
 use zeile_services::live::{
     LIVE_KEY_ENV, LIVE_SOCKET_ENV, LiveClient, LiveClientError, LiveInstance, live_instances,
     live_key, live_runtime_dir, live_secret,
@@ -556,6 +556,7 @@ impl Ask {
                 let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
                 LiveRequest::Style {
                     settings: BTreeMap::from([((*setting).to_owned(), value)]),
+                    sheet: StyleSheet::default(),
                 }
             }
             ["api", rest @ ..] => LiveRequest::Api {

@@ -115,7 +115,10 @@ impl Model {
                     .push(std::mem::replace(&mut module.source, source));
                 self.show(&name, Vec::new())
             }
-            LiveRequest::Style { settings } => {
+            LiveRequest::Bind { .. } => Ok(LiveAnswer::Text {
+                text: "bound".into(),
+            }),
+            LiveRequest::Style { settings, .. } => {
                 self.style.extend(settings);
                 Ok(LiveAnswer::Text {
                     text: "changed".into(),

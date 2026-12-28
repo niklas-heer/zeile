@@ -345,7 +345,7 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 59);
+    assert_eq!(declared.len(), 60);
     assert!(declared.contains("editor.appearance"));
     assert!(declared.contains("editor.syntax_query"));
 }
@@ -965,8 +965,13 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
 #[test]
 fn every_capability_kind_has_an_extern_and_new_kinds_split_reads_from_writes() {
     for kind in CapabilityKind::ALL {
+        // Keys and popups are declared, not called.
+        let declared = matches!(
+            kind,
+            CapabilityKind::BindKeys | CapabilityKind::ReplaceInputChrome
+        );
         assert!(
-            EDITOR_EXTERNS.iter().any(|c| c.kind == kind),
+            declared || EDITOR_EXTERNS.iter().any(|c| c.kind == kind),
             "{kind:?} has no extern"
         );
         assert!(!kind.title().is_empty() && kind.plain_english().ends_with('.'));
@@ -1802,7 +1807,10 @@ fn data_externs_are_appended_and_need_their_own_approval() {
         .map(|rest| rest.split('(').next().unwrap_or_default())
         .collect();
     let at = declared.iter().position(|n| *n == "appearance").unwrap();
-    assert_eq!(declared[at + 1..], ["read_workspace_file", "fetch_https"]);
+    assert_eq!(
+        declared[at + 1..],
+        ["read_workspace_file", "fetch_https", "call_original"]
+    );
     let kind = |name: &str| EDITOR_EXTERNS.iter().find(|c| c.name == name).unwrap().kind;
     assert_eq!(
         kind("editor.read_workspace_file"),

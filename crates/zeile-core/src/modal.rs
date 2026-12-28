@@ -1314,6 +1314,32 @@ impl CommandId {
         PALETTE_COMMANDS
     }
 
+    /// Whether plugins and live sessions must leave this command, and the keys that run it,
+    /// alone. These are the ways out: whatever someone else changed, the person can still
+    /// save, undo, leave a mode, type, quit and take the change back. `config.mr` may bind
+    /// them freely.
+    #[must_use]
+    pub const fn is_sealed(&self) -> bool {
+        matches!(
+            self,
+            Self::Save
+                | Self::SaveAll
+                | Self::Undo
+                | Self::Redo
+                | Self::Quit
+                | Self::CloseBufferForce
+                | Self::NormalMode
+                | Self::InsertText(_)
+                | Self::Backspace
+                | Self::DeleteForward
+                | Self::OpenCommandPalette
+                | Self::ReloadConfig
+                | Self::ReloadPlugins
+                | Self::OpenPluginManager
+                | Self::ChangeZeile
+        )
+    }
+
     /// The command-palette group: `"Navigation"`, `"Editing"`, `"Search"`,
     /// `"View"`, `"Window"`, `"LSP"`, `"Theme"`, `"Keymap"`, `"Plugin"`,
     /// `"Debug"`, or `"File"`.

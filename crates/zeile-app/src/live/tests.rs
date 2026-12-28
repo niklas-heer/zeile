@@ -11,7 +11,7 @@ use zeile_protocol::live::{
     LIVE_PROTOCOL, LiveAnswer, LiveError, LiveErrorCode, LiveHealth, LiveModule, LivePlace,
     LiveRect, LiveRequest, LiveScope, LiveStatus,
 };
-use zeile_protocol::{Action, BarPosition, SettingValue, SidebarSide};
+use zeile_protocol::{Action, BarPosition, SettingValue, SidebarSide, StyleSheet};
 use zeile_services::live::{LiveClient, LiveClientError};
 use zeile_ui_rune::{
     EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LiveNews, LivePulseTarget, LiveUi,
@@ -297,7 +297,13 @@ impl Window {
 
     fn style(&mut self, client: &mut LiveClient, settings: Value) -> Result<LiveAnswer, LiveError> {
         let settings: BTreeMap<String, Value> = serde_json::from_value(settings).unwrap();
-        self.call(client, LiveRequest::Style { settings })
+        self.call(
+            client,
+            LiveRequest::Style {
+                settings,
+                sheet: StyleSheet::default(),
+            },
+        )
     }
 
     fn title(&self, name: &str) -> Option<String> {
@@ -1118,6 +1124,7 @@ fn pause_takes_everything_away_and_resume_brings_it_back() {
             action: Action::new("add"),
         },
         LiveRequest::Style {
+            sheet: StyleSheet::default(),
             settings: BTreeMap::from([("font_size".into(), json!(30))]),
         },
     ] {

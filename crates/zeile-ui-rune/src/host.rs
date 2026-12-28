@@ -17,7 +17,7 @@ use zeile_display::{
 };
 use zeile_protocol::{
     Action, EditorConfig, FONT_FAMILY_AUTO, MAX_FONT_SIZE, MAX_LINE_HEIGHT_PCT, MIN_FONT_SIZE,
-    MIN_LINE_HEIGHT_PCT, SettingCategory, UiDocument, UiNode, UiToast,
+    MIN_LINE_HEIGHT_PCT, PopupData, SettingCategory, StyleSheet, UiDocument, UiNode, UiToast,
 };
 
 use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
@@ -35,9 +35,50 @@ pub enum OpenDialog {
 /// A callback other threads run when new data is ready, waking the UI loop.
 pub type UiWaker = Arc<dyn Fn() + Send + Sync>;
 
+/// Who a style layer belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StyleOwner {
+    /// The active theme.
+    Theme(String),
+    /// `config.mr`.
+    Config,
+    Plugin(String),
+    /// A live session, by its id.
+    Live(String),
+}
+
+/// One sheet on top of the theme's colours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleLayer {
+    pub owner: StyleOwner,
+    pub sheet: Arc<StyleSheet>,
+}
+
+/// Every style layer, weakest first. `rev` changes with them, so the finished look is
+/// resolved once per change and never per frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StyleStack<'a> {
+    pub rev: u64,
+    pub layers: &'a [StyleLayer],
+}
+
 /// The editor behind the UI. The adapter reads state through `&self` while it builds a
 /// frame and routes input through `&mut self`.
 pub trait EditorHost: std::any::Any {
+    /// Style sheets to draw with.
+    fn style(&self) -> StyleStack<'_> {
+        StyleStack::default()
+    }
+    /// Whether a plugin draws the popup `surface`, one of
+    /// [`zeile_protocol::POPUP_SURFACES`]. Cheap: it is asked before any data is gathered.
+    fn draws_popup(&self, _surface: &str) -> bool {
+        false
+    }
+    /// What the plugin draws for `data`, or `None` for the native popup. The host keeps the
+    /// last answer, so asking again with the same data runs nothing.
+    fn draw_popup(&self, _data: &PopupData) -> Option<std::rc::Rc<UiDocument>> {
+        None
+    }
     /// The workspace: buffers, panes, split layout, modal state.
     fn workspace(&self) -> &Workspace;
     /// Consume a shortcut guide request from a native menu or the palette.

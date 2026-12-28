@@ -361,7 +361,8 @@ impl Reads {
             | "storage_remove"
             | "emit_signal"
             | "read_workspace_file"
-            | "fetch_https" => &[],
+            | "fetch_https"
+            | "call_original" => &[],
             _ => return Self::ALL,
         };
         Self::of(parts)
@@ -1715,6 +1716,8 @@ impl Controller {
                 topic,
                 payload_json,
             } => self.queue_signal(plugin, topic, payload_json),
+            // Only advice gives it a meaning, and takes it out before this.
+            QueuedWrite::CallOriginal => {}
             // Background reads checked against `data-access.toml` (`plugins/data.rs`).
             write @ (QueuedWrite::ReadWorkspaceFile { .. } | QueuedWrite::FetchHttps { .. }) => {
                 self.queue_data(plugin, write);

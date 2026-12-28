@@ -61,8 +61,8 @@ pub use host::{
     GitWorkbenchView, HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, OpenDialog,
     PalettePreview, PickerKind, PickerOverlay, PickerRow, PreviewLine, PromptOverlay, QuitConfirm,
     RecentProject, SearchOverlay, SearchRow, SettingsCategoryTab, SettingsCmd, SettingsView,
-    SidebarPanel, StartPage, SurfaceItem, ThemeFilter, ThemePickerOverlay, ThemeRow, UiCommand,
-    UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
+    SidebarPanel, StartPage, StyleLayer, StyleOwner, StyleStack, SurfaceItem, ThemeFilter,
+    ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 pub use icons::{icon_exists, icon_names};
 pub use keys::{key_inputs, mac_command_as_ctrl};

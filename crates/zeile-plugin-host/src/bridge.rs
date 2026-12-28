@@ -922,6 +922,8 @@ pub enum QueuedWrite {
         id: String,
         url: String,
     },
+    /// Run the built-in command this advice stands in for (`editor.call_original`).
+    CallOriginal,
 }
 
 /// Actions `editor.agent_control` accepts.
@@ -963,6 +965,7 @@ impl QueuedWrite {
             Self::EmitSignal { .. } => "editor.emit_signal",
             Self::ReadWorkspaceFile { .. } => "editor.read_workspace_file",
             Self::FetchHttps { .. } => "editor.fetch_https",
+            Self::CallOriginal => "editor.call_original",
         }
     }
 
@@ -2036,6 +2039,7 @@ impl PluginBrokerPolicy {
                 }
             }
             QueuedWrite::StorageRemove { key } => Self::check_storage_key(name, key)?,
+            QueuedWrite::CallOriginal => {}
             QueuedWrite::EmitSignal {
                 topic,
                 payload_json,
@@ -2501,6 +2505,7 @@ fn decode_write(
             id: string(0)?,
             url: string(1)?,
         },
+        "editor.call_original" => QueuedWrite::CallOriginal,
         other => return Err(HostError::new(format!("unknown host call `{other}`"))),
     };
     Ok(Ok(write))

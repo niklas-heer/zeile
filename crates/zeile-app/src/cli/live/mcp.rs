@@ -17,11 +17,11 @@ use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use zeile_protocol::Action;
 use zeile_protocol::live::{
     LiveAnswer, LiveErrorCode, LiveHealth, LiveModule, LivePlace, LiveRequest, MAX_LIVE_LINE_BYTES,
     live_plugin_name,
 };
+use zeile_protocol::{Action, StyleSheet};
 use zeile_services::live::{Line, LineReader, LiveClientError, MAX_LIVE_CLIENT_NAME};
 
 use super::picture::{self, Studio};
@@ -532,7 +532,10 @@ fn request(tool: &str, arguments: Value) -> Result<LiveRequest, String> {
         }
         "zeile_style" => {
             let StyleArguments { settings } = read(arguments)?;
-            LiveRequest::Style { settings }
+            LiveRequest::Style {
+                settings,
+                sheet: StyleSheet::default(),
+            }
         }
         _ => return Err(format!("unknown tool `{tool}`")),
     })
