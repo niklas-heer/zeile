@@ -82,24 +82,19 @@ fn bounded(s: &str) -> String {
     }
 }
 
-/// Tooltip text: what the item says, then where it came from.
+/// Tooltip text: what the item is for, in the plugin's words, then where it came from. The
+/// label is on screen already. Inspecting the item shows its id.
 pub(crate) fn provenance(item: &SurfaceItem) -> String {
     let n = &item.node;
     let mut lines = Vec::new();
-    let label = bounded(&n.text);
-    if !label.is_empty() {
-        lines.push(label);
-    }
     let detail = bounded(&n.detail);
-    if !detail.is_empty() {
+    if !detail.is_empty() && detail != bounded(&n.text) {
         lines.push(detail);
     }
-    lines.push(format!(
-        "{} · node {}",
+    lines.push(
         crate::live::origin(&item.plugin)
             .unwrap_or_else(|| format!("Plugin {}", bounded(&item.plugin))),
-        bounded(&n.id)
-    ));
+    );
     lines.push(if n.action.is_some() {
         "Click to run · right-click to inspect".to_owned()
     } else {
@@ -108,14 +103,14 @@ pub(crate) fn provenance(item: &SurfaceItem) -> String {
     lines.join("\n")
 }
 
-/// The accessible name: the label, or the node id when the item is icon-only.
+/// The accessible name: the label, or what an icon is for. Its id is the last resort.
 fn accessible(item: &SurfaceItem) -> String {
-    let label = bounded(&item.node.text);
-    let name = if label.is_empty() {
-        bounded(&item.node.id)
-    } else {
-        label
-    };
+    let n = &item.node;
+    let name = [&n.text, &n.detail, &n.id]
+        .into_iter()
+        .map(|s| bounded(s))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
     let owner = crate::live::origin(&item.plugin).unwrap_or_else(|| bounded(&item.plugin));
     format!("{name} ({owner})")
 }
@@ -667,12 +662,20 @@ mod tests {
     }
 
     #[test]
-    fn provenance_names_plugin_and_node_and_bounds_text() {
-        let long = "y".repeat(500);
-        let i = item(SurfaceItem::TAB, "lint-count", &long);
+    fn a_tooltip_says_what_the_item_is_for_and_whose_it_is() {
+        let mut i = item(SurfaceItem::GUTTER, "mark.4", "Done?");
+        assert_eq!(provenance(&i), "Plugin acme\nRight-click to inspect");
+        i.node.action = Some(zeile_protocol::Action::new("done"));
+        i.node.detail = "Marks this task as done".into();
+        assert_eq!(
+            provenance(&i),
+            "Marks this task as done\nPlugin acme\nClick to run · right-click to inspect"
+        );
+        assert_eq!(accessible(&i), "Done? (acme)");
+        i.node.text.clear();
+        assert_eq!(accessible(&i), "Marks this task as done (acme)");
+        i.node.detail = "y".repeat(500);
         let tip = provenance(&i);
-        assert!(tip.contains("Plugin acme · node lint-count"), "{tip}");
-        assert!(tip.contains("Right-click to inspect"), "{tip}");
         assert!(tip.lines().next().unwrap().chars().count() <= MAX_CHARS);
         assert_eq!(bounded("one\ntwo"), "one");
     }

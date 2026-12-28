@@ -149,9 +149,9 @@ fn every_slot_renders_with_provenance_and_dispatches_its_action() {
     for (key, id, action) in keys {
         let e = el(&rt, key);
         let help = e.help.clone().unwrap_or_default();
-        assert!(
-            help.contains("acme") && help.contains(id),
-            "{key} tooltip names plugin and node: {help:?}"
+        assert_eq!(
+            help, "from acme\nPlugin acme\nClick to run · right-click to inspect",
+            "{key} tooltip names the plugin and leaves out the node ID"
         );
         rt.click(key);
         rt.frame(1.0 / 60.0);
