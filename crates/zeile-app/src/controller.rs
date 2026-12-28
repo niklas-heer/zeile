@@ -2395,6 +2395,10 @@ impl Controller {
             CommandId::PluginKeyAction(_) => {
                 if let Some(BufferKind::Generated(g)) = self.ws.buffer(req.buffer_id) {
                     let plugin = g.plugin_id().to_owned();
+                    if self.takes_no_keys(&plugin) {
+                        self.say_plugins_off();
+                        return;
+                    }
                     let line = self.cursor_line(req.buffer_id);
                     self.plugin_key(&plugin, "Enter", line);
                 }
@@ -3172,6 +3176,9 @@ impl Controller {
             return false;
         };
         let plugin = g.plugin_id().to_owned();
+        if self.takes_no_keys(&plugin) {
+            return false;
+        }
         let name = match (key.key, key.printable_char()) {
             (LogicalKey::Enter, _) if !key.ctrl && !key.alt => "Enter".to_owned(),
             (_, Some(c)) => c.to_string(),
@@ -3786,20 +3793,20 @@ impl EditorHost for Controller {
             match self.filtered_key(key) {
                 KeyStep::Run(run) => {
                     let command = run.command().clone();
+                    self.others_key = run.by_others();
                     self.perform(&command, Original::Key(run))
                 }
                 KeyStep::Done(out) => self.handle_outcome(out),
             }
         };
+        self.others_key = false;
         if escape {
             self.extensions.advice.quiet(quiet);
-                    self.others_key = run.by_others();
         }
         // A composition belongs to Insert mode in the buffer; leaving it (or opening an
         // overlay) drops whatever the input method still showed.
         if self.ws.ime_preedit().is_some()
             && (self.ws.mode() != Mode::Insert || self.overlay.is_some())
-        self.others_key = false;
         {
             self.ws.set_ime_preedit(None);
         }

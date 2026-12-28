@@ -82,7 +82,7 @@ impl Editor {
         self.install(name, &source(extensions));
     }
 
-    fn install(&mut self, name: &str, source: &str) {
+    pub(crate) fn install(&mut self, name: &str, source: &str) {
         let path = self.root.join(format!("{name}.mr"));
         std::fs::write(&path, source).unwrap();
         if self.c.plugins.plugin(name).is_some() {

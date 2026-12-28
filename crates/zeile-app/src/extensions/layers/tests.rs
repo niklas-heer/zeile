@@ -308,6 +308,103 @@ fn a_remapped_colon_changes_nothing_behind_the_quit_question() {
     assert!(e.c.ws.command_line().is_some() && e.c.quit_confirm().is_none());
 }
 
+/// A plugin that fills the window and takes `d` and Enter for itself.
+fn board(e: &mut Editor) {
+    let source = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.set_status,
+] {
+    match ev {
+        editor.Event::Action(a) => { let _ = editor.set_status("board got " + a.name) },
+        editor.Event::Key(k) => { let _ = editor.set_status("board got " + k) },
+        _ => {},
+    }
+    state
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(
+        title: "Board",
+        lines: [editor.GenLine(text: "first", action: Some(editor.Action(name: "enter")))],
+        keys: ["d": editor.Action(name: "own")],
+        panel: editor.UiDocument(layout: "canvas", roots: [0], nodes: [
+            editor.UiNode(id: "t", kind: editor.NodeKind::Text, text: "All of the window"),
+        ]),
+    )
+}
+"#;
+    e.install("board", source);
+}
+
+fn told(e: &Editor) -> String {
+    let status = e.c.ws.status().map(|s| s.text.clone());
+    status.unwrap_or_default()
+}
+
+#[test]
+fn the_pause_key_gives_the_editor_back_from_a_canvas_and_the_next_press_returns_it() {
+    let mut e = Editor::open("pause-canvas", "abc");
+    board(&mut e);
+    e.c.show_sidebar("board");
+    e.keys("d");
+    assert_eq!(told(&e), "board got own");
+    assert_eq!(e.text(), "abc");
+
+    pause(&mut e);
+    assert_eq!(e.c.canvas_owner(), None);
+    assert_eq!(e.c.sidebar().len(), 1, "it stands beside the text");
+    e.keys("d");
+    assert_eq!(e.text(), "bc");
+    // Neither a new view of it nor opening it again takes the keyboard back.
+    e.c.refresh_plugin_now("board");
+    e.keys("d");
+    e.c.show_sidebar("board");
+    e.keys("d");
+    assert_eq!(e.text(), "");
+    e.keys("u");
+    assert_eq!(e.text(), "c", "undo works");
+
+    pause(&mut e);
+    assert_eq!(e.c.canvas_owner(), Some("board"));
+    e.keys("d");
+    assert_eq!(told(&e), "board got own");
+    assert_eq!(e.text(), "c");
+}
+
+#[test]
+fn the_buffer_of_a_plugin_gets_no_keys_while_plugins_are_off() {
+    let mut e = Editor::open("pause-buffer", "abc");
+    board(&mut e);
+    e.c.open_plugin_buffer("board");
+    e.keys("d");
+    assert_eq!(told(&e), "board got own");
+    pause(&mut e);
+    for key in [KeyInput::char('d'), KeyInput::new(LogicalKey::Enter)] {
+        e.c.handle_key(key);
+        assert!(!told(&e).contains("board got"), "{}", told(&e));
+    }
+    pause(&mut e);
+    e.keys("d");
+    assert_eq!(told(&e), "board got own");
+}
+
+#[test]
+fn built_in_tools_open_while_the_plugin_in_their_place_is_off() {
+    let mut e = Editor::open("pause-replacement", "abc");
+    board(&mut e);
+    let config = "import editor
+pub pure fn config() -> editor.EditorConfig {
+    editor.EditorConfig(replacements: [\"file_picker\": \"board\"])
+}
+";
+    e.c.config.reload_from_str(config).unwrap();
+    e.c.run_command(CommandId::OpenFilePicker);
+    assert_eq!(e.c.canvas_owner(), Some("board"));
+    pause(&mut e);
+    e.c.run_command(CommandId::OpenFilePicker);
+    assert!(e.c.overlay.is_some());
+}
+
 #[test]
 fn the_pause_key_drops_a_paste_that_a_key_of_a_plugin_started() {
     for presses in [1, 2] {

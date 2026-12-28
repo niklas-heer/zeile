@@ -1201,12 +1201,31 @@ impl Controller {
         // lines would only repeat it below.
         let rich_panel = !view.panel.nodes.is_empty();
         let with_lines = !rich_panel && !self.plugin_pane_shown(name);
+        let mut document = sidebar_document(name, view, with_lines);
+        // A canvas covers the text and takes the keyboard.
+        if document.panel_layout() == zeile_protocol::PanelLayout::Canvas
+            && self.takes_no_keys(name)
+        {
+            document.layout = "sidebar".into();
+        }
         self.sidebar = vec![SidebarPanel {
             plugin: name.to_owned(),
             title: view.title.clone(),
-            document: sidebar_document(name, view, with_lines),
+            document,
         }];
         self.sidebar_plugin = Some(name.to_owned());
+    }
+
+    /// Puts the open panel where it belongs after plugins were switched off or on: a canvas
+    /// stands beside the text while they are off.
+    pub(crate) fn show_panel_again(&mut self) {
+        let shown = self.sidebar.first().map(|p| p.plugin.clone());
+        if let Some(name) = shown
+            && let Some(view) = self.plugins.view(&name).cloned()
+            && view.panel.panel_layout() == zeile_protocol::PanelLayout::Canvas
+        {
+            self.set_sidebar_panel(&name, &view);
+        }
     }
 
     /// Shows a plugin's panel in the sidebar.

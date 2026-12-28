@@ -318,10 +318,14 @@ impl Controller {
     /// Whether plugins may take what the person types. Says so when they may not.
     fn may_take_typing(&mut self) -> bool {
         if self.suspended() {
-            let text = format!("Plugins are off. {} brings them back.", layers::WAY_OUT);
-            self.status(Severity::Info, text);
+            self.say_plugins_off();
         }
         !self.suspended()
+    }
+
+    pub(crate) fn say_plugins_off(&mut self) {
+        let text = format!("Plugins are off. {} brings them back.", layers::WAY_OUT);
+        self.status(Severity::Info, text);
     }
 
     fn current_layer(&self) -> Option<&KeyLayer> {

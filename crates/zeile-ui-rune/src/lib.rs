@@ -484,7 +484,7 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // A question that has the keyboard gets every key, whatever is open or focused behind it.
     if s.asked() {
-        if plugin_focus(tx) || s.focus_zones.borrow().iter().any(|z| tx.focus_within(z)) {
+        if plugin_has_focus(s, tx) {
             tx.blur();
         }
         for k in keys {
@@ -853,6 +853,11 @@ fn sidebar_has_control(s: &UiState, key: &str) -> bool {
     })
 }
 
+/// Whether a control has the keyboard that a plugin drew, or that stands between them.
+fn plugin_has_focus(s: &UiState, tx: &Tx) -> bool {
+    plugin_focus(tx) || s.focus_zones.borrow().iter().any(|z| tx.focus_within(z))
+}
+
 fn plugin_focus(tx: &Tx) -> bool {
     tx.focus_within("sidebar")
         || tx.focus_within("canvas")
@@ -882,9 +887,7 @@ fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
     }
     // Compositions on a sidebar button or grip must not edit a document
     // left in Insert mode. A focused text field handles its own input.
-    if (plugin_focus(tx) || s.focus_zones.borrow().iter().any(|z| tx.focus_within(z)))
-        && s.host.overlay().is_none()
-    {
+    if plugin_has_focus(s, tx) && s.host.overlay().is_none() {
         return !tx.text_focused();
     }
     if s.guide.open {
