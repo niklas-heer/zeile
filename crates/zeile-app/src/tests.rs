@@ -2998,6 +2998,28 @@ fn notices_about_files_with_one_name_stay_apart() {
     assert!(c.ws.is_buffer_modified(other), "it belongs to nobody else");
 }
 
+/// On a Mac the temporary folder is reached through a link, as projects can be anywhere.
+#[cfg(unix)]
+#[test]
+fn a_notice_names_a_file_the_same_way_through_a_link() {
+    let real = test_dir("shell-linked");
+    let link = real.with_extension("link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&link));
+    let ids = ["a", "b"].map(|sub| {
+        let path = link.join(sub).join("mod.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "one\n").unwrap();
+        c.open_path(&path).unwrap();
+        keys(&mut c, "ix\u{1b}");
+        c.ws.active_buffer_id()
+    });
+    c.command(UiCommand::CloseBuffer(ids[0]));
+    assert_eq!(c.toast_button(0).about, "a/mod.rs");
+    std::fs::remove_file(&link).unwrap();
+}
+
 /// A command that works on a text goes to the text the notice was about.
 #[test]
 fn a_notice_of_a_plugin_goes_back_to_its_text() {

@@ -451,10 +451,7 @@ impl Controller {
             .any(|(o, b)| o != id && b.title() == title);
         let path = buffer.as_text_document().and_then(|d| d.path());
         match path.filter(|_| twin) {
-            Some(path) => {
-                let path = path.strip_prefix(&self.root).unwrap_or(path);
-                path.display().to_string()
-            }
+            Some(path) => self.rel_path(path),
             None => title,
         }
     }
