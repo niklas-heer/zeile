@@ -30,6 +30,7 @@ use crate::toast::toast_stack;
 /// Rune's `view` callback.
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.prune();
+    s.window.set(cx.window_size());
     s.panel_inputs.begin_frame();
     s.popup_row.replace(None);
     s.focus_zones.borrow_mut().clear();

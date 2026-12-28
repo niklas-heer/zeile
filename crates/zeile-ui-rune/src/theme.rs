@@ -950,6 +950,8 @@ pub(crate) fn lin(hex: u32) -> Color {
 pub(crate) struct Theme {
     /// What style layers change. Empty in [`crate::UiState::plain_theme`].
     pub styles: Rc<StyleTable>,
+    /// A rule sets a size, so another window may need another theme ([`crate::fit`]).
+    pub sized: bool,
     pub dark: bool,
     pub bg: Color,
     /// What a translucent background here lets through. Always opaque.
@@ -1163,6 +1165,7 @@ impl Theme {
         let text_inactive = lin(p.text_inactive);
         let mut theme = Self {
             styles: Rc::default(),
+            sized: false,
             dark: p.dark,
             bg,
             ground: bg,

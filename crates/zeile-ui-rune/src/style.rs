@@ -23,8 +23,14 @@ pub(crate) fn paint(color: Rgba) -> Color {
     lin(color.rgb()).alpha(f32::from(color.a) / 255.0)
 }
 
-/// The theme with every style layer applied.
+/// The theme with every style layer applied, where the window has room for all of it.
+#[cfg(test)]
 pub(crate) fn themed(base: &ThemePalette, stack: StyleStack<'_>) -> Theme {
+    themed_for(base, stack, (f32::INFINITY, f32::INFINITY))
+}
+
+/// The theme with every style layer applied, for a `window` of that size.
+pub(crate) fn themed_for(base: &ThemePalette, stack: StyleStack<'_>, window: (f32, f32)) -> Theme {
     if stack.layers.is_empty() {
         return Theme::from_palette(base);
     }
@@ -37,13 +43,15 @@ pub(crate) fn themed(base: &ThemePalette, stack: StyleStack<'_>) -> Theme {
             .get(name)
             .or_else(|| palette.token(name).map(Rgba::from_rgb))
     };
-    let (styles, _) = StyleTable::resolve(&layers, &color);
+    let (mut styles, _) = StyleTable::resolve(&layers, &color);
+    let sized = crate::fit::into_window(&mut styles, window);
     let mut theme = Theme::from_palette(&palette);
     theme.base_caret = lin(base.caret);
     theme.caret_tokens_touched = ["caret", "bg", "active_row", "accent_soft"]
         .iter()
         .any(|name| tokens.get(name).is_some());
     theme.styles = Rc::new(styles);
+    theme.sized = sized;
     theme.bake_styles();
     theme
 }

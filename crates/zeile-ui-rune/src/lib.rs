@@ -12,6 +12,7 @@ mod chrome;
 mod clipboard;
 mod compose;
 mod dock;
+mod fit;
 mod git_workbench;
 mod graph;
 mod host;
