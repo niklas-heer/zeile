@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use rune::{Env, Runtime};
 use zeile_core::{
-    BufferId, DocumentText, KeyInput, PaneId, ProjectionKind, TextDocument, Workspace,
+    BufferId, DocumentText, KeyInput, LineIdx, PaneId, ProjectionKind, SelectionSet, TextDocument,
+    Workspace,
 };
 use zeile_display::BufferDecorations;
 use zeile_protocol::{EditorLayout, SidebarSide, UiDocument};
@@ -369,6 +370,108 @@ fn switching_projects_reapplies_the_saved_scroll_with_reused_ids() {
             "row {row:?} viewport {view:?} top {top}"
         );
         assert_eq!(host(&rt).workspace().active_pane().scroll_top_line, top);
+    }
+}
+
+/// Runs `change` on the workspace, as a command would, and lets the window follow.
+fn with_workspace(rt: &mut Runtime<UiState>, change: impl FnOnce(&mut Workspace)) {
+    let host = rt.state.host_as_mut::<ScrollHost>().unwrap();
+    change(host.inner.workspace_mut());
+    settle(rt);
+}
+
+/// Opens another file of `lines` lines in the pane and returns the buffer shown before.
+fn open_other(rt: &mut Runtime<UiState>, name: &str, lines: usize) -> BufferId {
+    let before = host(rt).workspace().active_buffer_id();
+    let text: String = (0..lines).map(|i| format!("other {i}\n")).collect();
+    let mut t = DocumentText::from(text.as_str());
+    t.set_path(Some(PathBuf::from(name)));
+    with_workspace(rt, |ws| {
+        ws.open_document(TextDocument::new(t));
+    });
+    before
+}
+
+/// Asserts the row keyed `key` is in sight.
+fn assert_in_view(rt: &Runtime<UiState>, key: &str) {
+    let view = rect(rt, SCROLL).unwrap();
+    let row = rect(rt, key).unwrap_or_else(|| panic!("{key} is mounted"));
+    assert!(
+        row[1] >= view[1] - 0.5 && row[1] + row[3] <= view[1] + view[3] + 0.5,
+        "{key} is in sight: row {row:?}, viewport {view:?}"
+    );
+}
+
+#[test]
+fn a_file_comes_back_with_the_view_it_was_left_with() {
+    // The cursor near the top edge, near the bottom edge, and where scrolling left it behind.
+    for (up, wheel, other) in [(18, 0.0, 400), (0, 0.0, 3), (0, 2000.0, 400)] {
+        let mut rt = runtime(workspace(400, "long.rs", ProjectionKind::RawSource, 0));
+        with_workspace(&mut rt, |ws| keys(ws, &"j".repeat(120)));
+        with_workspace(&mut rt, |ws| keys(ws, &"k".repeat(up)));
+        if wheel > 0.0 {
+            wheel_down(&mut rt, wheel);
+        }
+        let (left, line) = (offset(&rt), 120 - up);
+        assert!(left > 100.0, "the file is scrolled");
+        let top = host(&rt).workspace().active_pane().scroll_top_line;
+
+        let first = open_other(&mut rt, "other.rs", other);
+        assert!(offset(&rt) < 1.0, "a new file starts at its top");
+        with_workspace(&mut rt, |ws| keys(ws, "jj"));
+        with_workspace(&mut rt, |ws| assert!(ws.show_buffer(first)));
+        assert_eq!(
+            host(&rt).workspace().active_pane().scroll_top_line,
+            top,
+            "up {up}, wheel {wheel}, other {other}"
+        );
+        assert_at_top(&rt, &format!("p1r{top}"));
+        // It stays there, and the next step of the cursor brings it into sight again.
+        settle(&mut rt);
+        assert_at_top(&rt, &format!("p1r{top}"));
+        with_workspace(&mut rt, |ws| keys(ws, "k"));
+        assert_in_view(&rt, &format!("p1r{}", line - 1));
+    }
+}
+
+#[test]
+fn a_rich_file_comes_back_with_the_view_it_was_left_with() {
+    let mut rt = runtime(document(
+        &rich_markdown(),
+        "notes.md",
+        ProjectionKind::MarkdownRich,
+        0,
+    ));
+    wheel_down(&mut rt, 2500.0);
+    // Scrolling can stop inside a row, and a file comes back with that row whole.
+    let top = host(&rt).workspace().active_pane().scroll_top_line;
+    let first = open_other(&mut rt, "other.rs", 400);
+    with_workspace(&mut rt, |ws| assert!(ws.show_buffer(first)));
+    assert_eq!(host(&rt).workspace().active_pane().scroll_top_line, top);
+    assert_at_top(&rt, &format!("p1r{}", md_row(top)));
+}
+
+#[test]
+fn a_jump_into_another_file_shows_its_target() {
+    let mut rt = runtime(workspace(400, "long.rs", ProjectionKind::RawSource, 0));
+    with_workspace(&mut rt, |ws| keys(ws, &"j".repeat(120)));
+    let jump = |ws: &mut Workspace, line: usize| {
+        let at = ws
+            .active_document()
+            .unwrap()
+            .text()
+            .line_start_byte(LineIdx(line));
+        ws.active_pane_mut().selections = SelectionSet::single(at);
+    };
+    // Into a file that opens for it, far down and near its top.
+    let first = open_other(&mut rt, "other.rs", 400);
+    let other = host(&rt).workspace().active_buffer_id();
+    for (buffer, line) in [(first, 300), (other, 250), (first, 4), (other, 249)] {
+        with_workspace(&mut rt, |ws| {
+            assert!(ws.show_buffer(buffer));
+            jump(ws, line);
+        });
+        assert_in_view(&rt, &format!("p1r{line}"));
     }
 }
 

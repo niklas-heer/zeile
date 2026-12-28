@@ -21,6 +21,9 @@ use super::side_of;
 use super::work::bare;
 use crate::controller::Controller;
 
+/// The command behind a toast's **Keep the look** button.
+const KEEP_LOOK: &str = "live keep look";
+
 /// A copy on its way in: what the person kept, as it was at that moment.
 pub(super) struct Keeping {
     /// The module it came from, which may have changed or gone since.
@@ -465,6 +468,16 @@ impl Controller {
                 format!("Kept {name}"),
                 "The live module has a newer change, so it stays.",
             );
+        }
+        if self.live.keeping.is_empty()
+            && let Some(look) = self.changed_look()
+        {
+            self.push_toast(UiToast {
+                severity: "info".into(),
+                title: "The new look is not kept yet".into(),
+                detail: format!("You kept {name}, but not the {look}."),
+                action_cmd: KEEP_LOOK.into(),
+            });
         }
         self.live.changed();
     }

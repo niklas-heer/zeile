@@ -512,3 +512,19 @@ fn a_preview_does_not_outlive_a_pause() {
     w.press(keep_look());
     assert!(!w.config_text().contains("ff8800"));
 }
+
+#[test]
+fn what_keep_leaves_out_names_colours_and_parts_too() {
+    let mut w = Window::open("live-sheet-left-out");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    assert_eq!(w.c.changed_look(), None);
+    let rules = [
+        rule("status", "", "height=30"),
+        rule("status", "active", "gap=4"),
+        rule("toolbar", "", "height=40"),
+    ];
+    w.call(&mut agent, restyle(&[("accent", "#ff8800")], &rules))
+        .unwrap();
+    let look = w.c.changed_look();
+    assert_eq!(look.as_deref(), Some("$accent, status, toolbar"));
+}

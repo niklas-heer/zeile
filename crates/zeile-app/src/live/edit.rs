@@ -7,8 +7,7 @@
 //! their permission is unsaved too: a no would leave the tab as the only place that has it.
 
 use zeile_core::{
-    BufferId, BufferKind, ByteOffset, ChangeSet, Edit as TextEdit, KeyInput, LanguageId,
-    LogicalKey, Revision, Severity,
+    BufferId, BufferKind, ChangeSet, KeyInput, LanguageId, LogicalKey, Revision, Severity,
 };
 use zeile_plugin_host::authoring::{AuthoringMessage, AuthoringReport, MessageKind};
 use zeile_plugin_host::{LoadedPlugin, PluginVersion};
@@ -335,14 +334,8 @@ impl Controller {
         let Some(old) = self.text_doc(id).map(|doc| doc.text().to_string()) else {
             return;
         };
-        let edits = zeile_display::line_edits(&old, source)
-            .into_iter()
-            .map(|(at, text)| TextEdit::new(ByteOffset(at.start), ByteOffset(at.end), text))
-            .collect();
-        let changed = ChangeSet::new(edits)
-            .map_err(|e| e.to_string())
-            .and_then(|c| self.ws.follow_change(id, c).map_err(|e| e.to_string()));
-        if let Err(e) = changed {
+        let changes = ChangeSet::between(&old, source);
+        if let Err(e) = self.ws.follow_change(id, changes) {
             self.status(Severity::Error, format!("Could not update the tab: {e}"));
             return;
         }

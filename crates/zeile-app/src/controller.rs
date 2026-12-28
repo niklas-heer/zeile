@@ -17,8 +17,8 @@ use zeile_core::DiskState;
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, CommandOutcome, DocumentText, Edit,
     HostRequest, ImePreedit, KeyInput, KeyStep, KeymapPreset, LanguageId, LineIdx, LogicalKey,
-    Mode, PaneId, ProjectionKind, Revision, SelectionSet, Severity, TextDocument, Transaction,
-    Utf16Pos, Workspace,
+    Mode, PaneId, ProjectionKind, Revision, Severity, TextDocument, Transaction, Utf16Pos,
+    Workspace,
 };
 use zeile_display::{BufferDecorations, RulerMark, ThemeCatalog};
 use zeile_plugin_host::{
@@ -620,6 +620,7 @@ impl Controller {
             popups: RefCell::default(),
         };
         c.live.work.reload_in_place = !c.opts.system;
+        c.ws.set_folders(Some(c.root.clone()), dirs::home_dir());
         for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
             if let Err(e) = c.plugins.load_builtin(name) {
                 c.ws.set_status(Severity::Error, format!("plugin {name}: {e}"));
@@ -1777,29 +1778,14 @@ impl Controller {
 
     /// Replaces a buffer's text with the file on disk.
     pub(crate) fn reload_buffer(&mut self, id: BufferId) {
-        let selection = self
-            .pane_showing(id)
-            .and_then(|p| self.ws.pane(p))
-            .map_or_else(
-                || SelectionSet::single(ByteOffset(0)),
-                |p| p.selections.clone(),
-            );
-        let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) else {
+        let Some(BufferKind::Text(doc)) = self.ws.buffer(id) else {
             return;
         };
+        let name = doc.path().map(|p| self.rel_path(p)).unwrap_or_default();
         let mut reloaded_lines = None;
-        match doc.reload_from_disk(&selection) {
-            Ok(applied) => {
-                reloaded_lines = Some(doc.text().line_count());
-                let name = doc
-                    .path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                if let Some(p) = self.pane_showing(id).and_then(|p| self.ws.pane_mut(p)) {
-                    p.selections = applied.selection;
-                }
-                // Line-indexed folds no longer describe the reloaded text.
-                self.ws.clear_folds(id);
+        match self.ws.reload_buffer(id) {
+            Ok(()) => {
+                reloaded_lines = self.text_doc(id).map(|doc| doc.text().line_count());
                 self.ws
                     .set_status(Severity::Info, format!("reloaded {name} from disk"));
             }
@@ -2663,6 +2649,8 @@ impl Controller {
         self.workspace_epoch += 1;
         let clipboard = self.ws.has_system_clipboard();
         self.ws = Workspace::new();
+        self.ws
+            .set_folders(Some(self.root.clone()), dirs::home_dir());
         if clipboard {
             self.ws.use_system_clipboard();
         }
@@ -4537,10 +4525,12 @@ mod plugin_refresh_tests {
         });
         b.change(
             "a file saved in the background",
-            &["workspace_json"],
+            &["workspace_json", "list_dir"],
             s,
             |b| {
                 b.keys(":w\n");
+                // The save made a new file, and the watcher says so.
+                b.c.files_changed();
             },
         );
 

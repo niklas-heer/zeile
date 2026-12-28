@@ -306,6 +306,38 @@ fn write_to_another_existing_path_needs_force() {
 }
 
 #[test]
+fn the_save_message_leaves_out_the_project_and_home_folders() {
+    let dir = TempDir::new("save-message");
+    let (home, project) = (dir.path().join("home"), dir.path().join("home/project"));
+    fs::create_dir_all(project.join("db")).expect("create");
+    let mut ws = Workspace::new();
+    ws.set_folders(Some(project.clone()), Some(home.clone()));
+    feed(&mut ws, "ix<esc>");
+    let mut save = |path: &std::path::Path| {
+        feed(&mut ws, &format!(":w {}<ret>", path.display()));
+        ws.status().map(|s| s.text.clone()).unwrap_or_default()
+    };
+    let shown = |parts: &[&str]| {
+        let path: std::path::PathBuf = parts.iter().collect();
+        format!("written {} (1 bytes)", path.display())
+    };
+    let inside = project.join("db/schema.sql");
+    assert_eq!(save(&inside), shown(&["db", "schema.sql"]));
+    // The second save goes to the file the buffer has by now.
+    assert_eq!(save(&inside), shown(&["db", "schema.sql"]));
+    assert_eq!(save(&home.join("notes.txt")), shown(&["~", "notes.txt"]));
+    let outside = dir.path().join("other.txt");
+    let full = format!("written {} (1 bytes)", outside.display());
+    assert_eq!(save(&outside), full);
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&project, &link).expect("link");
+        assert_eq!(save(&link.join("a.txt")), shown(&["a.txt"]));
+    }
+}
+
+#[test]
 fn write_to_own_path_keeps_the_conflict_check() {
     let dir = TempDir::new("save-own");
     let path = dir.path().join("own.txt");

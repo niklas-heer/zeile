@@ -16,10 +16,10 @@ use crate::document::{DiskState, DocumentText, LanguageId, normalize_path};
 use crate::pos::{
     Affinity, BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange, SelectionSet,
 };
-use crate::transaction::{ChangeSet, Edit, Transaction};
+use crate::transaction::{ChangeSet, Edit, Transaction, TransactionError};
 use crate::workspace::{
-    BufferKind, CommandLineState, Direction, ProjectionKind, PromptKind, Severity, SplitAxis,
-    Workspace,
+    BufferKind, CommandLineState, Direction, ProjectionKind, PromptKind, ReloadError, Severity,
+    SplitAxis, Workspace,
 };
 
 // ----- modes and keys ------------------------------------------------------------
@@ -5248,7 +5248,7 @@ impl Workspace {
             Ok(report) => {
                 let msg = format!(
                     "written {} ({} bytes)",
-                    report.path.display(),
+                    self.short_path(&report.path),
                     report.bytes_written
                 );
                 self.set_status(Severity::Info, msg);
@@ -5277,7 +5277,7 @@ impl Workspace {
             Ok(report) => {
                 let msg = format!(
                     "written {} ({} bytes)",
-                    report.path.display(),
+                    self.short_path(&report.path),
                     report.bytes_written
                 );
                 self.set_status(Severity::Info, msg);
@@ -5327,25 +5327,10 @@ impl Workspace {
     }
 
     fn reload_active(&mut self) -> CommandOutcome {
-        let pane_id = self.active_pane;
-        let buffer_id = self.active_buffer_id();
-        let sel = self.active_pane().selections.clone();
-        let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
-            return self.fail("buffer is read-only");
-        };
-        match doc.reload_from_disk(&sel) {
-            Ok(applied) => {
-                // The whole text was replaced; old fold lines mean nothing now.
-                self.clear_folds(buffer_id);
-                if let Some(p) = self.panes.get_mut(&pane_id) {
-                    p.selections = applied.selection;
-                }
-                self.map_other_panes(
-                    buffer_id,
-                    Some(pane_id),
-                    std::slice::from_ref(&applied.changes),
-                );
-                CommandOutcome::Handled
+        match self.reload_buffer(self.active_buffer_id()) {
+            Ok(()) => CommandOutcome::Handled,
+            Err(ReloadError::Transaction(TransactionError::ReadOnly)) => {
+                self.fail("buffer is read-only")
             }
             Err(e) => self.fail(e.to_string()),
         }
@@ -5377,6 +5362,7 @@ impl Workspace {
     fn close_pane(&mut self) -> CommandOutcome {
         match self.layout.close_pane(self.active_pane) {
             Some(focus) => {
+                self.leave(self.active_pane);
                 self.panes.remove(&self.active_pane);
                 self.active_pane = focus;
                 CommandOutcome::Handled
@@ -5685,6 +5671,9 @@ impl Workspace {
         } else {
             primary.cursor(text)
         };
+        if pane.is_as_left() {
+            return;
+        }
         let line = text.byte_to_line(caret).0;
         if line < pane.scroll_top_line {
             pane.scroll_top_line = line;

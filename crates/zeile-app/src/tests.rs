@@ -2197,6 +2197,8 @@ fn projects_plugin_switches_the_workspace_and_refuses_with_unsaved_changes() {
     assert_eq!(c.root.file_name().unwrap(), "alpha", "dirty buffers block");
 
     keys(&mut c, ":w\n");
+    let short = format!("written {} (", Path::new("src/main.rs").display());
+    assert!(status_text(&c).starts_with(&short), "{}", status_text(&c));
     studio_action(
         &mut c,
         "projects",
@@ -2212,6 +2214,10 @@ fn projects_plugin_switches_the_workspace_and_refuses_with_unsaved_changes() {
             .any(|p| p.name == "beta" && p.active)
     );
     assert!(status_text(&c).contains("beta"), "{}", status_text(&c));
+
+    c.open_path(&beta_path.join("src/main.rs")).unwrap();
+    keys(&mut c, "ix\u{1b}:w\n");
+    assert!(status_text(&c).starts_with(&short), "{}", status_text(&c));
 }
 
 fn git_repo(dir: &Path) {

@@ -7,9 +7,12 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::time::Duration;
+
+use similar::{DiffOp, TextDiff};
 
 use crate::document::DocumentText;
-use crate::pos::{Affinity, Anchor, ByteOffset, Revision, SelectionSet};
+use crate::pos::{Affinity, Anchor, ByteOffset, LineIdx, Revision, SelectionRange, SelectionSet};
 
 /// Replace the bytes `start..end` with `insert`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -109,6 +112,87 @@ pub struct ChangeSet {
 }
 
 impl ChangeSet {
+    /// What turns `old` into `new`, line by line, so that whatever is the same stays alone.
+    /// Texts too different to compare quickly give coarser edits.
+    #[must_use]
+    pub fn between(old: &str, new: &str) -> Self {
+        let diff = TextDiff::configure()
+            .timeout(Duration::from_millis(5))
+            .diff_lines(old, new);
+        let starts = |lines: &[&str]| {
+            let ends = lines.iter().scan(0, |at, line| {
+                *at += line.len();
+                Some(*at)
+            });
+            std::iter::once(0).chain(ends).collect::<Vec<usize>>()
+        };
+        let (from, to) = (starts(diff.old_slices()), starts(diff.new_slices()));
+        let edits = diff
+            .ops()
+            .iter()
+            .filter(|op| !matches!(op, DiffOp::Equal { .. }))
+            .map(|op| {
+                let (a, b) = (op.old_range(), op.new_range());
+                Edit::new(
+                    ByteOffset(from[a.start]),
+                    ByteOffset(from[a.end]),
+                    &new[to[b.start]..to[b.end]],
+                )
+            })
+            .collect();
+        let whole = || Edit::new(ByteOffset(0), ByteOffset(old.len()), new);
+        Self::new(edits)
+            .or_else(|_| Self::new(vec![whole()]))
+            .unwrap_or_default()
+    }
+
+    /// Maps `range` like [`SelectionRange::map_through`]. When its text was replaced, only
+    /// the cursor stays, in the same line and column of the replacement if there is one.
+    #[must_use]
+    pub fn carry(
+        &self,
+        range: SelectionRange,
+        before: &DocumentText,
+        after: &DocumentText,
+    ) -> SelectionRange {
+        let (start, end) = (range.start().0, range.end().0.max(range.start().0 + 1));
+        let mut replaced = self.edits.iter().filter(|e| e.start != e.end);
+        if !replaced.any(|e| e.start.0 < end && start < e.end.0) {
+            return range.map_through(self);
+        }
+        let cursor = range.cursor(before);
+        let edit = self
+            .edits
+            .iter()
+            .find(|e| e.start <= cursor && cursor < e.end);
+        let at = edit.map_or_else(
+            || self.map_offset(cursor, Affinity::After),
+            |e| {
+                let line = before.byte_to_line(cursor);
+                let column = cursor.0 - before.line_start_byte(line).0;
+                let first = self.map_offset(e.start, Affinity::Before);
+                let last = ByteOffset(first.0 + e.insert.trim_end_matches(['\n', '\r']).len());
+                let down = line.0 - before.byte_to_line(e.start).0;
+                let line = (after.byte_to_line(first).0 + down).min(after.byte_to_line(last).0);
+                let start = after.line_start_byte(LineIdx(line));
+                let end = start.0 + after.line_text_without_newline(LineIdx(line)).len();
+                let at = after.snap(ByteOffset((start.0 + column).min(end)));
+                // A block cursor stands on a character, not behind the last one.
+                if at.0 == end && end > start.0 && !range.is_empty() {
+                    after.prev_grapheme(at)
+                } else {
+                    at
+                }
+            },
+        );
+        let point = SelectionRange::point(at);
+        if range.is_empty() {
+            point
+        } else {
+            point.min_width_1(after)
+        }
+    }
+
     /// A change set that changes nothing.
     #[must_use]
     pub fn empty() -> Self {
@@ -649,6 +733,30 @@ mod tests {
 
     fn b(n: usize) -> ByteOffset {
         ByteOffset(n)
+    }
+
+    #[test]
+    fn a_change_set_between_texts_leaves_what_is_the_same_alone() {
+        let (old, new) = ("a\nb\nc\nd", "a\nB\nc\nd\ne\n");
+        let changes = ChangeSet::between(old, new);
+        assert_eq!(
+            changes.edits(),
+            [
+                Edit::new(b(2), b(4), "B\n"),
+                Edit::new(b(6), b(7), "d\ne\n")
+            ]
+        );
+        for (old, new) in [
+            (old, new),
+            ("", "x\r\ny"),
+            ("x\r\ny\r\n", ""),
+            ("é\n日\n", "日\né"),
+        ] {
+            let mut text = DocumentText::from(old);
+            ChangeSet::between(old, new).apply(&mut text).unwrap();
+            assert_eq!(text.to_string(), new);
+        }
+        assert!(ChangeSet::between(old, old).is_empty());
     }
 
     #[test]

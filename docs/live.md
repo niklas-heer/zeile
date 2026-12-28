@@ -188,7 +188,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Edit code** | Opens the code of a module in a tab, so that you can [change it yourself](#edit-the-code-yourself). | `:live edit todos` |
 | **Pause** | Hides and stops all live modules, look changes and keys, and refuses new ones. Your files are not affected. | `:live pause` |
 | **Resume** | Brings them back. | `:live resume` |
-| **Keep** | Turns live modules into plugins after you approve them. Nothing is written to your plugins folder before that. If only the look changed, it writes that to `config.mr`, and if only keys changed, it writes those. | `:live keep` |
+| **Keep** | Turns live modules into plugins after you approve them. Nothing is written to your plugins folder before that. If only the look changed, it writes that to `config.mr`, and if only keys changed, it writes those. If the look changed too, it asks about the modules first and then offers **Keep the look**. | `:live keep` |
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
 | **Keep the keys** | Writes the keys a client bound to `keybindings` in `config.mr`. A key that does not work now, or would not do the same from there, is left out, and Zeile names it. Click a change of keys in the bar to find this button. | `:live keep keys` |
 | **End** | Stops the agents, disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |

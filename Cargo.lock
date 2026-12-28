@@ -2294,7 +2294,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-app"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "base64",
  "cc",
@@ -2315,17 +2315,18 @@ dependencies = [
 
 [[package]]
 name = "zeile-core"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "encoding_rs",
  "ropey",
  "serde",
+ "similar",
  "unicode-segmentation",
 ]
 
 [[package]]
 name = "zeile-display"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "pulldown-cmark",
  "similar",
@@ -2334,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-plugin-host"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "morrow-lang",
  "serde",
@@ -2345,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-protocol"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "morrow-lang",
  "serde",
@@ -2354,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-services"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "base64",
  "dirs",
@@ -2387,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-ui-rune"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "png",
  "pulldown-cmark",

@@ -261,6 +261,9 @@ impl Controller {
             lines.push(format!("Uses {}", request.shared_modules.join(", ")));
         }
         let kept = self.live.keeping.get(&request.name);
+        let look = self.changed_look().map_or_else(String::new, |look| {
+            format!("It does not include the new look ({look}). You can keep that next. ")
+        });
         if let Some(kept) = kept.filter(|kept| kept.replaces()) {
             if !offered {
                 return None;
@@ -271,7 +274,7 @@ impl Controller {
                     thing(&request.name, &kept.place)
                 ),
                 detail: format!(
-                    "The live version takes its place, also next time. {}",
+                    "The live version takes its place, also next time. {look}{}",
                     may(&lines)
                 ),
                 yes: "Replace".into(),
@@ -284,7 +287,7 @@ impl Controller {
             let ask = CapabilityAsk {
                 title: format!("Keep the {thing}?"),
                 detail: format!(
-                    "Zeile installs it, so it is there next time. {}",
+                    "Zeile installs it, so it is there next time. {look}{}",
                     may(&lines)
                 ),
                 yes: "Keep".into(),
