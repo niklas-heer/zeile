@@ -138,6 +138,6 @@ Nothing can step in when you press `Escape`. No plugin or live session can bind 
 
 `Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) suspends the keys, overrides, popups and styles of all plugins and live sessions. It works in every window and at any time. Press it again to bring them back.
 
-While plugins are off, nothing they show gets your keys. A plugin that fills the window moves beside your text, and its buffer is like any other text you can read. If a plugin stands in for a built-in tool, such as the file picker, the built-in one opens. The second press puts everything back.
+While plugins are off, nothing they show takes your keys. A panel in the sidebar still works when you go to it yourself, with a click or `F6`. A plugin that fills the window moves beside your text, and its buffer is like any other text you can read. If a plugin stands in for a built-in tool, such as the file picker, the built-in one opens. The second press puts everything back.
 
 It also ends a [plugin mode](editing-layers.md), a [typing filter](workshop.md) and a half-typed key sequence. These do not come back with the second press. Start them again if you still want them.
