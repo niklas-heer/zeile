@@ -278,7 +278,8 @@ impl Controller {
         };
         let plugin = &entry.plugin;
         let seen = self.source_revision();
-        let snapshot = self.plugin_snapshot(plugin);
+        // In the middle of a key press nothing is serialized again that did not change.
+        let snapshot = self.view_snapshot(plugin);
         let mut run = self
             .plugins
             .dispatch_advice(plugin, &action, &snapshot, limits);

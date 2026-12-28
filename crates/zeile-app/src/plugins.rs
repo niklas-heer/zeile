@@ -308,6 +308,10 @@ impl Reads {
     /// What one extern lets a plugin read. An extern this table does not know reads
     /// everything: a plugin may refresh too often, but never misses a change.
     pub(crate) fn of_extern(name: &str) -> Self {
+        // What a plugin declares, such as `keys:g x` or `advice:instead:save`, is no call.
+        if name.contains(':') {
+            return Self::NONE;
+        }
         let parts: &[Part] = match name.strip_prefix("editor.").unwrap_or(name) {
             "buffer_id" | "buffer_kind" | "buffer_path" => &[Part::Source],
             "line_count" | "line_text" | "line_ending" | "line_start_byte" | "buffer_revision" => {

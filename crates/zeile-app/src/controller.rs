@@ -4192,6 +4192,9 @@ mod plugin_refresh_tests {
                 "`{name}` needs a probe here if and only if it reads editor state"
             );
         }
+        for declared in ["keys:insert:C-j", "advice:instead:move_down", "popup:hover"] {
+            assert_eq!(Reads::of_extern(declared), Reads::NONE, "{declared}");
+        }
     }
 
     #[test]
