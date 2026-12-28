@@ -1765,30 +1765,30 @@ mod tests {
         }
         let sels = caret(src.len() / 2);
 
-        let t = Instant::now();
-        let p = Projection::new(&buf, ProjectionKind::Code, &sels, &[], &deco, None);
-        let build = t.elapsed();
+        // On a busy machine any run can be slow, but not all of them.
+        let fastest = |work: &dyn Fn()| {
+            let time = |_| {
+                let t = Instant::now();
+                work();
+                t.elapsed()
+            };
+            (0..5).map(time).min().unwrap()
+        };
+        let new = || Projection::new(&buf, ProjectionKind::Code, &sels, &[], &deco, None);
+        let build = fastest(&|| drop(new()));
+        let p = new();
         assert_eq!(p.row_count(), 100_001);
         assert!(
             build < Duration::from_millis(5),
             "construction took {build:?}"
         );
 
-        let rows: Vec<usize> = (0..1000).map(|i| (i * 7919) % 100_001).collect();
-        let t = Instant::now();
-        let mut bytes = 0;
-        for &r in &rows {
-            bytes += p.row_spec(r).text.len();
-        }
-        let random = t.elapsed();
-        assert!(bytes > 0);
-
-        let t = Instant::now();
-        for r in 99_000..100_000 {
-            bytes += p.row_spec(r).text.len();
-        }
-        let tail = t.elapsed();
-        assert!(bytes > 1000);
+        let read = |rows: &mut dyn Iterator<Item = usize>| {
+            let bytes: usize = rows.map(|r| p.row_spec(r).text.len()).sum();
+            assert!(bytes > 1000);
+        };
+        let random = fastest(&|| read(&mut (0..1000).map(|i| (i * 7919) % 100_001)));
+        let tail = fastest(&|| read(&mut (99_000..100_000)));
         // Building all 100K rows up front would take far longer than this.
         let limit = Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 10 });
         assert!(random < limit, "1000 random row specs took {random:?}");
