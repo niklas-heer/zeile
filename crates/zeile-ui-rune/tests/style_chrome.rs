@@ -748,12 +748,19 @@ fn without_layers_and_with_rules_for_other_parts_nothing_moves() {
 
 #[test]
 fn a_bar_with_only_a_background_keeps_its_text_and_warnings_readable() {
-    let mut ws = Workspace::with_text("abc");
-    ws.set_status(zeile_core::Severity::Warning, "warning");
-    let rt = styled(SimpleHost::new(ws), vec![bg("status", "$warning")]);
-    let warning = element(&rt, "status-message").text_color.unwrap();
-    let fill = element(&rt, "status-bar").fill;
-    assert_ne!(warning.hex(), fill.hex());
+    for fill in ["$warning", "$warning/99", "$warning/80"] {
+        let mut ws = Workspace::with_text("abc");
+        ws.set_status(zeile_core::Severity::Warning, "warning");
+        let rt = styled(SimpleHost::new(ws), vec![bg("status", fill)]);
+        let warning = element(&rt, "status-message").text_color.unwrap();
+        let behind = element(&rt, "status-bar").fill;
+        let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+        let (a, b) = (light(warning), light(behind) * behind.a.max(0.8));
+        assert!(
+            a.max(b) / a.min(b) > 2.5,
+            "{fill}: {warning:?} on {behind:?}"
+        );
+    }
 }
 
 #[test]

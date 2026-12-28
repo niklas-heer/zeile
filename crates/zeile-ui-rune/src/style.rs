@@ -149,12 +149,23 @@ impl Theme {
     /// stay readable on it. Colours with a meaning keep it. With only a background, the text
     /// keeps its colour as far as it can be read there.
     pub(crate) fn inside(&self, style: &PartStyle) -> Cow<'_, Self> {
-        let solid = style.bg.filter(|bg| bg.a == u8::MAX).map(paint);
+        // What the text lies on, with whatever a translucent background lets through.
+        let solid = style.bg.filter(|bg| bg.a > 0).map(|bg| {
+            let bg = paint(bg);
+            let through = |top: f32, under: f32| under + (top - under) * bg.a;
+            Color {
+                r: through(bg.r, self.ground.r),
+                g: through(bg.g, self.ground.g),
+                b: through(bg.b, self.ground.b),
+                a: 1.0,
+            }
+        });
         if style.fg.is_none() && solid.is_none() {
             return Cow::Borrowed(self);
         }
         let mut t = self.clone();
         let ink = style.fg.map_or(self.text, paint);
+        t.ground = solid.unwrap_or(self.ground);
         if style.fg.is_some() {
             (t.text, t.muted, t.text_inactive) = (ink, ink, ink);
             t.dim = ink.alpha(ink.a * 0.7);

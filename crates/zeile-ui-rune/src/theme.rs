@@ -952,6 +952,8 @@ pub(crate) struct Theme {
     pub styles: Rc<StyleTable>,
     pub dark: bool,
     pub bg: Color,
+    /// What a translucent background here lets through. Always opaque.
+    pub ground: Color,
     pub surface: Color,
     pub surface_alt: Color,
     pub border: Color,
@@ -1163,6 +1165,7 @@ impl Theme {
             styles: Rc::default(),
             dark: p.dark,
             bg,
+            ground: bg,
             surface: lin(p.surface),
             surface_alt: lin(p.surface_alt),
             border: lin(p.border),
@@ -1556,6 +1559,7 @@ impl Theme {
     /// Puts `color` behind everything in a pane. A rule for the text area itself stays on top.
     pub(crate) fn set_canvas(&mut self, color: Color) {
         self.bg = color;
+        self.ground = color;
         if self.part_in(Part::Editor, PartState::Focused).bg.is_none() {
             self.editor_bg_focused = color;
         }
