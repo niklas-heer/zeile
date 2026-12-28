@@ -1,0 +1,98 @@
+# Restyle any part of Zeile
+
+You can change the look of almost everything in the window: the caret, the line numbers, one kind of word in your code, a tab, the completion list. You write small rules, and the change shows at once. The same rule works in a live session, in `config.mr`, in a theme and in a plugin.
+
+## Try it in an open window
+
+Press `Ctrl+Shift+I` (`Cmd+Shift+I` on a Mac), then `S`, and click something. A card shows what you can change about that part. Drag a number or pick a colour. The [inspector guide](inspect.md#change-how-a-part-looks) describes the card.
+
+From a terminal in your project's folder:
+
+```sh
+zeile live style editor.caret:insert shape=bar width=3
+zeile live style '$accent' '#ff8800'
+```
+
+Zeile asks you before the first change. Undo a change with **Undo** in the bar at the bottom. **Keep** writes your changes to `config.mr`.
+
+## Write it in config.mr
+
+```morrow
+import editor
+
+pub pure fn config() -> editor.EditorConfig {
+    editor.EditorConfig(
+        style: editor.StyleSheet(
+            tokens: ["accent": "#ff8800", "quiet": "$text/50"],
+            rules: [
+                editor.StyleRule(part: "editor.caret", state: "insert", shape: "bar", width: 3),
+                editor.StyleRule(part: "syntax.comment", fg: "$quiet", italic: 0),
+                editor.StyleRule(part: "completion.row", state: "selected", bg: "$accent/30", radius: 8),
+            ],
+        ),
+    )
+}
+```
+
+A rule names a part and only what changes. Everything else stays as it is.
+
+## Parts and states
+
+`zeile live api style` lists all parts, what you can change about each, and its states. You need no open window and no permission for it. A few examples:
+
+| Part | What it is | States |
+| --- | --- | --- |
+| `editor.caret` | The caret | `normal`, `insert`, `select`, `inactive` |
+| `editor.gutter` | The line numbers | `selected` for the current line, `inactive` |
+| `editor.text` | Space beside the code and between letters | |
+| `syntax.keyword`, `syntax.comment`, … | Words in your code | |
+| `status`, `status.mode` | The status line and the mode name in it | The modes, for `status.mode` |
+| `tabs.tab` | One tab | `hover`, `pressed`, `selected`, `inactive` |
+| `popup`, `popup.row` | Every floating card and its rows | `hover`, `pressed`, `selected` |
+| `completion`, `palette`, `hover`, `which_key` | One kind of card. It starts from `popup`. | |
+
+`inactive` means that another window in the split has the keyboard.
+
+If you name a part, a state or a property that does not exist, Zeile refuses the change and says which names fit.
+
+## Colours
+
+Write a colour as `#RRGGBB`, or `#RRGGBBAA` with its opacity. `$accent` is a colour of the active theme, and `$accent/40` is the same colour at 40 % opacity. Rules with `$` names fit any theme.
+
+Under `tokens` you can do two things:
+
+- Give a theme colour another value. `"accent": "#ff8800"` recolours everything that uses the accent.
+- Name a colour of your own and use it in several rules.
+
+## Which rule wins
+
+1. A rule for a state wins over one for the part at rest. A rule for `completion.row` wins over one for `popup.row`.
+2. After that, the later layer wins: the theme, `config.mr`, plugins as `config.mr` lists them, live sessions, and last what you change in the inspector.
+3. Within one sheet, the later rule wins.
+
+The inspector shows the winner for each value and crosses out the rest.
+
+## In a theme or a plugin
+
+A theme can carry a style beside its colours:
+
+```morrow
+pub pure fn theme() -> editor.ThemeDef {
+    editor.ThemeDef(
+        name: "paper",
+        is_light: true,
+        bg: "#fbf7ee",
+        fg: "#2b2a27",
+        style: editor.StyleSheet(rules: [editor.StyleRule(part: "editor.caret", shape: "underline")]),
+    )
+}
+```
+
+A plugin puts its sheet into `style` of its [`extensions()`](programming.md). It counts while the plugin runs. Zeile does not ask you about styles, because they cannot read or change anything.
+
+## Limits
+
+- One sheet holds up to 256 rules and 128 named colours.
+- The caret always stays visible. If its colour is too close to the background, Zeile uses the caret colour of the theme.
+- Questions about permissions, unsaved changes and live sessions always use the plain theme, so no style can hide them.
+- `Ctrl+Alt+Escape` takes back the styles of all plugins and live sessions. Press it again to bring them back. The style in `config.mr` stays.

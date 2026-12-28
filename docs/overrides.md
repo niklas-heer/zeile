@@ -1,0 +1,88 @@
+# Change keys, commands and popups
+
+A plugin or a [live module](live.md) can change how Zeile works, not only add to it. It can bind keys that work everywhere, run its own code around a built-in command, and draw popups such as the completion list. Read the [programming guide](programming.md) first if you have not written a plugin yet.
+
+You agree to each key and command by name before it counts. If a plugin wants one more later, Zeile asks again.
+
+## Bind keys
+
+```morrow
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        commands: ["stamp": "Insert the date"],
+        keys: ["insert:A-d": "stamp", "g x": "next_diagnostic"],
+    )
+}
+```
+
+A key starts with its mode: `normal`, `insert` or `select`. Without one it counts in Normal mode. The value is one of the plugin's own `commands`, or a built-in command as in `keybindings` of `config.mr`.
+
+For a try in the open window, use your terminal:
+
+```sh
+zeile live bind insert:A-j move_down
+zeile live bind insert:A-j null
+```
+
+The second line gives the key back. If the key did something before, Zeile asks you first and names both commands.
+
+The later layer wins: the keymap, `config.mr`, plugins as `config.mr` lists them, live sessions. The key hints and the shortcut guide (`Shift+F1`) show what counts now.
+
+## Change a built-in command
+
+```morrow
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(advice: [
+        editor.Advice(command: "delete_line", kind: editor.AdviceKind::Instead, action: "careful_delete"),
+    ])
+}
+```
+
+| Kind | What happens |
+| --- | --- |
+| `Before` | Your action runs, then the command. |
+| `After` | The command runs, then your action. |
+| `Instead` | Only your action runs. Call `editor.call_original()` in it to run the command as well. |
+
+`update` gets the action. Its `text_arg` is the name of the command.
+
+It makes no difference how the command was started: by a key, from the palette, from a menu or with `:`. Together with your changes it is one undo step.
+
+Your action has 2 ms. If it fails or takes longer, Zeile drops what it changed and runs the built-in command, so a key press always does something. After three failures within five seconds, Zeile switches the overrides of that plugin off and tells you. They come back when its code changes.
+
+## Draw a popup
+
+```morrow
+pub pure fn popup(data: editor.PopupData) -> editor.UiDocument {
+    let mut rows: List<editor.UiNode> = []
+    let mut index = 0
+    for item in data.items {
+        rows.push(editor.UiNode(
+            id: "row." + index.to_string(), kind: editor.NodeKind::ListItem,
+            text: item.label, detail: item.hint,
+            face: if index == data.selected { editor.Face::Accent } else { editor.Face::Default },
+            action: Some(editor.popup_pick(index)),
+        ))
+        index = index + 1
+    }
+    editor.list_panel("sidebar", rows)
+}
+```
+
+Choose the plugin in `config.mr`:
+
+```morrow
+editor.EditorConfig(replacements: ["completion": "my_popups", "which_key": "my_popups"])
+```
+
+You can replace `completion`, `hover`, `which_key`, `command_palette`, `command_line`, `prompt`, `context_menu` and `toasts`.
+
+The function is `pure`: it gets the visible rows and nothing else about your editor. Zeile keeps the keyboard, the text field, the filter and what a choice does. In the command palette it also shows the real name and shortcut of the selected command. If the function fails or takes longer than 1 ms, you see the built-in popup.
+
+If you only want other colours or sizes, a [style](styling.md) is enough.
+
+## What cannot be taken
+
+These commands, and the keys that run them, always do what Zeile says: save, undo, redo, quit, close without saving, Escape, plain typing, Backspace and Delete, the command palette, reloading the config and plugins, the plugin manager and the Ask field. Only `config.mr` can bind those keys to something else.
+
+`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) suspends the keys, overrides, popups and styles of all plugins and live sessions. It works in every window and at any time. Press it again to bring them back.
