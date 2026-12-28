@@ -8,9 +8,9 @@ use zeile_core::Workspace;
 use zeile_display::{BufferDecorations, DisplayFace};
 use zeile_protocol::{Action, NodeKind, Prop, StyleRule, StyleSheet, UiDocument, UiNode};
 use zeile_ui_rune::{
-    CapabilityPrompt, EditorHost, LaunchSpec, LiveCmd, LiveUi, PickerKind, PickerOverlay,
-    PickerRow, SidebarPanel, SimpleHost, StyleEdit, StyleLayer, StyleOwner, SurfaceItem, UiCommand,
-    UiOverlay, UiState,
+    CapabilityPrompt, EditorHost, LaunchSpec, LiveChangeState, LiveChangeView, LiveCmd, LiveUi,
+    PickerKind, PickerOverlay, PickerRow, SidebarPanel, SimpleHost, StyleEdit, StyleLayer,
+    StyleOwner, SurfaceItem, UiCommand, UiOverlay, UiState,
 };
 
 const RUST: &str = "fn main() {\n    let answer = 42;\n    println!(\"{answer}\");\n}\n";
@@ -168,7 +168,7 @@ fn sets(rt: &Runtime<UiState>) -> Vec<StyleRule> {
         .into_iter()
         .filter_map(|edit| match edit {
             StyleEdit::Set(rule) => Some(rule),
-            StyleEdit::Preview(_) => None,
+            _ => None,
         })
         .collect()
 }
@@ -736,4 +736,247 @@ fn every_page_fits_a_small_window() {
     press(&mut rt, Key::Enter);
     fits(&rt, "inspect-style-card");
     fits(&rt, "inspect-style-actions");
+}
+
+fn token(name: &str, value: &str) -> StyleEdit {
+    StyleEdit::SetToken {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
+fn preview(name: &str, value: &str) -> StyleEdit {
+    StyleEdit::PreviewToken {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
+fn clear_field(rt: &mut Runtime<UiState>) {
+    for _ in 0..12 {
+        press(rt, Key::Backspace);
+    }
+}
+
+#[test]
+fn a_colour_is_changed_once_for_everything_that_uses_it() {
+    let mut rt = styling();
+    host_mut(&mut rt).set_style(vec![StyleLayer {
+        owner: StyleOwner::Config,
+        sheet: Arc::new(StyleSheet {
+            tokens: [("brand".to_owned(), "$accent/50".to_owned())].into(),
+            rules: vec![rule("status", "", &[(Prop::Bg, "$accent")])],
+        }),
+    }]);
+    press(&mut rt, Key::Text("c".into()));
+    // The names of the layers are there beside those of the theme.
+    type_in(&mut rt, "brand");
+    assert_eq!(words(&rt, "inspect-style-from-$brand"), "config.mr");
+    clear_field(&mut rt);
+    type_in(&mut rt, "accent");
+    assert_eq!(words(&rt, "inspect-style-from-$accent"), "theme");
+    assert_eq!(words(&rt, "inspect-style-from-$accent_soft"), "derived");
+    press(&mut rt, Key::Enter);
+    assert!(shown(&rt, "inspect-style-editor"));
+    clear_field(&mut rt);
+    type_in(&mut rt, "#ff8800");
+    assert_eq!(edits(&rt).last(), Some(&preview("accent", "#ff8800")));
+    let fill = |rt: &Runtime<UiState>| {
+        let mut all = rt.elements().into_iter();
+        let bar = all.find(|e| e.key.as_deref() == Some("status-bar"));
+        bar.unwrap().fill
+    };
+    let orange = fill(&rt);
+    press(&mut rt, Key::Escape);
+    assert_eq!(edits(&rt).last(), Some(&StyleEdit::Preview(None)));
+    assert_ne!(fill(&rt), orange, "the preview is gone");
+
+    clear_field(&mut rt);
+    type_in(&mut rt, "#ff8800");
+    press(&mut rt, Key::Enter);
+    assert_eq!(edits(&rt).last(), Some(&token("accent", "#ff8800")));
+    assert_eq!(fill(&rt), orange);
+    assert_eq!(words(&rt, "inspect-style-from-$accent"), "you");
+    assert!(words(&rt, "inspect-style-over-$accent-0").ends_with("  theme"));
+    // One of the colours that are worked out followed.
+    let clear = at(&rt, "inspect-style-clear-$accent");
+    click(&mut rt, clear);
+    assert_eq!(edits(&rt).last(), Some(&token("accent", "")));
+    assert_eq!(words(&rt, "inspect-style-from-$accent"), "theme");
+    assert!(sets(&rt).is_empty());
+    assert_eq!(text_of(&rt), RUST);
+}
+
+#[test]
+fn a_colour_goes_with_the_sliders_and_never_leads_back_to_itself() {
+    let mut rt = styling();
+    let colours = at(&rt, "inspect-colours");
+    click(&mut rt, colours);
+    type_in(&mut rt, "$brand");
+    // There is none, so the only line offers to make one.
+    press(&mut rt, Key::Enter);
+    assert!(matches!(
+        edits(&rt).last(),
+        Some(StyleEdit::SetToken { name, value }) if name == "brand" && value.starts_with('#')
+    ));
+    let before = edits(&rt).len();
+    clear_field(&mut rt);
+    type_in(&mut rt, "$brand");
+    press(&mut rt, Key::Enter);
+    let after = edits(&rt);
+    let own = |edit: &StyleEdit| {
+        matches!(edit, StyleEdit::PreviewToken { value, .. } | StyleEdit::SetToken { value, .. }
+            if value.starts_with("$brand"))
+    };
+    assert!(!after[before..].iter().any(own), "{after:?}");
+    assert!(
+        !shown(&rt, "inspect-style-token-brand"),
+        "not on offer either"
+    );
+
+    let accent = at(&rt, "inspect-style-token-accent");
+    click(&mut rt, accent);
+    assert_eq!(edits(&rt).last(), Some(&token("brand", "$accent")));
+    let [x, y, w, h] = rect(&rt, "inspect-style-tone-opacity");
+    click(&mut rt, (x + w * 0.5, y + h / 2.0));
+    assert_eq!(edits(&rt).last(), Some(&token("brand", "$accent/50")));
+    // A rule can use it at once.
+    choose_status(&mut rt);
+    let color = at(&rt, "inspect-style-color-fg");
+    click(&mut rt, color);
+    let brand = at(&rt, "inspect-style-token-brand");
+    click(&mut rt, brand);
+    assert_eq!(sets(&rt).last().unwrap().fg, "$brand");
+}
+
+#[test]
+fn the_colours_and_the_sliders_work_without_a_mouse() {
+    let mut rt = styling();
+    // Shift may be held here too.
+    press(&mut rt, Key::Text("C".into()));
+    type_in(&mut rt, "accent");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Up);
+    press(&mut rt, Key::Enter);
+    for _ in 0..40 {
+        press(&mut rt, Key::Tab);
+        let focused = rt.elements().into_iter().find(|e| e.focused);
+        let key = focused.and_then(|e| e.key).unwrap_or_default();
+        if key == "inspect-style-tone-lightness" {
+            break;
+        }
+    }
+    let changes = |rt: &Runtime<UiState>| {
+        let all = edits(rt).into_iter();
+        all.filter(StyleEdit::commits).count()
+    };
+    press(&mut rt, Key::Right);
+    press(&mut rt, Key::Right);
+    assert_eq!(changes(&rt), 2);
+    // Back out: the editor, the list, the card, the mode.
+    press(&mut rt, Key::Escape);
+    assert!(!shown(&rt, "inspect-style-editor"));
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert!(shown(&rt, "inspect-style-editor"), "the arrows go on");
+    for left in ["inspect-style-list", "inspect-shield"] {
+        press(&mut rt, Key::Escape);
+        assert!(shown(&rt, left), "{left}");
+    }
+    assert!(!shown(&rt, "inspect-style-card"));
+    press(&mut rt, Key::Escape);
+    assert!(!shown(&rt, "inspect-shield"));
+}
+
+#[test]
+fn undo_is_for_the_latest_change_of_the_person() {
+    let mut rt = styling();
+    let change = |yours| LiveChangeView {
+        id: 7,
+        module: String::new(),
+        client: "you".into(),
+        note: "$accent #ff8800".into(),
+        generation: 0,
+        state: LiveChangeState::Applied,
+        yours,
+    };
+    let undone = |rt: &Runtime<UiState>| {
+        let mut all = host(rt).commands().iter();
+        all.any(|c| matches!(c, UiCommand::Live(LiveCmd::Undo { to: None })))
+    };
+    for yours in [false, true] {
+        host_mut(&mut rt).set_live(Some(LiveUi {
+            changes: vec![change(yours)],
+            ..LiveUi::default()
+        }));
+        press(&mut rt, Key::Text("c".into()));
+        settle(&mut rt);
+        let undo = at(&rt, "inspect-style-undo");
+        click(&mut rt, undo);
+        assert_eq!(undone(&rt), yours);
+        press(&mut rt, Key::Escape);
+    }
+}
+
+/// Whether `key` lies wholly inside the scrolling frame `frame`.
+fn in_sight(rt: &Runtime<UiState>, key: &str, frame: &str) -> bool {
+    let (inner, outer) = (rect(rt, key), rect(rt, frame));
+    inner[1] >= outer[1] - 0.5 && inner[1] + inner[3] <= outer[1] + outer[3] + 0.5
+}
+
+#[test]
+fn what_the_keyboard_reaches_is_in_sight_in_a_small_window() {
+    let mut rt = zeile_ui_rune::build_app(Box::new(editor()), LaunchSpec::default())
+        .headless_runtime((900.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+    chord(&mut rt);
+    press(&mut rt, Key::Text("s".into()));
+    press(&mut rt, Key::Text("c".into()));
+    // Well below the first screenful.
+    press(&mut rt, Key::PageDown);
+    press(&mut rt, Key::PageDown);
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert!(in_sight(&rt, "inspect-style-editor", "inspect-style-list"));
+
+    press(&mut rt, Key::Text("/".into()));
+    press(&mut rt, Key::Escape);
+    press(&mut rt, Key::Escape);
+    press(&mut rt, Key::Escape);
+    chord(&mut rt);
+    press(&mut rt, Key::Text("s".into()));
+    press(&mut rt, Key::Text("/".into()));
+    type_in(&mut rt, "completion:");
+    clear_field(&mut rt);
+    type_in(&mut rt, "completion.row");
+    press(&mut rt, Key::Enter);
+    let color = at(&rt, "inspect-style-color-fg");
+    click(&mut rt, color);
+    let mut reached = Vec::new();
+    for _ in 0..80 {
+        press(&mut rt, Key::Tab);
+        let focused = rt.elements().into_iter().find(|e| e.focused);
+        let Some(key) = focused.and_then(|e| e.key) else {
+            continue;
+        };
+        if key.contains("-tone-") || key.contains("-number-") || key.contains("-color-") {
+            assert!(in_sight(&rt, &key, "inspect-style-values"), "{key}");
+            reached.push(key);
+        }
+        if reached
+            .iter()
+            .any(|key| key.ends_with("italic") || key.ends_with("weight"))
+        {
+            break;
+        }
+    }
+    assert!(
+        reached.iter().any(|key| key.ends_with("tone-opacity")),
+        "{reached:?}"
+    );
+    assert!(
+        reached.iter().any(|key| key.ends_with("number-weight")),
+        "{reached:?}"
+    );
 }

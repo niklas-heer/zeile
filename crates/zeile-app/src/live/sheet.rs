@@ -89,17 +89,6 @@ fn drop_keys(sheet: &mut StyleSheet, keys: &BTreeSet<Key>) {
     sheet.rules.retain(|rule| !rule.is_empty());
 }
 
-/// `sheet` with `rule` in the place of every rule for the same part and state.
-fn with_rule(sheet: &StyleSheet, rule: &StyleRule) -> StyleSheet {
-    let mut next = sheet.clone();
-    next.rules
-        .retain(|r| r.part != rule.part || r.state != rule.state);
-    if !rule.is_empty() {
-        next.rules.push(rule.clone());
-    }
-    next
-}
-
 /// What a patch changed, for the timeline. One thing in full, several by name.
 pub(super) fn note(patch: &StyleSheet) -> Vec<String> {
     if patch.tokens.len() + patch.rules.len() == 1 {
@@ -213,7 +202,7 @@ impl Controller {
         }
     }
 
-    /// The person restyles a part in the inspector.
+    /// The person restyles a part or a named colour in the inspector.
     pub(super) fn edit_style(&mut self, edit: StyleEdit) {
         if self.live.paused {
             if !matches!(edit, StyleEdit::Preview(None)) {
@@ -222,46 +211,43 @@ impl Controller {
             }
             return;
         }
-        let checked = |c: &Self, rule: &StyleRule| {
-            rule.validate()?;
-            let next = with_rule(&c.live.personal.sheet, rule);
-            c.check_style(&StyleOwner::Live(PERSON.to_owned()), &next)?;
-            Ok::<_, zeile_protocol::StyleError>(next)
-        };
-        match edit {
-            StyleEdit::Preview(None) => self.live.personal.preview = None,
+        if edit == StyleEdit::Preview(None) {
+            self.live.personal.preview = None;
+            self.refresh_styles();
+            return;
+        }
+        let patch = edit.patch();
+        let next = edit.apply(&self.live.personal.sheet);
+        // The patch too: one that only takes something back leaves no trace in the sheet.
+        let known = patch.rules.iter().try_for_each(StyleRule::validate);
+        let checked =
+            known.and_then(|()| self.check_style(&StyleOwner::Live(PERSON.to_owned()), &next));
+        self.live.personal.preview = None;
+        match checked {
+            Ok(()) if edit.commits() => self.commit_edit(&patch, next),
+            Ok(()) => self.live.personal.preview = Some(next),
+            Err(e) if edit.commits() => {
+                self.status(Severity::Warning, format!("Could not restyle: {e}"));
+            }
             // The inspector says what is wrong while it is being typed.
-            StyleEdit::Preview(Some(rule)) => {
-                self.live.personal.preview = checked(self, &rule).ok();
-            }
-            StyleEdit::Set(rule) => {
-                self.live.personal.preview = None;
-                match checked(self, &rule) {
-                    Ok(next) => self.commit_edit(&rule, next),
-                    Err(e) => self.status(Severity::Warning, format!("Could not restyle: {e}")),
-                }
-            }
+            Err(_) => {}
         }
         self.refresh_styles();
     }
 
-    fn commit_edit(&mut self, rule: &StyleRule, next: StyleSheet) {
+    fn commit_edit(&mut self, patch: &StyleSheet, next: StyleSheet) {
         let own = &mut self.live.personal.sheet;
         if values(own) == values(&next) {
             return;
         }
         let before = std::mem::replace(own, next);
         let id = self.live.id();
-        let patch = StyleSheet {
-            rules: vec![rule.clone()],
-            ..StyleSheet::default()
-        };
         self.live.record(Change {
             id,
             session: PERSON.to_owned(),
             client: YOU.to_owned(),
             module: String::new(),
-            note: one_line(&note(&patch).join(", ")),
+            note: one_line(&note(patch).join(", ")),
             generation: 0,
             state: LiveChangeState::Applied,
             yours: true,

@@ -18,7 +18,7 @@ pub(super) fn draw(s: &UiState, t: &Theme, part: Part, state: Option<PartState>)
     let drawn = if part == Part::Caret {
         caret(&theme, style, state)
     } else {
-        boxed(s, &theme, style, part)
+        boxed(s, &theme, style, part, state)
     };
     row()
         .key("inspect-style-sample")
@@ -58,7 +58,13 @@ fn floats(part: Part) -> bool {
     part == Part::Popup || part.parent() == Some(Part::Popup)
 }
 
-fn boxed(s: &UiState, theme: &Theme, style: &PartStyle, part: Part) -> El {
+fn boxed(
+    s: &UiState,
+    theme: &Theme,
+    style: &PartStyle,
+    part: Part,
+    state: Option<PartState>,
+) -> El {
     let colours = colours(s);
     let named = |name: &str| colours.get(name).map(paint);
     let points = |set: Option<u16>, most: f32| set.map(|n| f32::from(n).min(most));
@@ -74,10 +80,12 @@ fn boxed(s: &UiState, theme: &Theme, style: &PartStyle, part: Part) -> El {
     if style.underline == Some(true) {
         face = face.spans(vec![Span::new(0, word.len()).underline(ink)]);
     }
-    let bare = if floats(part) {
-        theme.float
-    } else {
-        Color::TRANSPARENT
+    // About what the window draws where no rule says otherwise.
+    let bare = match state {
+        Some(PartState::Selected) => theme.accent_soft,
+        Some(PartState::Hover | PartState::Pressed) => theme.raised,
+        _ if floats(part) => theme.float,
+        _ => Color::TRANSPARENT,
     };
     let line = style.border.map_or(theme.hairline_strong, paint);
     let width = match (style.border_width, style.border) {

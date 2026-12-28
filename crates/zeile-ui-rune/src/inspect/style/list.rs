@@ -11,7 +11,7 @@ use rune::{Color, Cx, El, ScrollSpec, Tx, col, edit_access, el, row, text, text_
 use zeile_core::{KeyInput, LogicalKey};
 use zeile_protocol::{Part, PartState, StyleRule};
 
-use super::{CARD, Page, Pinned, close_editor, owner_words, small, take_back};
+use super::{CARD, Page, Pinned, close_editor, owner_words, small, take_back, tokens};
 use crate::host::StyleLayer;
 use crate::parts::{PartMark, Spot, part_of_key};
 use crate::state::UiState;
@@ -112,6 +112,7 @@ fn len(s: &UiState) -> usize {
     match s.inspect.style.page.get() {
         Page::Part => 0,
         Page::Parts => rows(&s.inspect.style.search.text).len(),
+        Page::Colours => tokens::rows(s).len(),
     }
 }
 
@@ -156,7 +157,9 @@ pub(super) fn go_to(s: &UiState, i: usize, tx: &mut Tx) {
 
 /// Does what a click on row `i` does.
 fn press(s: &mut UiState, i: usize, tx: &mut Tx) {
-    if let Some(row) = rows(&s.inspect.style.search.text).get(i) {
+    if s.inspect.style.page.get() == Page::Colours {
+        tokens::press(s, i, tx);
+    } else if let Some(row) = rows(&s.inspect.style.search.text).get(i) {
         choose(s, row.part, row.state, tx);
     }
 }
@@ -336,6 +339,8 @@ pub(super) fn note(t: &Theme, key: &'static str, words: String) -> El {
         .key(key)
         .font(small(11.0, 450.0))
         .color(t.muted)
+        // Two lines, so that the list keeps its height from row to row.
+        .min_h(30.0)
         .shrink_by(0.0)
         .wrap()
 }
@@ -375,12 +380,12 @@ pub(super) fn page(s: &UiState, t: &Theme) -> Vec<El> {
     let about = rows.get(pick).map_or_else(
         || "No part has that name or state.".to_owned(),
         |row| {
-            let doc = row.part.doc().to_owned();
-            let states = row.part.states().len();
-            match (row.state, states) {
-                (Some(state), _) => format!("{doc} {}", state.doc()),
-                (None, 0) => doc,
-                (None, _) => format!("{doc} It has states, which the card lists."),
+            let doc = row.part.doc();
+            let states: Vec<&str> = row.part.states().iter().map(|s| s.id()).collect();
+            match row.state {
+                Some(state) => format!("{doc} {}", state.doc()),
+                None if states.is_empty() => doc.to_owned(),
+                None => format!("{doc} States: {}.", states.join(", ")),
             }
         },
     );

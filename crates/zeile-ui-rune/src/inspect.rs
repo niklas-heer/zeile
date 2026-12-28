@@ -237,6 +237,10 @@ pub(crate) fn on_keys(s: &mut UiState, keys: &[KeyInput], tx: &mut Tx) -> Option
                 style::show_parts(s, tx);
                 return Some(true);
             }
+            LogicalKey::Char('c' | 'C') if styling && !k.ctrl && !k.super_key => {
+                style::show_colours(s, tx);
+                return Some(true);
+            }
             _ if k.ctrl || k.super_key => continue,
             _ => {}
         }
@@ -488,6 +492,14 @@ fn banner(s: &UiState, t: &Theme) -> El {
                         |s, tx| {
                             style::show_parts(s, tx);
                         },
+                    )
+                }))
+                .children(styling.then(|| {
+                    page(
+                        "Colours",
+                        "inspect-colours",
+                        "The colours of the theme and of all rules (C)",
+                        style::show_colours,
                     )
                 }))
                 .children(can_style(s).then(|| {
