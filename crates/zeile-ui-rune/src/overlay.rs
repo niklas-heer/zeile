@@ -267,6 +267,8 @@ fn prefix_hints(t: &Theme, window: (f32, f32)) -> Option<El> {
     Some(r)
 }
 
+/// The width of the palette without a preview.
+const BUILT_LIST_W: f32 = 640.0;
 const PREVIEW_W: f32 = 420.0;
 const PREVIEW_GAP: f32 = 10.0;
 
@@ -298,9 +300,14 @@ fn picker(
     let pad = look.pad_x.map_or(10.0, f32::from);
     let border = look.border_width.map_or(1.0, f32::from);
     let edges = 2.0 * (pad.max(border));
-    let card_w = look
-        .width
-        .map_or(if preview.is_some() { 1060.0 } else { 640.0 }, f32::from);
+    let card_w = look.width.map_or(
+        if preview.is_some() {
+            1060.0
+        } else {
+            BUILT_LIST_W
+        },
+        f32::from,
+    );
     let card_w = crate::fit::card_w(card_w, window.0);
     let list_w = (card_w - edges - beside).max(120.0);
     let page_of = window_of(p.rows.len(), p.selected, VISIBLE_ROWS);
@@ -341,6 +348,8 @@ fn picker(
             ),
         ));
     }
+    // Where the card is narrower than built, the label takes the place of the detail.
+    let narrow = window.0 < BUILT_LIST_W + 24.0;
     for i in page_of.filter(|_| doc.is_none()) {
         let r = &p.rows[i];
         let sel = i == p.selected;
@@ -355,10 +364,17 @@ fn picker(
             }),
         };
         let tone = icons::file_tone(t, icon_name);
+        let squeeze = |e: El| {
+            if narrow {
+                e.grow(1.0).shrink_by(1.0).min_w(0.0).truncate()
+            } else {
+                e
+            }
+        };
         let mut line = list_row(t, format!("picker-row-{i}"), sel, i)
             .row_look(t, Part::PaletteRow, sel)
             .child(ink.icon(icons::glyph(icon_name, 14.0, tone), tone))
-            .child(
+            .child(squeeze(
                 ink.label(
                     text(r.label.clone()),
                     TextStyle::new(13.0, if sel { 600.0 } else { 450.0 }),
@@ -367,13 +383,15 @@ fn picker(
                 .spans(match_spans(t, &r.label, &r.matched, sel))
                 .shrink_by(0.0)
                 .nowrap(),
-            )
-            .child(
+            ));
+        if !narrow {
+            line = line.child(
                 ink.detail(t, r.detail.clone(), TextStyle::new(11.5, 400.0), t.dim, sel)
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate_head(),
             );
+        }
         if !r.category.is_empty() {
             line = line.child(category_pill(t, &r.category, crate::popup::row_ink(t, sel)));
         }

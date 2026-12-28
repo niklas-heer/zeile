@@ -5,7 +5,8 @@ use rune::{ElementInfo, Env, Runtime};
 use zeile_core::{KeyInput, Workspace};
 use zeile_protocol::{Action, NodeKind, PopupData, UiDocument, UiNode};
 use zeile_ui_rune::{
-    CompletionOverlay, CompletionRow, EditorHost, LaunchSpec, SimpleHost, UiOverlay, UiState,
+    CompletionOverlay, CompletionRow, EditorHost, LaunchSpec, PickerKind, PickerOverlay, PickerRow,
+    SimpleHost, UiOverlay, UiState,
 };
 
 type Size = (f32, f32);
@@ -72,6 +73,29 @@ fn assert_seen(e: &ElementInfo, size: Size) {
         "{what:?} {:?} leaves {size:?}",
         e.rect
     );
+}
+
+/// No two of `parts` lie over each other.
+#[track_caller]
+fn assert_apart(parts: &[ElementInfo], size: Size) {
+    for (i, a) in parts.iter().enumerate() {
+        for b in &parts[i + 1..] {
+            let ([ax, ay, aw, ah], [bx, by, bw, bh]) = (a.rect, b.rect);
+            let over = ax + 0.6 < bx + bw
+                && bx + 0.6 < ax + aw
+                && ay + 0.6 < by + bh
+                && by + 0.6 < ay + ah;
+            let name = |e: &ElementInfo| e.key.clone().or_else(|| e.text.clone());
+            assert!(
+                !over,
+                "{:?} {:?} lies over {:?} {:?} at {size:?}",
+                name(a),
+                a.rect,
+                name(b),
+                b.rect
+            );
+        }
+    }
 }
 
 /// The completion list as `examples/calm_popups` draws it: a row each and a last line.
@@ -157,6 +181,82 @@ fn a_plugins_completion_list_takes_the_height_the_window_has() {
             let all = rt.elements();
             assert_seen(&el(&all, "overlay-completion"), size);
             assert_seen(&text(&all, "item_15"), size);
+        }
+    }
+}
+
+fn picker(kind: PickerKind) -> UiOverlay {
+    let row = |label: &str, detail: &str, category: &str, hint: &str| PickerRow {
+        label: label.into(),
+        detail: detail.into(),
+        category: category.into(),
+        hint: hint.into(),
+        ..PickerRow::default()
+    };
+    UiOverlay::Picker(PickerOverlay {
+        kind,
+        title: "Commands".into(),
+        query: "a query that is longer than its field can be".into(),
+        rows: vec![
+            row(
+                "Toggle live follow of agent edits",
+                "follow_agent_edits",
+                "Agent",
+                "space F",
+            ),
+            row(
+                "Open the pull and merge requests of this project",
+                "",
+                "Git",
+                "space R",
+            ),
+            row(
+                "crates/zeile-ui-rune/src/a_file_with_a_rather_long_name.rs",
+                "crates/zeile-ui-rune/src",
+                "",
+                "",
+            ),
+        ],
+        selected: 0,
+        status: "1 open · 3 files · 4 commands".into(),
+        preview: None,
+    })
+}
+
+#[test]
+fn the_palette_and_the_file_picker_fit_the_narrowest_window() {
+    let mut rt = runtime(host(), SMALLEST);
+    for kind in [PickerKind::Commands, PickerKind::Files] {
+        let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+        host.set_overlay(Some(picker(kind)));
+        rt.invalidate();
+        for size in [SMALLEST, (420.0, 700.0), (720.0, 700.0)] {
+            resize(&mut rt, size);
+            let all = rt.elements();
+            assert_seen(&el(&all, "picker-card"), size);
+            assert_seen(&text(&all, "1 open · 3 files · 4 commands"), size);
+            for i in 0..3 {
+                let row = el(&all, &format!("picker-row-{i}"));
+                assert_seen(&row, size);
+                let at = all.iter().position(|e| e.key == row.key).unwrap();
+                let inside = |i: usize| {
+                    std::iter::successors(all[i].parent, |&p| all[p].parent).any(|p| p == at)
+                };
+                let texts: Vec<_> = (0..all.len())
+                    .filter(|&i| all[i].text.is_some() && inside(i))
+                    .map(|i| all[i].clone())
+                    .collect();
+                for t in &texts {
+                    assert!(
+                        t.rect[0] + t.rect[2] <= row.rect[0] + row.rect[2] + 0.6,
+                        "{:?} {:?} leaves its row {:?} at {size:?}",
+                        t.text,
+                        t.rect,
+                        row.rect
+                    );
+                }
+                assert_apart(&texts, size);
+            }
         }
     }
 }
