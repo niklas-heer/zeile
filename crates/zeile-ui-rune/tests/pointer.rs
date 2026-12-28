@@ -111,6 +111,9 @@ fn editors_with_a_bar_caret_select_up_to_the_nearest_gap() {
     press(&mut rt, (x - w * 0.4, y));
     drag_to(&mut rt, (x + w * 4.4, y));
     assert_eq!(selected(&rt), "alpha");
+    // The caret stands behind the word, and the status bar names that column.
+    let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == "Ln 1:10"), "{texts:?}");
 }
 
 #[test]
@@ -249,11 +252,18 @@ fn a_click_ends_the_selection_where_keys_are_commands() {
 
 #[test]
 fn a_drag_from_insert_mode_takes_the_characters_it_covers() {
-    let mut rt = runtime(KeymapPreset::Helix, TEXT, false);
-    type_text(&mut rt, "i");
-    assert_eq!(ws(&rt).mode(), Mode::Insert);
-    let (w, (x, y)) = (column(&rt), cell(&rt, 1, 4));
-    press(&mut rt, (x - w * 0.4, y));
-    drag_to(&mut rt, (x + w * 3.4, y));
-    assert_eq!(selected(&rt), "beta");
+    for preset in [KeymapPreset::Helix, KeymapPreset::Neovim] {
+        for (from, to) in [(4, 7), (7, 4)] {
+            for half in [-0.4, 0.4] {
+                let mut rt = runtime(preset, TEXT, false);
+                type_text(&mut rt, "i");
+                assert_eq!(ws(&rt).mode(), Mode::Insert);
+                let w = column(&rt);
+                let ((x, y), (end, _)) = (cell(&rt, 1, from), cell(&rt, 1, to));
+                press(&mut rt, (x + w * half, y));
+                drag_to(&mut rt, (end, y));
+                assert_eq!(selected(&rt), "beta", "{preset:?} {from} {half}");
+            }
+        }
+    }
 }

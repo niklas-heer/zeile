@@ -22,6 +22,7 @@ const EDGE_SPEED: f32 = 900.0;
 
 pub(crate) struct TextDrag {
     clicks: u32,
+    extend: bool,
     moved: bool,
     pane: PaneId,
     at: Spot,
@@ -51,14 +52,15 @@ pub(crate) fn drag(s: &mut UiState, pane: PaneId, d: &mut Drag, tx: &mut Tx) {
     let at = Spot::of(d);
     match d.phase {
         Phase::Down => {
+            let extend = d.press_mods().shift;
             s.text_drag = Some(TextDrag {
                 clicks: d.clicks,
+                extend,
                 moved: false,
                 pane,
                 at,
                 scrolled: None,
             });
-            let extend = d.press_mods().shift;
             let clicks = d.clicks;
             locate(s, pane, at, extend, tx, move |s, offset| {
                 let word = !generated(s, pane);
@@ -74,9 +76,18 @@ pub(crate) fn drag(s: &mut UiState, pane: PaneId, d: &mut Drag, tx: &mut Tx) {
             let Some(held) = &mut s.text_drag else {
                 return;
             };
-            held.at = at;
-            held.moved |= d.dx.hypot(d.dy) >= DRAG_START;
+            let pressed = std::mem::replace(&mut held.at, at);
+            let starts = !held.moved && d.dx.hypot(d.dy) >= DRAG_START;
+            held.moved |= starts;
             if held.moved {
+                let plain = held.clicks == 1 && !held.extend;
+                if starts && plain && s.host.workspace().mode() == Mode::Insert {
+                    // The click went to the nearest gap. A selection starts at the character
+                    // under the pointer.
+                    locate(s, pane, pressed, true, tx, move |s, offset| {
+                        s.host.command(UiCommand::Click { pane, offset });
+                    });
+                }
                 extend_to(s, pane, at, tx);
                 tx.wake_after(Duration::ZERO);
             }
