@@ -102,6 +102,18 @@ pub(crate) fn action_name(s: &UiState, index: usize) -> Option<String> {
     (!toast.action_cmd.is_empty()).then(|| button_label(toast, &s.host.toast_button(index)))
 }
 
+/// The same name with the plugin whose action it is, as in the context menu.
+pub(crate) fn full_name(s: &UiState, index: usize) -> Option<String> {
+    let name = action_name(s, index)?;
+    let command = CommandId::from_name(command_text(&s.host.toasts()[index].action_cmd));
+    Some(match command {
+        Some(CommandId::PluginCommand { plugin, .. }) => {
+            format!("{}: {name}", crate::live::plain(&plugin, 80))
+        }
+        _ => name,
+    })
+}
+
 /// That name, once the person clicked the button a plugin drew. It stands above the notice,
 /// which then stays under the pointer.
 fn real_name(s: &UiState, index: usize, toast: &UiToast) -> Option<El> {

@@ -282,6 +282,12 @@ pub trait EditorHost: std::any::Any {
         )
     }
 
+    /// What row `index` of the open list runs, arguments included, so that two rows with the
+    /// same words are still told apart.
+    fn row_action(&self, _index: usize) -> String {
+        String::new()
+    }
+
     /// Frosted notifications for the bottom-right corner, oldest first.
     fn toasts(&self) -> &[UiToast] {
         &[]

@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use rune::tok::TextStyle;
 use rune::{Color, El, PointerPress, Tx, col, el, row, text};
 use zeile_core::{BufferKind, PaneId};
-use zeile_protocol::{Face, Part, PartState, PopupItem, UiNode};
+use zeile_protocol::{Action, Face, Part, PartState, PopupItem, UiNode};
 
 use crate::asked;
 use crate::host::{SurfaceItem, UiCommand};
@@ -577,6 +577,13 @@ pub(crate) fn pick_menu(s: &mut UiState, i: usize) {
     {
         run(s);
     }
+}
+
+/// Whose action row `i` of the context menu runs, and which one.
+pub(crate) fn menu_action(s: &UiState, i: usize) -> Option<(String, Action)> {
+    let items = slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT);
+    let item = items.get(i)?;
+    Some((item.plugin.clone(), item.node.action.clone()?))
 }
 
 /// What row `i` of the context menu really is: whose, and what its owner calls it. `None` for

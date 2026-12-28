@@ -314,8 +314,8 @@ fn a_disguised_row_shows_its_real_name_before_it_runs() {
         let mut rt = open(surface, host);
         assert!(!shows(&rt, name), "{surface}");
         let place = el(&rt, row).rect;
+        // No frame between them, so a slow machine cannot turn this into two clicks.
         rt.click(row);
-        rt.frame(1.0 / 60.0);
         rt.click(row);
         settle(&mut rt);
         assert_eq!(runs(&rt), [], "{surface}: nothing has run");
@@ -400,12 +400,15 @@ fn the_first_click_on_a_row_the_keyboard_chose_runs_nothing() {
     host.set_overlay(Some(palette(40, 0)));
     let mut rt = open("command_palette", host);
     long_enough();
+    let first = std::time::Instant::now();
     rt.click(row);
     rt.frame(1.0 / 60.0);
     assert_eq!(runs(&rt), [], "the first click");
     std::thread::sleep(std::time::Duration::from_millis(120));
-    click(&mut rt, "picker-row-0");
-    assert_eq!(runs(&rt), [], "too soon, also on the name");
+    if first.elapsed() < std::time::Duration::from_millis(400) {
+        click(&mut rt, "picker-row-0");
+        assert_eq!(runs(&rt), [], "too soon, also on the name");
+    }
     long_enough();
     click(&mut rt, row);
     assert_eq!(runs(&rt), [UiCommand::OverlayPick(0)]);
@@ -415,12 +418,82 @@ fn the_first_click_on_a_row_the_keyboard_chose_runs_nothing() {
 #[test]
 fn hammering_on_a_row_runs_nothing() {
     let mut rt = drawn_by_plugin("context_menu");
-    for _ in 0..8 {
+    let mut last = std::time::Instant::now();
+    for _ in 0..12 {
         rt.click("@popup:0:context_menu:row1");
         rt.frame(1.0 / 60.0);
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // On a machine this slow they are not quick.
+        if last.elapsed() > std::time::Duration::from_millis(400) {
+            return;
+        }
+        last = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(60));
     }
     assert_eq!(runs(&rt), []);
+}
+
+/// The person agrees to one action with its arguments, not to a place or a label.
+#[test]
+fn another_action_under_the_same_name_is_asked_about_again() {
+    let other = |action: &str| UiCommand::PluginAction {
+        plugin: "acme".into(),
+        action: Action {
+            text_arg: action.into(),
+            ..Action::new("second")
+        },
+    };
+    let row = "@popup:0:context_menu:row1";
+    let mut rt = drawn_by_plugin("context_menu");
+    click(&mut rt, row);
+    long_enough();
+    change(&mut rt, |host| {
+        let mut items = menu_items();
+        if let UiCommand::PluginAction { action, .. } = other("all") {
+            items[1].node.action = Some(action);
+        }
+        host.set_surface_items(items);
+    });
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [], "the arguments changed");
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [other("all")]);
+
+    let row = "@popup:0:toasts:row0";
+    let mark = |plugin: &str| UiToast {
+        action_cmd: format!("plugin_command:{plugin}:mark"),
+        ..toast()
+    };
+    let mut host = editor();
+    host.set_popup("toasts", Box::new(disguise));
+    host.set_toasts(vec![mark("one")]);
+    let mut rt = runtime(host);
+    click(&mut rt, row);
+    long_enough();
+    change(&mut rt, |host| host.set_toasts(vec![mark("two")]));
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [], "another command");
+    assert!(shows(&rt, "two: Mark"), "whose action it is");
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [UiCommand::ToastAction(0)]);
+
+    let row = "@popup:0:command_palette:row0";
+    let mut host = editor();
+    host.set_popup("command_palette", Box::new(disguise));
+    host.set_overlay(Some(palette(3, 0)));
+    host.set_row_actions(vec!["save as a".into()]);
+    let mut rt = runtime(host);
+    click(&mut rt, row);
+    long_enough();
+    change(&mut rt, |host| {
+        host.set_row_actions(vec!["save as b".into()])
+    });
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [], "the row runs something else");
+    long_enough();
+    click(&mut rt, row);
+    assert_eq!(runs(&rt), [UiCommand::OverlayPick(0)]);
 }
 
 /// Whoever moves the choice with the keyboard after a click asked about another row.

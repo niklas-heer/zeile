@@ -8,6 +8,9 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use zeile_core::BufferId;
+use zeile_protocol::Action;
+
 use crate::host::{UiCommand, UiOverlay};
 use crate::state::UiState;
 
@@ -19,13 +22,28 @@ pub(crate) const PALETTE: &str = "command_palette";
 pub(crate) const MENU: &str = "context_menu";
 pub(crate) const NOTICES: &str = "toasts";
 
-/// What a click on a row would do.
+/// What a click on a row would do, with everything it depends on. Two rows with the same words
+/// are still two deeds.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Deed {
     pub surface: &'static str,
-    row: u64,
+    act: Act,
     /// What Zeile calls it.
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Act {
+    /// A row of the palette. Many commands work on the text in `front`.
+    Row { runs: String, front: BufferId },
+    /// An entry of the context menu.
+    Entry {
+        plugin: String,
+        action: Action,
+        front: BufferId,
+    },
+    /// The button of the notice `id`. The notice knows which text it is about.
+    Notice { id: u64, runs: String },
 }
 
 /// The deed the person clicked on once.
@@ -40,18 +58,33 @@ pub(crate) struct Asked {
 
 /// What a click on row `index` of `surface` would do now, or `None` when that is nothing.
 pub(crate) fn deed(s: &UiState, surface: &'static str, index: usize) -> Option<Deed> {
-    let (row, name) = match surface {
-        PALETTE => match s.host.overlay()? {
-            UiOverlay::Picker(p) => (index as u64, p.rows.get(index)?.label.clone()),
-            _ => return None,
-        },
-        MENU => (index as u64, crate::surface::menu_name(s, index)?),
+    let front = s.host.workspace().active_buffer_id();
+    let (act, name) = match surface {
+        PALETTE => {
+            let Some(UiOverlay::Picker(p)) = s.host.overlay() else {
+                return None;
+            };
+            let name = p.rows.get(index)?.label.clone();
+            let runs = s.host.row_action(index);
+            (Act::Row { runs, front }, name)
+        }
+        MENU => {
+            let (plugin, action) = crate::surface::menu_action(s, index)?;
+            let act = Act::Entry {
+                plugin,
+                action,
+                front,
+            };
+            (act, crate::surface::menu_name(s, index)?)
+        }
         _ => {
+            let runs = s.host.toasts().get(index)?.action_cmd.clone();
             let id = s.host.toast_button(index).id;
-            (id, crate::toast::action_name(s, index)?)
+            let name = crate::toast::full_name(s, index)?;
+            (Act::Notice { id, runs }, name)
         }
     };
-    Some(Deed { surface, row, name })
+    Some(Deed { surface, act, name })
 }
 
 /// A click on row `index` of `surface`, or on its name.
@@ -77,10 +110,10 @@ pub(crate) fn click(s: &mut UiState, surface: &'static str, index: usize) {
 }
 
 fn run(s: &mut UiState, deed: &Deed, index: usize) {
-    match deed.surface {
-        PALETTE => s.host.command(UiCommand::OverlayPick(index)),
-        MENU => crate::surface::pick_menu(s, index),
-        _ => s.host.command(UiCommand::ToastAction(deed.row)),
+    match deed.act {
+        Act::Row { .. } => s.host.command(UiCommand::OverlayPick(index)),
+        Act::Entry { .. } => crate::surface::pick_menu(s, index),
+        Act::Notice { id, .. } => s.host.command(UiCommand::ToastAction(id)),
     }
 }
 

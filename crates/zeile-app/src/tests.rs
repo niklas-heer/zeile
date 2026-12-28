@@ -5284,6 +5284,10 @@ mod wave6c {
             .iter()
             .position(|r| r.detail == "relative_numbers")
             .expect("the setting row");
+        // The window tells rows with the same words apart by what they run.
+        let runs = c.row_action(at);
+        assert!(runs.contains("relative_numbers"), "{runs}");
+        assert_ne!(runs, c.row_action(at + 1));
         c.command(UiCommand::OverlayPick(at));
         assert!(c.view_prefs().relative_numbers);
         assert!(config_on_disk(&config).relative_numbers);
