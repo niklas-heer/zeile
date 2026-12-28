@@ -698,6 +698,7 @@ fn render_widget<S: 'static>(
         NodeKind::Button => {
             let look = control_look(t, Part::Button, n.active);
             let mut btn = row()
+                .key(key.clone())
                 .w_full()
                 .min_w(0.0)
                 .px(if surface.is_canvas() { 11.0 } else { 7.0 })

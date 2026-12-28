@@ -204,6 +204,7 @@ fn tab(
     } else {
         el().size(close_sz, close_sz)
     };
+    let swells = look.swells();
     let mut e = row()
         .key(format!("tab-{}-{}", pane_id.0, buffer.0))
         .part_tag(Part::Tab, tab.active.then_some(PartState::Selected))
@@ -218,7 +219,11 @@ fn tab(
         .border_sides([0.0, 1.0, 0.0, 0.0], t.hairline)
         .wear(&look)
         .label(tab.title.clone())
-        .on_hover_change(move |s: &mut UiState, on: bool, _tx: &mut Tx| {
+        .on_hover_change(move |s: &mut UiState, on: bool, tx: &mut Tx| {
+            if swells {
+                let key = format!("tab-{}-{}", pane_id.0, buffer.0);
+                crate::swell::changed(s, &key, on, tx);
+            }
             if on {
                 s.hover_tab = Some((pane_id, buffer));
             } else if s.hover_tab == Some((pane_id, buffer)) {

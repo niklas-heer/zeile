@@ -51,12 +51,18 @@ impl Popup for El {
         {
             return self;
         }
+        // The chosen row looks the same under the pointer.
+        let (this, rest) = if selected {
+            (self, *rest)
+        } else {
+            crate::swell::swollen(self, rest, hover)
+        };
         // A height is the least a row takes: larger text and borders make it grow.
         let free = PartStyle {
             height: None,
-            ..*rest
+            ..rest
         };
-        let mut row = self.dress(&free);
+        let mut row = this.dress(&free);
         if let Some(height) = rest.height {
             row = row.min_h(f32::from(height));
         }
@@ -64,7 +70,6 @@ impl Popup for El {
             row = row.border_layout();
         }
         if selected {
-            // The chosen row looks the same under the pointer.
             if let Some(bg) = rest.bg {
                 row = row.hover_fill(paint(bg));
             }
@@ -75,7 +80,7 @@ impl Popup for El {
             row = row.press_fill(paint(bg));
         }
         if let Some(border) = changed(base.border, pressed.border) {
-            row = room_for_border(row, rest, pressed).press_border(paint(border));
+            row = room_for_border(row, &rest, pressed).press_border(paint(border));
         }
         if let Some(fg) = changed(base.fg, pressed.fg) {
             row = row.press_color(paint(fg));

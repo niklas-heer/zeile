@@ -1340,6 +1340,7 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             .center_y()
             .child(
                 row()
+                    .key(format!("setting-field-{}", d.id))
                     .grow(1.0)
                     .min_w(0.0)
                     .tall(30.0, &look)

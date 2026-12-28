@@ -303,7 +303,7 @@ fn over(under: &PartStyle, rest: &PartStyle, top: &PartStyle) -> PartStyle {
 /// The finished style of one control: how it looks now, under the pointer and pressed.
 ///
 /// Rune paints hover and press without a new layout, so those two change colours, the border
-/// colour and the radius.
+/// colour and the radius. The sizes of a hover rule go through [`crate::swell`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Look {
     touched: bool,
@@ -356,9 +356,14 @@ impl Look {
 
     /// For a button that only holds an icon: it stays square and its icon centred.
     pub(crate) const fn square(mut self) -> Self {
-        self.now.width = self.now.height;
-        self.now.pad_x = None;
+        (self.now.width, self.now.pad_x) = (self.now.height, None);
+        (self.hover.width, self.hover.pad_x) = (self.hover.height, None);
         self
+    }
+
+    /// Whether this control grows under the pointer.
+    pub(crate) fn swells(&self) -> bool {
+        self.touched && crate::swell::larger(&self.now, &self.hover).is_some()
     }
 
     /// Whether no rule changes this control.
@@ -368,12 +373,16 @@ impl Look {
 
     /// The least height of a bar that holds this control with a little air around it, or 0
     /// when no rule can make it taller than built.
+    /// It counts the size under the pointer, so the bar stays as it is when the pointer comes.
     pub(crate) fn room(&self) -> f32 {
         const AIR: f32 = 4.0;
-        let border = 2.0 * self.now.border_width.map_or(0.0, f32::from);
-        let text = self.fit(0.0);
+        const TEXT: f32 = 16.0;
+        let grown = crate::swell::larger(&self.now, &self.hover);
+        let text = self.fit(if grown.is_some() { TEXT } else { 0.0 });
+        let largest = grown.unwrap_or(self.now);
+        let border = 2.0 * largest.border_width.map_or(0.0, f32::from);
         let tall = if text > 0.0 { text + border } else { 0.0 };
-        let tall = tall.max(self.now.height.map_or(0.0, f32::from));
+        let tall = tall.max(largest.height.map_or(0.0, f32::from));
         if tall > 0.0 { tall + AIR } else { 0.0 }
     }
 
@@ -390,6 +399,8 @@ impl Look {
     pub(crate) const fn frame(mut self) -> Self {
         (self.now.width, self.now.gap) = (None, None);
         (self.now.pad_x, self.now.pad_y) = (None, None);
+        (self.hover.width, self.hover.gap) = (None, None);
+        (self.hover.pad_x, self.hover.pad_y) = (None, None);
         self
     }
 
@@ -461,15 +472,14 @@ impl Wear for El {
         if !look.touched {
             return self;
         }
-        let Look {
-            now, hover, press, ..
-        } = look;
+        let Look { hover, press, .. } = look;
+        let (this, now) = crate::swell::swollen(self, &look.now, hover);
         // A height is the least a control takes: what it holds is never cut off.
         let free = PartStyle {
             height: None,
-            ..*now
+            ..now
         };
-        let mut e = self.dress(&free);
+        let mut e = this.dress(&free);
         if let Some(height) = now.height {
             e = e.h_fit().min_h(f32::from(height));
         }

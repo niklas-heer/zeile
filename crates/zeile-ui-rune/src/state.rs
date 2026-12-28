@@ -163,6 +163,8 @@ pub struct UiState {
     graph_layouts: RefCell<HashMap<String, (u64, Rc<GraphPositions>)>>,
     /// Seconds of the last poll; drives the terminal caret and the agent HUD pulse.
     pub(crate) now: Cell<f64>,
+    /// The controls under the pointer that a style rule makes larger there.
+    pub(crate) swell: RefCell<crate::swell::Swell>,
     /// The tab under the pointer (its close button shows).
     pub(crate) hover_tab: Option<(PaneId, BufferId)>,
     /// Pan and zoom of each graph canvas, by slot.
@@ -246,6 +248,7 @@ impl UiState {
             pane_bodies: RefCell::new(HashMap::new()),
             graph_layouts: RefCell::new(HashMap::new()),
             now: Cell::new(0.0),
+            swell: RefCell::default(),
             hover_tab: None,
             graph_views: HashMap::new(),
             graph_hover: None,

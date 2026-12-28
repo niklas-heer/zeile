@@ -1898,6 +1898,7 @@ pub(crate) fn whichkey_sheet(s: &UiState, t: &Theme, window: (f32, f32)) -> El {
         let ink = Ink::row(t, Part::WhichKey, Part::WhichKeyRow, false, 12.0);
         grid = grid.child(
             row()
+                .key(format!("whichkey-row-{key}"))
                 .gap(8.0)
                 .center_y()
                 .row_look(t, Part::WhichKeyRow, false)

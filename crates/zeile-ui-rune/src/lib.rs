@@ -38,6 +38,7 @@ mod state;
 mod status;
 mod style;
 mod surface;
+mod swell;
 mod terminal;
 mod theme;
 mod toast;

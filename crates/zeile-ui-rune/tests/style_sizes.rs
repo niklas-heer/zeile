@@ -458,31 +458,36 @@ fn a_question_of_the_agent_is_never_restyled() {
     assert_eq!(look(&plain), look(&styled));
 }
 
-#[test]
-fn buttons_of_a_panel_use_more_lines_before_a_label_is_cut() {
+/// A panel with a row of buttons.
+fn buttons(labels: &[(&str, &str)]) -> SimpleHost {
     let node = |id: &str, kind, label: &str| UiNode {
         text: label.into(),
         ..UiNode::new(id, kind)
     };
-    let button =
-        |id: &str, label: &str| node(id, NodeKind::Button, label).with_action(Action::new(id));
     let mut line = node("row", NodeKind::Row, "");
-    line.children = vec![1, 2, 3];
+    line.children = (1..=labels.len()).collect();
+    let mut nodes = vec![line];
+    nodes.extend(
+        labels
+            .iter()
+            .map(|(id, label)| node(id, NodeKind::Button, label).with_action(Action::new(*id))),
+    );
     let mut host = host();
     host.set_sidebar(vec![SidebarPanel {
         plugin: "notes".into(),
         document: UiDocument {
-            nodes: vec![
-                line,
-                button("a", "Everything"),
-                button("b", "Headings"),
-                button("c", "Open tasks"),
-            ],
+            nodes,
             roots: vec![0],
             ..UiDocument::default()
         },
         ..SidebarPanel::default()
     }]);
+    host
+}
+
+#[test]
+fn buttons_of_a_panel_use_more_lines_before_a_label_is_cut() {
+    let host = buttons(&[("a", "Everything"), ("b", "Headings"), ("c", "Open tasks")]);
     let rt = runtime(host, large(), WINDOW);
     for label in ["Everything", "Headings", "Open tasks"] {
         let all = rt.elements();
@@ -496,4 +501,153 @@ fn buttons_of_a_panel_use_more_lines_before_a_label_is_cut() {
             e.rect
         );
     }
+}
+
+/// The element around the button text `label`.
+fn button(rt: &Runtime<UiState>, label: &str) -> [f32; 4] {
+    let all = rt.elements();
+    let i = all
+        .iter()
+        .position(|e| e.text.as_deref() == Some(label))
+        .expect("the label");
+    all[all[i].parent.expect("a box around it")].rect
+}
+
+fn middle([x, y, w, h]: [f32; 4]) -> (f32, f32) {
+    (x + w / 2.0, y + h / 2.0)
+}
+
+fn point(rt: &mut Runtime<UiState>, (x, y): (f32, f32)) {
+    rt.pointer_move(x, y);
+    frames(rt, 40);
+}
+
+#[test]
+fn a_button_grows_under_the_pointer_and_goes_back() {
+    let rules = vec![rule("button:hover", |r| {
+        (r.height, r.border_width, r.border) = (60, 5, "#06e5a8".to_owned());
+    })];
+    let mut rt = runtime(
+        buttons(&[("a", "Everything"), ("b", "Headings")]),
+        rules,
+        WINDOW,
+    );
+    let rest = button(&rt, "Everything");
+    point(&mut rt, middle(rest));
+    assert_eq!(button(&rt, "Everything")[3], 60.0);
+    // On its last points it still has the pointer, and the other one is as before.
+    point(&mut rt, (rest[0] + 4.0, rest[1] + 55.0));
+    assert_eq!(button(&rt, "Everything")[3], 60.0);
+    // A press lands on the same button, at the same size.
+    let (x, y) = middle(button(&rt, "Everything"));
+    rt.pointer_down(x, y);
+    frames(&mut rt, 10);
+    // It only gives way a little.
+    assert!(button(&rt, "Everything")[3] > 57.0);
+    rt.pointer_up(x, y);
+    frames(&mut rt, 10);
+    point(&mut rt, (900.0, 500.0));
+    assert_eq!(button(&rt, "Everything"), rest);
+}
+
+#[test]
+fn a_hover_rule_never_makes_a_part_smaller() {
+    let rules = vec![
+        rule("button", |r| (r.height, r.pad_x) = (44, 20)),
+        rule("button:hover", |r| (r.height, r.pad_x) = (12, 1)),
+    ];
+    let mut rt = runtime(buttons(&[("a", "Everything")]), rules, WINDOW);
+    let rest = button(&rt, "Everything");
+    point(&mut rt, middle(rest));
+    assert_eq!(button(&rt, "Everything"), rest);
+}
+
+#[test]
+fn a_button_that_grows_away_from_the_pointer_settles() {
+    // The second button only fits beside the first one while neither grows.
+    let rules = vec![rule("button:hover", |r| r.pad_x = 60)];
+    let labels = [("a", "One more"), ("b", "Headings"), ("c", "Open tasks")];
+    let mut host = buttons(&labels);
+    host.set_overlay(None);
+    let mut rt = runtime(host, rules, WINDOW);
+    for (_, label) in labels {
+        let [x, y, w, h] = button(&rt, label);
+        for at in [x + 2.0, x + w / 2.0, x + w - 2.0] {
+            rt.pointer_move(at, y + h / 2.0);
+            frames(&mut rt, 50);
+            let mut seen = Vec::new();
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+                let now = labels.map(|(_, label)| button(&rt, label));
+                if seen.last() != Some(&now) {
+                    seen.push(now);
+                }
+            }
+            assert_eq!(seen.len(), 1, "{label} at {at} keeps moving: {seen:?}");
+            point(&mut rt, (900.0, 500.0));
+        }
+    }
+}
+
+#[test]
+fn the_bars_keep_room_for_what_grows_in_them() {
+    let rules = vec![
+        rule("status.item:hover", |r| {
+            (r.border_width, r.border) = (8, "#06e5a8".to_owned());
+        }),
+        rule("status.item", |r| r.border_width = 1),
+        rule("tabs.tab:hover", |r| r.height = 50),
+    ];
+    let mut rt = runtime(host(), rules, WINDOW);
+    let tab = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref().is_some_and(|k| k.starts_with("tab-")))
+        .expect("a tab");
+    let key = tab.key.clone().unwrap();
+    let body = |rt: &Runtime<UiState>| {
+        let all = rt.elements();
+        let e = all.iter().find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("pane-scroll-"))
+        });
+        e.expect("the text").rect
+    };
+    let before = body(&rt);
+    point(&mut rt, middle(tab.rect));
+    assert!(element(&rt, &key).rect[3] >= 50.0);
+    assert_eq!(body(&rt), before);
+    assert!(element(&rt, "status-bar").rect[3] >= 32.0);
+}
+
+#[test]
+fn a_row_of_the_palette_grows_under_the_pointer_and_the_chosen_one_does_not() {
+    let rows = (0..4)
+        .map(|i| PickerRow {
+            label: format!("Command {i}"),
+            ..PickerRow::default()
+        })
+        .collect();
+    let mut host = host();
+    host.set_overlay(Some(UiOverlay::Picker(PickerOverlay {
+        kind: PickerKind::Commands,
+        title: "Commands".into(),
+        query: String::new(),
+        rows,
+        selected: 0,
+        status: String::new(),
+        preview: None,
+    })));
+    let rules = vec![rule("palette.row:hover", |r| r.height = 52)];
+    let mut rt = runtime(host, rules, WINDOW);
+    let (chosen, other) = (
+        element(&rt, "picker-row-0").rect,
+        element(&rt, "picker-row-2").rect,
+    );
+    point(&mut rt, middle(other));
+    assert_eq!(element(&rt, "picker-row-2").rect[3], 52.0);
+    point(&mut rt, middle(chosen));
+    assert_eq!(element(&rt, "picker-row-0").rect, chosen);
+    assert_eq!(element(&rt, "picker-row-2").rect, other);
 }
