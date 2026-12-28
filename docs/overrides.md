@@ -124,7 +124,7 @@ The function is `pure`: it gets the visible rows and nothing else about your edi
 
 A row you draw may say anything, so the first click on it runs nothing, even if the keyboard had already selected it. This holds for the palette, the context menu and the button of a notice. Zeile then shows what the row really does, on top of everything else and inside the window. On a notice it also names the plugin whose action runs.
 
-Click the same row again after half a second to run it. The two clicks must be about the same action. If the action behind the row changed, or if the real name was covered or gone in between, the click counts as a first one again. A click on the name itself runs nothing.
+Click the same row again after half a second to run it. The two clicks must be about the same action. If the action behind the row changed, or if the real name was covered or gone in between, the click counts as a first one again. A click on the name counts like one on the row.
 
 `Enter` in the palette runs the selected command at once, because Zeile shows its real name there. A row of the completion list needs only one click, because it only inserts text.
 

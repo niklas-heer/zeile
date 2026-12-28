@@ -108,7 +108,7 @@ pub(crate) fn full_name(s: &UiState, index: usize) -> Option<String> {
     let command = CommandId::from_name(command_text(&s.host.toasts()[index].action_cmd));
     Some(match command {
         Some(CommandId::PluginCommand { plugin, .. }) => {
-            format!("{}: {name}", crate::live::plain(&plugin, 80))
+            format!("{}: {name}", crate::live::plain(&plugin, usize::MAX))
         }
         _ => name,
     })

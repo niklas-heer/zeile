@@ -332,6 +332,43 @@ fn a_disguised_row_shows_its_real_name_before_it_runs() {
     }
 }
 
+/// The end of a name may be what matters, so no part of it is left out. One that has no room
+/// in the window cannot be agreed to.
+#[test]
+fn a_long_name_is_shown_to_its_end_or_runs_nothing() {
+    for (words, fits) in [(20, true), (4000, false)] {
+        let label = format!("{}and delete it", "tidy up ".repeat(words));
+        let mut items = menu_items();
+        items[1].node.text = label.clone();
+        let mut host = editor();
+        host.set_popup("context_menu", Box::new(disguise));
+        host.set_surface_items(items);
+        let mut rt = runtime(host);
+        rt.key(KeyEvent {
+            key: Key::Function(10),
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        settle(&mut rt);
+        for _ in 0..3 {
+            assert_eq!(runs(&rt), [], "{words}");
+            rt.click("@popup:0:context_menu:row1");
+            settle(&mut rt);
+            assert!(shows(&rt, "and delete it"), "{words}");
+            long_enough();
+            settle(&mut rt);
+            if fits {
+                break;
+            }
+        }
+        rt.click("@popup:0:context_menu:row1");
+        settle(&mut rt);
+        assert_eq!(runs(&rt).len(), usize::from(fits), "{words}");
+    }
+}
+
 /// The name belongs to one row. A click on another one starts again.
 #[test]
 fn another_disguised_row_shows_its_own_name_first() {

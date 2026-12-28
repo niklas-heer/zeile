@@ -591,7 +591,8 @@ pub(crate) fn menu_action(s: &UiState, i: usize) -> Option<(String, Action)> {
 pub(crate) fn menu_name(s: &UiState, i: usize) -> Option<String> {
     let items = slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT);
     let item = items.get(i).filter(|item| item.node.action.is_some())?;
-    let plain = |text: &str| crate::live::plain(text, 80);
+    // Its end may be what matters. A name too long for the window cannot be agreed to.
+    let plain = |text: &str| crate::live::plain(text, usize::MAX);
     Some(format!(
         "{}: {}",
         plain(&item.plugin),
