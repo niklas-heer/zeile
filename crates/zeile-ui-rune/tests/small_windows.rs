@@ -223,6 +223,37 @@ fn picker(kind: PickerKind) -> UiOverlay {
     })
 }
 
+/// Symbols can have the same name, and then the line tells them apart.
+#[test]
+fn a_symbol_keeps_its_line_in_a_narrow_window() {
+    let row = |line: u32| PickerRow {
+        label: "a_function_with_a_name_that_is_longer_than_a_narrow_window_is_wide".into(),
+        detail: format!("line {line} · crates/zeile-ui-rune/src/overlay.rs"),
+        ..PickerRow::default()
+    };
+    let mut host = host();
+    host.set_overlay(Some(UiOverlay::Picker(PickerOverlay {
+        kind: PickerKind::Choices,
+        title: "Symbols".into(),
+        query: String::new(),
+        rows: vec![row(12), row(3456)],
+        selected: 0,
+        status: String::new(),
+        preview: None,
+    })));
+    let mut rt = runtime(host, SMALLEST);
+    for size in [SMALLEST, (420.0, 700.0)] {
+        resize(&mut rt, size);
+        let all = rt.elements();
+        for (i, place) in ["line 12", "line 3456"].into_iter().enumerate() {
+            let place = text(&all, place);
+            assert_seen(&place, size);
+            let row = el(&all, &format!("picker-row-{i}")).rect;
+            assert!(place.rect[0] + place.rect[2] <= row[0] + row[2] + 0.6);
+        }
+    }
+}
+
 #[test]
 fn the_palette_and_the_file_picker_fit_the_narrowest_window() {
     let mut rt = runtime(host(), SMALLEST);

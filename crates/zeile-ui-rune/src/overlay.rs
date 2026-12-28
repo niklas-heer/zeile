@@ -397,6 +397,12 @@ fn picker(
                     .min_w(0.0)
                     .truncate_head(),
             );
+        } else if let Some(place) = place_in_file(&r.detail) {
+            // Symbols of the same name differ only in that.
+            line = line.child(
+                ink.detail(t, place, TextStyle::new(11.5, 400.0), t.dim, sel)
+                    .shrink_by(0.0),
+            );
         }
         if !r.category.is_empty() {
             line = line.child(category_pill(t, &r.category, crate::popup::row_ink(t, sel)));
@@ -440,6 +446,14 @@ fn picker(
         .pb(FLOOR)
         .children(named)
         .child(card)
+}
+
+/// The line in the `detail` of a symbol: `line 12` of `line 12 · main.rs`.
+fn place_in_file(detail: &str) -> Option<String> {
+    let place = detail.split(" · ").next()?;
+    let number = place.strip_prefix("line ")?;
+    number.parse::<usize>().ok()?;
+    Some(place.to_owned())
 }
 
 /// The OpenType features of code text ([`crate::metrics::code_font_features`]).
