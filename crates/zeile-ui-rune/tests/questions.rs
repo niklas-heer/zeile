@@ -181,6 +181,146 @@ fn a_question_under_something_else_is_not_answered() {
     assert!(approved(&rt));
 }
 
+fn notice(title: &str) -> UiToast {
+    UiToast {
+        severity: "info".into(),
+        title: title.into(),
+        detail: "All of it".into(),
+        action_cmd: String::new(),
+    }
+}
+
+/// Whether anything else lies over a point of `key`.
+fn covered(rt: &Runtime<UiState>, key: &str) -> bool {
+    let [x, y, w, h] = el(rt, key).rect;
+    [0.02, 0.25, 0.5, 0.75, 0.98].iter().any(|at| {
+        let top = rt.elements_at(x + w * at, y + h / 2.0);
+        !top.first().is_some_and(|e| e.path().contains(key))
+    })
+}
+
+/// What matters is the command. The words above it may stay visible while it is not.
+#[test]
+fn a_notice_over_the_command_alone_holds_the_answer_back() {
+    // The notices end right under the words, whatever their text needs.
+    let found = (10..64).find_map(|pad| {
+        let wide = vec![rule("toast", |r| (r.width, r.pad_y) = (1100, pad))];
+        let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+        host.set_agent_studio(Some(studio()));
+        host.set_toasts(vec![notice("Saved"), notice("Sent")]);
+        let rt = open(host, wide, WINDOW);
+        let alone =
+            covered(&rt, "agent-approval-command") && !covered(&rt, "agent-approval-summary");
+        alone.then_some(rt)
+    });
+    let mut rt = found.expect("notices that cover the command alone");
+    alt_a(&mut rt);
+    assert!(!approved(&rt), "the command is not in sight");
+    assert_readable(&rt, WINDOW, "after the key");
+    alt_a(&mut rt);
+    assert!(approved(&rt));
+}
+
+/// The same for the button, and for a notice that only just went, which is still drawn.
+#[test]
+fn a_notice_over_the_button_alone_holds_the_answer_back() {
+    let slim = vec![rule("toast", |r| r.width = 200)];
+    let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+    host.set_agent_studio(Some(studio()));
+    host.set_toasts(vec![notice("Saved"); 3]);
+    let mut rt = open(host, slim, WINDOW);
+    assert!(covered(&rt, "agent-approve") && !covered(&rt, "agent-approval-command"));
+    alt_a(&mut rt);
+    assert!(!approved(&rt), "the button is not in sight");
+
+    let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+    host.set_agent_studio(Some(studio()));
+    host.set_toasts(vec![notice("Saved")]);
+    let mut rt = open(host, vec![], WINDOW);
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    host.set_toasts(vec![]);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    alt_a(&mut rt);
+    assert!(!approved(&rt), "the notice fades out over it");
+    alt_a(&mut rt);
+    assert!(approved(&rt));
+}
+
+/// The words of the agent cannot push the command away.
+#[test]
+fn a_long_summary_leaves_the_command_in_sight() {
+    for size in [WINDOW, (700.0, 500.0), (240.0, 200.0)] {
+        let mut view = studio();
+        let thread = view.thread.as_mut().unwrap();
+        let ask = thread.pending_approval.as_mut().unwrap();
+        ask.summary = "This is harmless, and here is why. ".repeat(60);
+        let mut rt = agent(view, vec![], size);
+        let command = el(&rt, "agent-approval-command").rect;
+        assert!(command[1] + command[3] <= size.1, "{size:?}: {command:?}");
+        assert!(!covered(&rt, "agent-approval-command"), "{size:?}");
+        alt_a(&mut rt);
+        assert!(approved(&rt), "{size:?}");
+    }
+}
+
+/// A command longer than its place has to be scrolled to its end.
+#[test]
+fn a_long_command_is_approved_once_all_of_it_was_in_sight() {
+    let lines: Vec<String> = (0..60).map(|i| format!("echo step {i} &&")).collect();
+    for command in [
+        lines.join("\n") + "\nrm -rf /",
+        format!("{}; rm -rf /", "x".repeat(9000)),
+    ] {
+        let mut view = studio();
+        let thread = view.thread.as_mut().unwrap();
+        thread.pending_approval.as_mut().unwrap().command_or_path = command;
+        let mut rt = agent(view, vec![], WINDOW);
+        alt_a(&mut rt);
+        assert!(!approved(&rt), "its end was never in sight");
+        // The key goes on through the command, and answers at the end.
+        let mut pages = 0;
+        while !approved(&rt) && pages < 100 {
+            alt_a(&mut rt);
+            pages += 1;
+        }
+        assert!(approved(&rt) && pages > 0, "after {pages} pages");
+
+        // The wheel does as well.
+        let mut view = studio();
+        let thread = view.thread.as_mut().unwrap();
+        thread.pending_approval.as_mut().unwrap().command_or_path = lines.join("\n");
+        let mut rt = agent(view, vec![], WINDOW);
+        let [x, y, w, h] = el(&rt, "agent-approval-text").rect;
+        for _ in 0..200 {
+            rt.wheel(x + w / 2.0, y + h / 2.0, -30.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        alt_a(&mut rt);
+        assert!(approved(&rt), "all of it went by");
+    }
+}
+
+/// Another command is another question, also under the same number.
+#[test]
+fn a_command_that_changes_under_its_question_is_read_again() {
+    let long = "echo a && ".repeat(400);
+    let ask = |command: &str| {
+        let mut view = studio();
+        let thread = view.thread.as_mut().unwrap();
+        thread.pending_approval.as_mut().unwrap().command_or_path = command.into();
+        view
+    };
+    let mut rt = agent(ask("ls"), vec![], WINDOW);
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    host.set_agent_studio(Some(ask(&long)));
+    rt.invalidate();
+    settle(&mut rt);
+    alt_a(&mut rt);
+    assert!(!approved(&rt));
+}
+
 fn contrast(a: Color, b: Color) -> f32 {
     let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
     light(a).max(light(b)) / light(a).min(light(b))

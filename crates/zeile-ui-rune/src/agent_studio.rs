@@ -937,7 +937,10 @@ mod markdown;
 mod question;
 pub(crate) use input::pasted;
 pub use live::AgentLive;
-pub(crate) use question::{approve, sheet as question_sheet, watch as watch_question};
+pub(crate) use question::{
+    approve, poll as poll_question, sheet as question_sheet, wake as wake_question,
+    watch as watch_question,
+};
 
 #[derive(Default)]
 pub(crate) struct StudioUi {
