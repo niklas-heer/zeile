@@ -1,6 +1,6 @@
 # Measure editor performance
 
-Run `mise run bench` from the repository root to measure 34 editor workloads in a release build. Each workload checks its results after every warmup and sample. The command exits with an error if a check fails.
+Run `mise run bench` from the repository root to measure 46 editor workloads in a release build. Each workload checks its results after every warmup and sample. The command exits with an error if a check fails.
 
 ## Run the suite
 
@@ -24,7 +24,7 @@ The [benchmark runner](../crates/zeile-app/examples/bench_editor.rs) builds its 
 
 `--filter` runs the benchmarks whose name contains the text. Quick mode keeps the 100,000-line Rust workloads and shrinks the other fixtures. Use `--warmups N` and `--samples N` to override the counts.
 
-By default, the runner skips UI benchmarks if it cannot initialize a graphics adapter. Use `--require-ui` to make that an error or `--no-ui` to mark both UI workloads as skipped.
+By default, the runner skips UI benchmarks if it cannot initialize a graphics adapter. Use `--require-ui` to make that an error or `--no-ui` to mark the UI workloads as skipped.
 
 ## Measure a whole frame
 
@@ -92,6 +92,8 @@ Every other workload warms up for 20 calls and reports the median time per call 
 | `frame_idle` | `frame` | Poll the editor while nothing happens. Checks that no plugin runs. | 50 frames |
 | `frame_idle_inspector` | `frame` | The same with the Inspector open. | 50 frames |
 | `frame_cursor_move` | `frame` | Move the caret one line and refresh the plugins that show it. | 50 frames |
+| `key_unadvised` | `frame` | Press a key whose command no plugin changes. | 50 keys, 21 plugins |
+| `key_advised` | `frame` | Press a key whose command a plugin replaces and then runs. | 50 keys, 21 plugins |
 | `frame_diagnostics_reply` | `frame` | Receive new diagnostics for one file and refresh the plugins that show them. | 50 frames |
 | `frame_diagnostics_burst` | `frame` | Receive diagnostics for ten files at once with the diagnostics panel open. | 50 frames |
 | `frame_agent_delta` | `frame` | Receive one piece of an agent's reply. | 50 frames |
@@ -104,7 +106,13 @@ Every other workload warms up for 20 calls and reports the median time per call 
 | `live_put_500_lines_frame` | `live` | The longest frame during that change. | 1 change |
 | `live_typing_frame` | `live` | The longest of 20 frames of typing without a change. | 20 frames |
 | `ui_layout_code_100k` | `ui_layout` | Drive Rune's headless frame loop (`zeile_ui_rune::try_run`) on a 100,000-line Rust buffer at 1280x800. Steps the viewport each frame and checks row virtualization in the dumped layout tree. | 100,000 lines, 1280x800 frame |
+| `ui_layout_code_styled` | `ui_layout` | The same with a style for the text, the caret, the gutter and the syntax colours. | 100,000 lines, 1280x800 frame |
 | `ui_layout_markdown_rich` | `ui_layout` | Drive Rune's headless frame loop on a large rich Markdown buffer at 1280x800. Steps the cursor each frame and checks laid-out rows in the tree. | 10,000 lines, 1280x800 frame |
+| `style_resolve` | `style` | Combine four style sheets into one table, as a change of a style does. | 1,024 rules |
+| `style_change_frame` | `style` | Change one rule and draw the next frame. | 100,000 lines, 1280x800 frame |
+| `popup_completion_native` | `popup` | Move down one row in the completion list and draw the frame. | 200 suggestions |
+| `popup_completion_replaced` | `popup` | The same with a list that a plugin draws. | 200 suggestions |
+| `popup_completion_run` | `popup` | Run only the plugin that draws a page of the list. | 14 rows |
 
 ## Read the report
 
