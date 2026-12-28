@@ -255,10 +255,14 @@ fn can_style(s: &UiState) -> bool {
 }
 
 /// The toolbar's inspect toggle.
-pub(crate) fn toolbar_toggle(s: &UiState, t: &Theme, compact: bool) -> El {
+pub(crate) fn toolbar_toggle(
+    s: &UiState,
+    t: &Theme,
+    compact: bool,
+    room: &crate::chrome::StripRoom,
+) -> El {
     let on = s.inspect.active();
-    let size = if compact { 22.0 } else { 26.0 };
-    let look = t.look_on(zeile_protocol::Part::Button, on).square();
+    let (size, look) = room.button(t.look_on(zeile_protocol::Part::Button, on));
     motion::quick(
         el().key(TOGGLE_KEY)
             .size(size, size)

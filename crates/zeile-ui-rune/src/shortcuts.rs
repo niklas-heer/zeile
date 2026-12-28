@@ -112,14 +112,20 @@ pub fn key(s: &mut UiState, k: KeyInput, tx: &mut Tx) -> bool {
     true
 }
 
-pub fn button(s: &UiState) -> El {
+pub(crate) fn button(s: &UiState, room: &crate::chrome::StripRoom) -> El {
     let t = s.theme();
     let t = t.inside(t.part(Part::Toolbar));
-    let look = t.look(Part::Button, None);
+    let (_, look) = room.button(t.look(Part::Button, None));
+    // Its size may come from a rule, which counts the space around the sign too.
+    let (px, py) = if look.now().width.is_some() {
+        (0., 0.)
+    } else {
+        (7., 3.)
+    };
     el().key("btn-shortcuts")
         .center()
-        .px(7.)
-        .py(3.)
+        .px(px)
+        .py(py)
         .radius(5.)
         .hover_fill(t.raised)
         .wear(&look)

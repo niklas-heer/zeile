@@ -8,7 +8,7 @@ use zeile_display::ThemePalette as DisplayPalette;
 use zeile_display::{BgKind, DiagSeverity, DisplayFace, GutterMark, UnderlineKind};
 use zeile_protocol::{Face, Part, PartState, PartStyle, StyleTable};
 
-use crate::metrics::{MD_FONT, MD_LINE_H};
+use crate::metrics::{Bars, MD_FONT, MD_LINE_H};
 use crate::style::paint;
 
 /// Theme colors as `0xRRGGBB` sRGB values. The adapter converts them to the linear RGB
@@ -952,6 +952,8 @@ pub(crate) struct Theme {
     pub styles: Rc<StyleTable>,
     /// A rule sets a size, so another window may need another theme ([`crate::fit`]).
     pub sized: bool,
+    /// The bars in full and in compact chrome. Read them with [`Bars::of`].
+    pub bars: [Bars; 2],
     pub dark: bool,
     pub bg: Color,
     /// What a translucent background here lets through. Always opaque.
@@ -1166,6 +1168,7 @@ impl Theme {
         let mut theme = Self {
             styles: Rc::default(),
             sized: false,
+            bars: [Bars::built(false), Bars::built(true)],
             dark: p.dark,
             bg,
             ground: bg,
@@ -1258,6 +1261,7 @@ impl Theme {
     /// lookup array. Called once when the theme is constructed with layers.
     pub(crate) fn bake_styles(&mut self) {
         self.has_styles = true;
+        self.bars = [false, true].map(|compact| Bars::measure(self, compact));
         let ed_focused = *self.part_in(Part::Editor, PartState::Focused);
         let ed_inactive = *self.part_in(Part::Editor, PartState::Inactive);
         self.editor_bg_focused = ed_focused.bg.map(paint).unwrap_or(self.bg);

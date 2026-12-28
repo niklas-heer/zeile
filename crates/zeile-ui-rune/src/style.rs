@@ -369,20 +369,43 @@ impl Look {
         self
     }
 
+    /// How wide and tall a square button around an icon of `icon` points is, `built` points
+    /// without a rule. A thick border lies beside the icon.
+    pub(crate) fn side(&self, built: f32, icon: f32) -> f32 {
+        let border = self.now.border_width.map_or(0.0, f32::from);
+        let height = self.now.height.map_or(built, f32::from);
+        height.max(icon + 2.0 + 2.0 * border)
+    }
+
+    /// For a button that only holds an icon of `icon` points: `side` points wide and tall, with
+    /// a border that leaves the icon its place.
+    pub(crate) fn tile(mut self, side: f32, icon: f32) -> Self {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let whole = |points: f32| points.max(0.0) as u16;
+        self.now.width = Some(whole(side));
+        self.now.height = self.now.width;
+        self.now.pad_x = None;
+        let border = whole((side - icon) / 2.0);
+        self.now.border_width = self.now.border_width.map(|w| w.min(border));
+        self
+    }
+
     /// Whether no rule changes this control.
     pub(crate) fn is_plain(&self) -> bool {
         !self.touched && self.now == PartStyle::PLAIN
     }
 
     /// The least height of a bar that holds this control with a little air around it, or 0
-    /// when no rule can make it taller than built.
-    pub(crate) fn room(&self) -> f32 {
+    /// when no rule makes it taller than built. What the control holds is `content` points
+    /// tall as built.
+    pub(crate) fn room(&self, content: f32) -> f32 {
         const AIR: f32 = 4.0;
-        let border = 2.0 * self.now.border_width.map_or(0.0, f32::from);
-        let text = self.fit(0.0);
-        let tall = if text > 0.0 { text + border } else { 0.0 };
-        let tall = tall.max(self.now.height.map_or(0.0, f32::from));
-        if tall > 0.0 { tall + AIR } else { 0.0 }
+        let border = self.now.border_width.unwrap_or(0);
+        if border == 0 && self.now.size.is_none() && self.now.height.is_none() {
+            return 0.0;
+        }
+        let around = self.fit(content) + 2.0 * f32::from(border);
+        around.max(self.now.height.map_or(0.0, f32::from)) + AIR
     }
 
     /// How much wider than built a rule makes a control with `chars` letters of `size` points,

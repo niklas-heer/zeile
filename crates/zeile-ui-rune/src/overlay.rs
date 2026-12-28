@@ -72,7 +72,7 @@ fn visible_rows(t: &Theme, part: Part, height: f32) -> usize {
     }
     let tallest = looks
         .iter()
-        .map(crate::style::Look::room)
+        .map(|look| look.room(13.0))
         .fold(31.0, f32::max);
     (((height - 230.0) / tallest) as usize).clamp(3, VISIBLE_ROWS)
 }
