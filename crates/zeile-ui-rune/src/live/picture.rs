@@ -5,6 +5,7 @@
 //! cannot be in it.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::tok::TextStyle;
@@ -12,10 +13,10 @@ use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Runtime, ScrollSpec, col, el,
 use serde::{Deserialize, Serialize};
 use zeile_core::Workspace;
 use zeile_protocol::live::{LivePicture, LivePlace};
-use zeile_protocol::{EditorLayout, PanelLayout, SidebarSide, UiDocument};
+use zeile_protocol::{EditorLayout, PanelLayout, SidebarSide, StyleSheet, UiDocument};
 
 use super::{LiveChangeView, LiveUi};
-use crate::host::{SidebarPanel, SurfaceItem, ViewPrefs};
+use crate::host::{SidebarPanel, StyleLayer, StyleOwner, SurfaceItem, ViewPrefs};
 use crate::metrics::{Bars, FOLD_W};
 use crate::simple::SimpleHost;
 use crate::state::UiState;
@@ -51,6 +52,8 @@ const MAX_LINES: usize = 4;
 pub struct PictureLook {
     pub palette: ThemePalette,
     pub prefs: ViewPrefs,
+    /// The style sheets that count in the window, weakest first.
+    pub styles: Vec<StyleSheet>,
 }
 
 /// A drawn module.
@@ -284,6 +287,11 @@ impl Scene {
         let mut host = SimpleHost::new(Workspace::new());
         host.set_theme(look.palette, "");
         host.set_view_prefs(look.prefs.clone());
+        let layers = look.styles.iter().map(|sheet| StyleLayer {
+            owner: StyleOwner::Config,
+            sheet: Arc::new(sheet.clone()),
+        });
+        host.set_style(layers.collect());
         host.set_surface_items(self.items.clone());
         // The line above the panel says who made it.
         host.set_live(Some(LiveUi {

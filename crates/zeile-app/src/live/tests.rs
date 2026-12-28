@@ -2775,10 +2775,25 @@ fn a_picture_carries_the_module_and_nothing_of_the_person() {
     assert!(panel.nodes.iter().any(|n| n.id == "total"), "{panel:?}");
     let look: PictureLook = serde_json::from_value(picture.look.clone()).unwrap();
     assert_eq!((look.palette, look.prefs), (w.c.theme(), w.c.view_prefs()));
+    assert_eq!(look.styles, []);
     let sent = serde_json::to_string(&picture).unwrap();
     for private in ["note.txt", w.text().trim()] {
         assert!(!sent.contains(private), "{private}");
     }
+
+    // It looks as in the window, also after a change of the look.
+    let restyle = LiveRequest::Style {
+        settings: BTreeMap::new(),
+        sheet: zeile_protocol::StyleSheet {
+            tokens: [("accent".to_owned(), "#ff8800".to_owned())].into(),
+            ..Default::default()
+        },
+    };
+    w.call(&mut agent, restyle).unwrap();
+    let picture = w.module(&mut agent, ask("tally")).picture.unwrap();
+    let look: PictureLook = serde_json::from_value(picture.look).unwrap();
+    assert_eq!(look.styles.len(), 1);
+    assert_eq!(look.styles[0].tokens["accent"], "#ff8800");
 
     // Out of sight, it has the size from the settings.
     w.paints = false;

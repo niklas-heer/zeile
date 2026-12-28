@@ -45,6 +45,12 @@ impl Controller {
         let look = PictureLook {
             palette: self.theme(),
             prefs: self.view_prefs(),
+            styles: self
+                .style()
+                .layers
+                .iter()
+                .map(|layer| (*layer.sheet).clone())
+                .collect(),
         };
         let ui = self.live.ui.as_ref();
         Some(Box::new(LivePicture {

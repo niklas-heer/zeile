@@ -35,7 +35,8 @@ Commands:
   :watch FILE.mr [--at PLACE]    put it now and on every save
   :unwatch [FILE.mr]             stop watching
   :in [NAME]                     evaluate inside a module, where `state` is its state
-  :look [NAME]                   what a module, or the window, shows now
+  :look [NAME] [--image FILE.png]   what a module, or the window, shows now, and a picture
+                                 of the module
   :send NAME ACTION [INT] [TEXT] press a control of a module
   :undo [NAME]                   go back one change
   :remove NAME                   take a module away

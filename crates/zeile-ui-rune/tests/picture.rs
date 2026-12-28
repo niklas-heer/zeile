@@ -2,7 +2,7 @@
 //! software one. `ZEILE_PICTURES=<folder>` keeps the pictures to look at.
 
 use zeile_protocol::live::{LivePicture, LivePlace};
-use zeile_protocol::{Action, Face, NodeKind, Surface, UiDocument, UiNode};
+use zeile_protocol::{Action, Face, NodeKind, StyleRule, StyleSheet, Surface, UiDocument, UiNode};
 use zeile_ui_rune::{Painter, Picture, PictureLook, ThemePalette};
 
 const PLUGIN: &str = "live_timer";
@@ -115,6 +115,35 @@ fn a_panel_is_drawn_at_the_size_it_has() {
             "{name}: {drawn:?}"
         );
         assert_ne!(drawn.png, drawn_light.png, "{name} follows the theme");
+    }
+}
+
+#[test]
+fn a_picture_follows_the_styles_of_the_window() {
+    let Some(mut painter) = painter() else { return };
+    let mut paint = |place, sheets: &[&str]| {
+        let sheet = |bg: &&str| StyleSheet {
+            tokens: [("clay".to_owned(), (*bg).to_owned())].into(),
+            rules: vec![StyleRule {
+                part: "panel".into(),
+                bg: "$clay".into(),
+                ..StyleRule::default()
+            }],
+        };
+        let look = PictureLook {
+            styles: sheets.iter().map(sheet).collect(),
+            ..light()
+        };
+        let view = picture(Some(panel(3)), [316.0, 700.0]);
+        painter.paint(PLUGIN, &place, &view, &look).unwrap()
+    };
+    for place in [LivePlace::Right, LivePlace::Replace("file_tree".into())] {
+        let plain = paint(place.clone(), &[]);
+        let peach = paint(place.clone(), &["#ffe8d2"]);
+        keep("styled", &peach);
+        assert_ne!(plain.png, peach.png, "{place:?}");
+        // The later sheet wins.
+        assert_eq!(paint(place, &["#112233", "#ffe8d2"]).png, peach.png);
     }
 }
 
