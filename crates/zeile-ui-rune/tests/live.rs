@@ -2735,3 +2735,54 @@ fn an_answer_stays_clear_of_the_field_in_a_narrow_window() {
         "{card:?} {field:?}"
     );
 }
+
+/// However low the window is and however much a client may already do, Deny is in view and
+/// the keyboard reaches the rest.
+#[test]
+fn the_connection_prompt_can_be_read_and_answered_in_a_small_window() {
+    for size in [(420.0, 300.0), (420.0, 560.0), (1280.0, 720.0)] {
+        let mut live = asking();
+        let keeps = |i| {
+            (
+                format!("do the thing with number {i}"),
+                vec!["mark".to_owned()],
+            )
+        };
+        live.grant.as_mut().unwrap().keeps = (0..60).map(keeps).collect();
+        let mut rt = runtime_at(live, size, |_| {});
+        wait(&mut rt, 1.0);
+        press(&mut rt, Key::Function(6));
+        wait(&mut rt, 1.0);
+        let area = if size.1 < 560.0 {
+            "live-grant-body"
+        } else {
+            "live-grant-facts"
+        };
+        for key in ["live-grant-card", "live-grant-deny"] {
+            let [x, y, w, h] = el(&rt, key).rect;
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1,
+                "{key} at {size:?}: {y} {h}"
+            );
+        }
+        let offset = |rt: &Runtime<UiState>| rt.scroll_offset_f64(area).unwrap().1;
+        assert_eq!(offset(&rt), 0.0);
+        press(&mut rt, Key::PageDown);
+        wait(&mut rt, 0.5);
+        assert!(offset(&rt) > 20.0, "{size:?}");
+        press(&mut rt, Key::PageUp);
+        wait(&mut rt, 0.5);
+        assert_eq!(offset(&rt), 0.0);
+        for choice in ["live-grant-interface", "live-grant-edit"] {
+            press(&mut rt, Key::Tab);
+            wait(&mut rt, 0.8);
+            assert_eq!(focused(&rt).as_deref(), Some(choice));
+            let [_, y, _, h] = el(&rt, choice).rect;
+            let [_, top, _, room] = el(&rt, "live-grant-body").rect;
+            assert!(
+                y >= top - 1.0 && y + h <= top + room + 1.0,
+                "{choice} at {size:?}: {y} {h} in {top} {room}"
+            );
+        }
+    }
+}

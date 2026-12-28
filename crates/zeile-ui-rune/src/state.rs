@@ -286,6 +286,18 @@ impl UiState {
         }
     }
 
+    /// A permission or quit question has the keyboard. One of an agent that opened on its own
+    /// leaves the keys where they were.
+    pub(crate) fn asked(&self) -> bool {
+        match self.host.capability_prompt() {
+            Some(p) => !p
+                .ask
+                .as_ref()
+                .is_some_and(crate::host::CapabilityAsk::is_uninvited),
+            None => self.host.quit_confirm().is_some(),
+        }
+    }
+
     /// One of Zeile's own questions (capability approval, quit confirmation, a client
     /// asking to connect) is on screen. Nothing may cover it or take its keys.
     pub(crate) fn trusted_prompt(&self) -> bool {

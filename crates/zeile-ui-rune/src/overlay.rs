@@ -1739,24 +1739,29 @@ fn modal_button(t: &Theme, key: &str, label: &str, tone: Option<Color>, cmd: UiC
 /// Confirmation after a vetoed window close while buffers have unsaved changes.
 pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm, window: (f32, f32)) -> El {
     let card = panel_card(t, "quit-card", 520.0_f32.min(window.0 - 24.0))
+        .max_h((window.1 - 24.0).max(0.0))
         .padding(18.0)
         .gap(10.0)
         .border(1.0, t.warning.alpha(0.7))
         .child(
             text(q.title())
                 .font(TextStyle::new(16.0, 700.0))
-                .color(t.text),
+                .color(t.text)
+                .shrink_by(0.0),
         )
         .child(
-            text(q.message())
-                .key("quit-message")
-                .font(TextStyle::new(12.5, 400.0))
-                .color(t.muted)
-                .wrap(),
+            reading(10.0).child(
+                text(q.message())
+                    .key("quit-message")
+                    .font(TextStyle::new(12.5, 400.0))
+                    .color(t.muted)
+                    .wrap(),
+            ),
         )
         .child(
             row()
                 .w_full()
+                .shrink_by(0.0)
                 .gap(10.0)
                 .justify_end()
                 .child(modal_button(
@@ -1910,24 +1915,48 @@ fn group_keys(ws: &zeile_core::Workspace, typed: &str) -> Vec<String> {
     out
 }
 
-/// The question about something an agent made, in the style of the connection prompt.
-/// The key of [`prompt_lines`].
+/// The key of what a question says when it is too long for its card.
 pub(crate) const PROMPT_LINES: &str = "capability-lines";
 
-/// What a yes allows, on its card. A long list scrolls, so the answers stay in view below it.
-fn prompt_lines(window: (f32, f32)) -> El {
+/// Text of a question that scrolls when its card is full, so the answers stay in view.
+fn reading(gap: f32) -> El {
     col()
         .key(PROMPT_LINES)
         .w_full()
         .min_w(0.0)
-        .gap(5.0)
-        .padding(10.0)
-        .radius(8.0)
-        .max_h((window.1 * 0.5).max(96.0))
+        .min_h(0.0)
+        .shrink_by(1.0)
+        .gap(gap)
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(20.0)
 }
 
+/// What a question says, and the `list` of what a yes allows. In a low window all of it
+/// scrolls, in others only the list.
+fn prompt_body(window: (f32, f32), gap: f32, says: Vec<El>, list: Vec<El>, t: &Theme) -> El {
+    let low = window.1 < 480.0;
+    let list = (!list.is_empty()).then(|| {
+        let area = if low {
+            col().w_full().min_w(0.0).gap(5.0)
+        } else {
+            reading(5.0).max_h(window.1 * 0.5)
+        };
+        area.border(1.0, t.hairline)
+            .padding(10.0)
+            .radius(8.0)
+            .fill(t.raised)
+            .children(list)
+    });
+    let body = if low {
+        reading(gap)
+    } else {
+        col().w_full().min_w(0.0).min_h(0.0).shrink_by(1.0).gap(gap)
+    };
+    let says = says.into_iter().map(|e| e.shrink_by(0.0));
+    body.children(says).children(list)
+}
+
+/// The question about something an agent made, in the style of the connection prompt.
 fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32, f32)) -> El {
     let quiet = |line: &str| {
         text(line.to_owned())
@@ -1964,19 +1993,14 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
                 )
                 .child(quiet(&ask.detail)),
         );
-    let lines = (!p.lines.is_empty()).then(|| {
-        let line = |line: &String| {
-            text(format!("• {line}"))
-                .font(TextStyle::new(12.5, 450.0))
-                .color(t.text)
-                .min_w(0.0)
-                .wrap()
-        };
-        prompt_lines(window)
-            .fill(t.raised)
-            .border(1.0, t.hairline)
-            .children(p.lines.iter().map(line))
-    });
+    let line = |line: &String| {
+        text(format!("• {line}"))
+            .font(TextStyle::new(12.5, 450.0))
+            .color(t.text)
+            .min_w(0.0)
+            .wrap()
+    };
+    let list = p.lines.iter().map(line).collect();
     let button = |key: &'static str, label: &str, approve: bool| {
         let cmd = UiCommand::CapabilityDecision {
             plugin: p.plugin.clone(),
@@ -2028,6 +2052,7 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
     let deny = button("capability-deny", "Deny", false);
     let foot = row()
         .w_full()
+        .shrink_by(0.0)
         .gap(10.0)
         .justify_end()
         .center_y()
@@ -2041,11 +2066,11 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
         // Dim until it takes an answer, so an early key or click is no surprise.
         .opacity(if ask.ready { 1.0 } else { 0.55 });
     let card = panel_card(t, "capability-card", 460.0_f32.min(window.0 - 24.0))
+        .max_h(crate::live::question_room(window.1))
         .padding(18.0)
         .gap(14.0)
-        .child(head)
-        .children(lines)
-        .children(above)
+        .child(prompt_body(window, 14.0, vec![head], list, t))
+        .children(above.map(|e| e.shrink_by(0.0)))
         .child(foot);
     let scrim = scrim(t, "overlay-capability", false);
     let scrim = if ask.can_wait {
@@ -2072,40 +2097,30 @@ pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt, window: (f32, f3
     }
     let plugin = p.plugin.clone();
     let deny_plugin = p.plugin.clone();
-    let mut card = panel_card(t, "capability-card", 520.0)
-        .padding(18.0)
-        .gap(10.0)
-        .child(
-            text(if p.expanded {
-                format!("“{}” wants more access", p.plugin)
-            } else {
-                format!("Allow plugin “{}”?", p.plugin)
-            })
-            .font(TextStyle::new(16.0, 700.0))
-            .color(t.text),
-        )
-        .child(
-            text("Morrow proves statically which editor functions this plugin can reach:")
-                .font(TextStyle::new(12.5, 400.0))
-                .color(t.muted)
-                .wrap(),
-        );
-    let mut list = prompt_lines(window).fill(t.raised);
-    if p.lines.is_empty() {
-        list = list.child(
-            text("• nothing: the plugin is pure")
-                .font(TextStyle::new(12.5, 400.0))
-                .color(t.success),
-        );
-    }
-    for line in &p.lines {
-        list = list.child(
-            text(format!("• {line}"))
-                .font(TextStyle::new(12.5, 400.0))
-                .color(t.text)
-                .wrap(),
-        );
-    }
+    let says = vec![
+        text(if p.expanded {
+            format!("“{}” wants more access", p.plugin)
+        } else {
+            format!("Allow plugin “{}”?", p.plugin)
+        })
+        .font(TextStyle::new(16.0, 700.0))
+        .color(t.text),
+        text("Morrow proves statically which editor functions this plugin can reach:")
+            .font(TextStyle::new(12.5, 400.0))
+            .color(t.muted)
+            .wrap(),
+    ];
+    let line = |line: &str, color| {
+        text(format!("• {line}"))
+            .font(TextStyle::new(12.5, 400.0))
+            .color(color)
+            .wrap()
+    };
+    let list = if p.lines.is_empty() {
+        vec![line("nothing: the plugin is pure", t.success)]
+    } else {
+        p.lines.iter().map(|l| line(l, t.text)).collect()
+    };
     let deny = UiCommand::CapabilityDecision {
         plugin: deny_plugin,
         approve: false,
@@ -2114,17 +2129,22 @@ pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt, window: (f32, f3
         plugin,
         approve: true,
     };
-    card = card
-        .child(list)
+    let card = panel_card(t, "capability-card", 520.0_f32.min(window.0 - 24.0))
+        .max_h((window.1 - 24.0).max(0.0))
+        .padding(18.0)
+        .gap(10.0)
+        .child(prompt_body(window, 10.0, says, list, t))
         .child(
             text("[a] Approve   [Enter / Esc] Deny (keep previous)")
                 .key("capability-keys")
+                .shrink_by(0.0)
                 .font(TextStyle::new(11.5, 600.0).mono())
                 .color(t.dim),
         )
         .child(
             row()
                 .w_full()
+                .shrink_by(0.0)
                 .gap(10.0)
                 .justify_end()
                 .child(modal_button(t, "capability-deny", "Deny", None, deny))

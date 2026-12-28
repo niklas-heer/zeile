@@ -581,3 +581,121 @@ fn no_size_moves_what_enter_runs() {
     assert_eq!(place(vec![tall]), plain);
     assert_eq!(place(vec![card]), plain);
 }
+
+fn waiting_line(host: &mut SimpleHost) {
+    host.set_terminal(Some(zeile_ui_rune::TerminalDrawer {
+        visible: true,
+        focused: true,
+        input: "pending".into(),
+        ..Default::default()
+    }));
+}
+
+fn question(entered: bool) -> CapabilityPrompt {
+    CapabilityPrompt {
+        plugin: "acme".into(),
+        ask: Some(zeile_ui_rune::CapabilityAsk {
+            title: "Agent wants to change what some keys do".into(),
+            detail:
+                "Your yes holds until you undo it or end the session. It is about all of these:"
+                    .into(),
+            yes: "Allow".into(),
+            can_wait: true,
+            entered,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Enter in a question is an answer, and never sends the line waiting in the terminal.
+#[test]
+fn a_question_takes_its_keys_from_the_terminal() {
+    for quit in [false, true] {
+        for key in [Key::Enter, Key::Text("x".into()), Key::Backspace] {
+            let mut host = editor();
+            host.set_live(Some(Default::default()));
+            waiting_line(&mut host);
+            if quit {
+                host.set_quit_confirm(Some(QuitConfirm {
+                    dirty: 1,
+                    live: Vec::new(),
+                }));
+            } else {
+                host.set_capability_prompt(Some(question(true)));
+            }
+            let mut rt = runtime(host);
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            settle(&mut rt);
+            let sent = self::host(&rt).commands();
+            assert!(
+                !sent
+                    .iter()
+                    .any(|c| matches!(c, UiCommand::TerminalInput(_))),
+                "quit {quit}: {sent:?}"
+            );
+        }
+    }
+}
+
+/// The answers of every question are inside the window, however low it is and however much
+/// the question says.
+#[test]
+fn the_answers_stay_inside_a_small_window() {
+    let many = || vec!["Replace a key with something that has a long name".to_owned(); 90];
+    let plugin = CapabilityPrompt {
+        plugin: "acme".into(),
+        lines: many(),
+        ..Default::default()
+    };
+    let agent = |entered| CapabilityPrompt {
+        lines: many(),
+        ..question(entered)
+    };
+    let quit = QuitConfirm {
+        dirty: 1,
+        live: (0..60)
+            .map(|i| format!("a_module_with_a_long_name_{i}"))
+            .collect(),
+    };
+    for size in [
+        (420.0, 300.0),
+        (640.0, 479.0),
+        (640.0, 600.0),
+        (1280.0, 720.0),
+    ] {
+        for (name, prompt) in [
+            ("plugin", Some(plugin.clone())),
+            ("agent", Some(agent(false))),
+            ("entered", Some(agent(true))),
+            ("quit", None),
+        ] {
+            let mut host = editor();
+            let keys = if prompt.is_some() {
+                ["capability-card", "capability-deny", "capability-approve"]
+            } else {
+                host.set_quit_confirm(Some(quit.clone()));
+                ["quit-card", "quit-cancel", "quit-discard"]
+            };
+            host.set_capability_prompt(prompt);
+            let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+                .headless_runtime(size, Env::new(true, 2.0));
+            settle(&mut rt);
+            for key in keys {
+                let [x, y, w, h] = el(&rt, key).rect;
+                assert!(
+                    x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1,
+                    "{name} {key} at {size:?}: {:?}",
+                    [x, y, w, h]
+                );
+            }
+            let text = el(&rt, "capability-lines").rect;
+            let answer = el(&rt, keys[1]).rect;
+            assert!(text[3] >= 40.0, "{name} at {size:?} shows {text:?}");
+            assert!(text[1] + text[3] <= answer[1], "{name} at {size:?}");
+        }
+    }
+}

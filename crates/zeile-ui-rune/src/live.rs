@@ -29,6 +29,7 @@ pub use model::{
     LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNeed, LiveNews, LivePermission,
     LivePulse, LivePulseTarget, LiveUi, StyleEdit,
 };
+pub(crate) use place::question_room;
 
 pub use picture::{Painter, Picture, PictureLook};
 

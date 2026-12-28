@@ -452,6 +452,9 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(used) = live::on_key(s, ev, tx) {
         return used;
     }
+    if s.host.quit_confirm().is_some() && scroll_prompt(s, ev, tx) {
+        return true;
+    }
     if s.host.capability_prompt().is_some() {
         // A key still held from the document answers nothing.
         if tx.key_repeat() {
@@ -481,6 +484,19 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     };
     if keys.is_empty() {
         return false;
+    }
+    // A question that has the keyboard gets every key, whatever is open or focused behind it.
+    if s.asked() {
+        if plugin_focus(tx) || s.focus_zones.borrow().iter().any(|z| tx.focus_within(z)) {
+            tx.blur();
+        }
+        for k in keys {
+            s.host.handle_key(k);
+        }
+        if s.host.quit_requested() {
+            tx.quit();
+        }
+        return true;
     }
     if clipboard::paste_into_field(s, &keys, tx) {
         return true;
@@ -660,7 +676,7 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     used
 }
 
-/// Page Up and Page Down read on in a long permission question. One that opened on its own
+/// Page Up and Page Down read on in a long question. One that opened on its own
 /// leaves the keyboard to the editor.
 fn scroll_prompt(s: &UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let ask = s.host.capability_prompt().and_then(|p| p.ask.as_ref());
@@ -668,11 +684,11 @@ fn scroll_prompt(s: &UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let by = match ev.key {
-        rune::Key::PageUp => -120.0,
-        rune::Key::PageDown => 120.0,
+        rune::Key::PageUp => -1,
+        rune::Key::PageDown => 1,
         _ => return false,
     };
-    tx.scroll_by_f64(overlay::PROMPT_LINES, None, Some(by));
+    tx.scroll_page(overlay::PROMPT_LINES, by);
     true
 }
 
@@ -859,8 +875,10 @@ fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
         return used;
     }
     // A question that has the keyboard takes no text, and nothing behind it may.
-    if s.host.capability_prompt().is_some() && !live::uninvited(s) {
-        if let Ime::Commit(text) = ev {
+    if s.asked() {
+        if s.host.quit_confirm().is_none()
+            && let Ime::Commit(text) = ev
+        {
             s.host.ime_commit(text);
         }
         return matches!(ev, Ime::Commit(_) | Ime::Preedit(..));

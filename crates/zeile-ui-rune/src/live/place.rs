@@ -99,16 +99,30 @@ impl Placement {
     }
 }
 
+/// Clear of the tabs above and the bar below.
+const QUESTION_EDGE: f32 = 88.0;
+/// From here on a window has the room for a card on one side of the edited line.
+const QUESTION_MIN_H: f32 = 720.0;
+
+/// How tall the card of a question may be in a window `h` tall.
+pub(crate) fn question_room(h: f32) -> f32 {
+    let edge = if h < QUESTION_MIN_H {
+        12.0
+    } else {
+        QUESTION_EDGE
+    };
+    (h - edge - 12.0).max(0.0)
+}
+
 /// Puts the card in `scrim` where the edited line is not, if the window has the room.
 pub(super) fn clear_of_line(s: &UiState, cx: &Cx<UiState>, scrim: El) -> El {
-    /// Clear of the tabs above and the bar below.
-    const EDGE: f32 = 88.0;
-    const MIN_H: f32 = 600.0;
-    let side = s.live.place.question.get().unwrap_or_else(|| {
-        let h = cx.window_size().1;
+    let h = cx.window_size().1;
+    // A window that became too low for a side has only its middle.
+    let kept = s.live.place.question.get().filter(|_| h >= QUESTION_MIN_H);
+    let side = kept.unwrap_or_else(|| {
         let middle =
             |[_, y, _, line_h]: [f32; 4], part: Option<f32>, _| y + line_h * part.unwrap_or(0.5);
-        match edited(s, cx, middle).filter(|_| h >= MIN_H) {
+        match edited(s, cx, middle).filter(|_| h >= QUESTION_MIN_H) {
             Some(y) if y < h * 0.5 => Side::Bottom,
             Some(_) => Side::Top,
             None => Side::Middle,
@@ -116,9 +130,9 @@ pub(super) fn clear_of_line(s: &UiState, cx: &Cx<UiState>, scrim: El) -> El {
     });
     s.live.place.question.set(Some(side));
     match side {
-        Side::Top => scrim.justify_start().pt(EDGE),
+        Side::Top => scrim.justify_start().pt(QUESTION_EDGE),
         Side::Middle => scrim.justify_center(),
-        Side::Bottom => scrim.justify_end().pb(EDGE),
+        Side::Bottom => scrim.justify_end().pb(QUESTION_EDGE),
     }
 }
 
