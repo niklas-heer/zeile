@@ -136,6 +136,18 @@ pub(super) fn add_agreed_keys<'a>(
     keeps.push((may, vec![count]));
 }
 
+/// The plugin `command` is about.
+const fn plugin_of(command: &mut CommandId) -> Option<&mut String> {
+    match command {
+        CommandId::PluginCommand { plugin, .. }
+        | CommandId::OpenPluginBuffer(plugin)
+        | CommandId::OpenPluginPanel(plugin)
+        | CommandId::PluginMode(plugin)
+        | CommandId::InspectPlugin(plugin) => Some(plugin),
+        _ => None,
+    }
+}
+
 fn spoken(lost: &[Displaced]) -> Vec<String> {
     lost.iter().map(spoken_loss).collect()
 }
@@ -221,8 +233,38 @@ impl Controller {
         bound.sort_by_key(|s| s.bound);
         bound
             .into_iter()
-            .map(|s| (s.client.clone(), s.keys.clone()))
+            .map(|s| (s.client.clone(), self.with_target(&s.keys)))
             .collect()
+    }
+
+    /// `keys` without those for a plugin or an action that is gone. What lies beneath works
+    /// again until it comes back.
+    fn with_target(&self, keys: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut keys = keys.clone();
+        keys.retain(|_, command| !self.target_is_gone(command));
+        keys
+    }
+
+    /// Whether binding value `command` is about a plugin or an action that does not exist. One
+    /// that only waits, such as for a file of its language, does.
+    fn target_is_gone(&self, command: &str) -> bool {
+        let Some((mut command, _)) = live_binding(command) else {
+            return false;
+        };
+        let Some(name) = plugin_of(&mut command).map(|name| plugin_name(name)) else {
+            return false;
+        };
+        let Some(plugin) = self.plugins.plugin(&name) else {
+            return true;
+        };
+        let spec = plugin.module.as_ref().map(|m| &m.extensions);
+        match (&command, spec) {
+            (CommandId::PluginCommand { action, .. }, Some(spec)) => {
+                !spec.commands.contains_key(action)
+            }
+            (CommandId::PluginMode(_), Some(spec)) => spec.mode_keys.is_empty(),
+            _ => false,
+        }
     }
 
     /// The bindings that `session` would take away if it had exactly `keys`, or why it
@@ -838,7 +880,7 @@ impl Controller {
     }
 
     /// Whether any session has keys that are not in `config.mr`.
-    pub(super) fn has_live_keys(&self) -> bool {
+    pub(crate) fn has_live_keys(&self) -> bool {
         self.live.sessions.list.iter().any(|s| !s.keys.is_empty())
     }
 
@@ -863,7 +905,7 @@ impl Controller {
                 if !session.is_empty() && id != session {
                     continue;
                 }
-                if !self.is_in_force(&key, &command) {
+                if self.target_is_gone(&command) || !self.is_in_force(&key, &command) {
                     off.insert(key);
                 } else if let Some(module) = self.live_plugin_of(&command) {
                     not_yet.insert(module);
@@ -1012,15 +1054,9 @@ impl Controller {
 
     /// The live module that binding value `command` is about.
     fn live_plugin_of(&self, command: &str) -> Option<String> {
-        let plugin = match CommandId::from_name(command)? {
-            CommandId::PluginCommand { plugin, .. }
-            | CommandId::OpenPluginBuffer(plugin)
-            | CommandId::OpenPluginPanel(plugin)
-            | CommandId::PluginMode(plugin)
-            | CommandId::InspectPlugin(plugin) => plugin,
-            _ => return None,
-        };
-        self.is_live(&plugin).then_some(plugin)
+        let mut command = CommandId::from_name(command)?;
+        let plugin = plugin_of(&mut command)?;
+        self.is_live(plugin).then(|| plugin.clone())
     }
 
     /// Live module `live` was kept as plugin `name`, and keys that were about it still are.

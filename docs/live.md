@@ -219,6 +219,8 @@ A key counts in normal mode unless you put `insert:` or `select:` in front. The 
 
 A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. The shortcuts for copy, cut and paste count too. Your yes holds until you undo the change or end the session. If you hand the work to another agent, the keys go.
 
+When a module goes, the keys that ran its commands do again what they did before. They are not kept either. If the client adds the module again, they work again.
+
 Your yes is only about what you were shown. If you later bind the same key in `config.mr`, choose another keymap or add a plugin that uses it, the key does what you set up. Zeile then asks whether the client may take it again. The other keys of the client go on. This is the same for the keys of a live module.
 
 A client cannot take `Escape`, or a key that saves, undoes, deletes a character, quits, opens the command palette or gives you back a working Zeile. If one key of a request is wrong, none of them changes.

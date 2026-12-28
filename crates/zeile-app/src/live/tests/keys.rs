@@ -935,3 +935,39 @@ fn enter_over_a_marked_region_asks_even_for_the_same_command() {
     }
     assert_eq!(w.c.ws.active_text().unwrap().to_string(), "ab\n");
 }
+
+#[test]
+fn a_key_without_its_module_gives_way_and_is_not_kept() {
+    let mut w = Window::open("keys-target-gone");
+    let mut agent = w.granted("Agent", INTERFACE);
+    w.module(
+        &mut agent,
+        put("binder", &binder(""), None, LivePlace::Right),
+    );
+    let before = w.bound("d");
+    let keys = [("C-y", Some("binder:mark")), ("d", Some("binder:mark"))];
+    w.binds(&mut agent, &keys);
+    w.say_yes();
+    w.frame();
+    let mark = Some("plugin_command:live_binder:mark");
+    assert_eq!(w.bound("d").as_deref(), mark);
+    let name = "binder".to_owned();
+    w.call(&mut agent, LiveRequest::Remove { name }).unwrap();
+    w.frame();
+    assert_eq!(w.bound("C-y"), None);
+    assert_eq!(w.bound("d"), before, "what was there before works again");
+    keep(&mut w);
+    assert!(!w.config().contains("binder"), "{}", w.config());
+    let status = w.c.ws.status().unwrap().text.clone();
+    assert!(
+        status.contains("`C-y`") && status.contains("`d`"),
+        "{status}"
+    );
+    // The keys come back with the module.
+    w.module(
+        &mut agent,
+        put("binder", &binder(""), None, LivePlace::Right),
+    );
+    w.frame();
+    assert_eq!(w.bound("d").as_deref(), mark);
+}

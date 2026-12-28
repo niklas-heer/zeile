@@ -301,11 +301,16 @@ impl Controller {
         }
     }
 
-    /// Running plugins that change keys or commands, by name, with their generation.
+    /// Running plugins that change keys or commands, by name, with their generation. A live
+    /// key can run a command of any plugin, so all of them count while there is one.
     fn layered_plugins(&self) -> impl Iterator<Item = (&str, u64)> {
+        let any = self.has_live_keys();
         self.plugins
             .active_plugins()
-            .filter(|p| p.module.as_ref().is_some_and(|m| overrides(&m.extensions)))
+            .filter(move |p| {
+                let spec = p.module.as_ref().map(|m| &m.extensions);
+                spec.is_some_and(|spec| any || overrides(spec))
+            })
             .filter(|p| self.extension(&p.name).is_some())
             .map(|p| (p.name.as_str(), p.generation))
     }
