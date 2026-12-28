@@ -13,7 +13,7 @@ for (const host of [current, previous]) {
     assert.equal(response.status, 200, host);
     assert.ok(registry.equals(Buffer.from(await response.arrayBuffer())), 'Registry mismatch on ' + host);
 }
-for (const path of ['/', '/docs/', '/docs/v1.2.0/api/', '/watch/?t=160', '/gallery/?q=a%20b&category=all']) {
+for (const path of ['/', '/changelog/', '/docs/', '/docs/v1.2.0/api/', '/watch/?t=160', '/gallery/?q=a%20b&category=all']) {
     const old = await get(previous + path, {method:'HEAD'});
     assert.ok([302,308].includes(old.status), path);
     assert.equal(old.headers.get('location'), current + path);

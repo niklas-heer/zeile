@@ -882,11 +882,9 @@ exit "$(cat end-$n)"
 "#;
 
         fn new(name: &str) -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let (dir, mut c) = studio(name);
             let agent = dir.join("agent");
-            std::fs::write(&agent, Self::AGENT).unwrap();
-            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::test_script::write_script(&agent, Self::AGENT);
             c.start_live(&dir).unwrap();
             c.open_agent_studio();
             c.agents.prefs.paths.insert("claude".into(), agent);

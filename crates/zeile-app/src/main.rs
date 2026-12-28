@@ -239,6 +239,10 @@ fn scene_theme(raw: &[String]) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[cfg(test)]
+#[path = "../../zeile-services/tests/script/mod.rs"]
+mod test_script;
+
 /// A fresh, empty directory under the system temp dir for one test.
 #[cfg(test)]
 pub(crate) fn test_dir(name: &str) -> PathBuf {

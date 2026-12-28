@@ -1,0 +1,77 @@
+{
+  "v1.8.0": {
+    "title": "Clipboard, mouse and screen readers",
+    "image": "/assets/v18/select.webp",
+    "alt": "Seven lines of a Rust function selected with the mouse in Zeile"
+  },
+  "v1.7.1": {"title": "Two security fixes"},
+  "v1.7.0": {
+    "title": "Change the editor while you use it",
+    "summary": "Ask your coding agent for a change to Zeile and try it in the window you are working in. Keep it or undo it.",
+    "image": "/assets/v17/live.webp",
+    "alt": "A focus timer that Claude Code added to a panel next to a Python file, with buttons to undo or keep it"
+  },
+  "v1.6.0": {
+    "title": "Compare models on your own work",
+    "summary": "Give one task to several models and compare their answers, time and cost. Find any shortcut by action or key.",
+    "image": "/assets/v16/models.webp",
+    "alt": "The Agent Studio model picker with reasoning and comparison controls"
+  },
+  "v1.5.0": {
+    "title": "Choose a model for every thread",
+    "summary": "See which agents are installed, pick a model for each conversation and queue a follow-up while an agent works.",
+    "image": "/assets/v15/agent.webp",
+    "alt": "Agent Studio with threads from three projects and a command waiting for approval"
+  },
+  "v1.4.0": {
+    "title": "Update from the Mac app",
+    "summary": "The Mac app can check for new versions and install them. Homebrew and Arch Linux have packages too."
+  },
+  "v1.3.0": {
+    "title": "Coding agents across projects",
+    "image": "/assets/v13/providers.webp",
+    "alt": "The provider list in Agent Studio with installed agents and the ones that still need setup"
+  },
+  "v1.2.0": {
+    "title": "Tools with several panes",
+    "image": "/assets/v12/split.webp",
+    "alt": "The triage desk with a list of tickets on the left and details and notes on the right"
+  },
+  "v1.1.0": {
+    "title": "Change the Start Page and the pickers",
+    "image": "/assets/v11/workshop.webp",
+    "alt": "The source of a buffer switcher next to its live preview in the Inspector"
+  },
+  "v1.0.0": {"title": "Program your editor in Morrow"},
+  "v0.14.0": {
+    "title": "Try and share a whole setup",
+    "image": "/assets/v014/environments.webp",
+    "alt": "The list of environments with the theme, keymap and plugin permissions of the Writer setup"
+  },
+  "v0.13.0": {
+    "title": "Drag a chart to edit a table",
+    "image": "/assets/v013/charts.webp",
+    "alt": "Two bar charts inside a quarterly Markdown report"
+  },
+  "v0.12.0": {"title": "Rewrite the toolbar and status line"},
+  "v0.11.0": {"title": "Change the file switcher while Zeile runs"},
+  "v0.10.0": {
+    "title": "Text files with their own interface",
+    "image": "/assets/v010/pulse.webp",
+    "alt": "A habit tracker with clickable weekdays, drawn from the text file week.pulse"
+  },
+  "v0.9.0": {
+    "title": "Change how Zeile lists your files",
+    "image": "/assets/v09/board.webp",
+    "alt": "A task board with three columns, built from a Markdown checklist"
+  },
+  "v0.8.0": {"line": "Notes that show live code from your project, reopening your last projects, and a compact mode."},
+  "v0.7.0": {"line": "Morrow 1.0. See how a change affects a plugin before you use it, and turn a recording into a test."},
+  "v0.6.0": {"line": "Agent Studio, and keymaps for people who come from VS Code or Zed."},
+  "v0.5.1": {"line": "A signed Mac app and a launcher entry on Linux."},
+  "v0.5.0": {"line": "A new workspace layout, the Git Workbench, code reviews and Config Studio."},
+  "v0.4.0": {"line": "A task board for agents, a project switcher, a terminal, local statistics and a plugin manager."},
+  "v0.3.0": {"line": "Org mode, wiki links, a knowledge graph and zen mode."},
+  "v0.2.0": {"line": "Four keymaps, 42 themes with a picker, and the Inspector."},
+  "v0.1.0": {"line": "The first version. Helix editing, live Markdown with Mermaid diagrams, and plugins in Morrow."}
+}

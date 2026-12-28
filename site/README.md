@@ -10,6 +10,12 @@ Edit the [manual](docs/manual.html), [lessons](docs/learn.html), [help](docs/hel
 
 The current workspace version owns `/docs/` and its versioned URL. Older guides and manuals come from release tags. For releases before the first manual the site shows the tagged README. Search stays within the selected version. Historical builds never execute code from a tag.
 
+### Add a release to the changelog
+
+The generator builds the [changelog](https://zeile.nheer.io/changelog/) from the notes in [docs/releases](../docs/releases/). Write the notes for a new version there, then add its title to [changelog.json](docs/changelog.json). Add a picture with `image` and `alt` if one helps. Add a `summary` if the notes start with a heading. The build stops if a version has no title. Point the “What’s new” link on the homepage to the new entry.
+
+The page leaves out the section “Install or upgrade” and links to the download page instead. Its dates come from the release tags.
+
 ### Preserve the reference for each release
 
 Before tagging, run `node site/docs/build.mjs --archive` from the repository root after installing the locked site dependencies. Commit the matching file under `site/docs/archive/` with the release. Repeat the export if the reference, example sources or tutorial changes before publication.

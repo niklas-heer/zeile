@@ -421,7 +421,6 @@ mod tests {
 #[test]
 #[cfg(unix)]
 fn paginated_codex_catalog_only_sends_metadata_requests() {
-    use std::os::unix::fs::PermissionsExt;
     let path = std::env::temp_dir().join(format!(
         "zeile-model-stub-{}-{}",
         std::process::id(),
@@ -430,13 +429,9 @@ fn paginated_codex_catalog_only_sends_metadata_requests() {
             .unwrap()
             .as_nanos()
     ));
-    let mut stub = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    stub.write_all(
-        br#"#!/bin/sh
+    crate::test_support::write_script(
+        &path,
+        r#"#!/bin/sh
 set -eu
 [ "$1" = app-server ]
 read -r init
@@ -450,11 +445,7 @@ read -r two
 case "$two" in *page2*) ;; *) exit 3 ;; esac
 echo '{"id":2,"result":{"data":[{"model":"beta"},{"model":"alpha"},{"model":"--flag"}]}}'
 "#,
-    )
-    .unwrap();
-    stub.set_permissions(std::fs::Permissions::from_mode(0o700))
-        .unwrap();
-    drop(stub);
+    );
     let result = discover_agent_models("codex", Some(&path));
     std::fs::remove_file(path).unwrap();
     assert_eq!(result.unwrap(), ["alpha", "beta"]);

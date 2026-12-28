@@ -1,13 +1,14 @@
 //! Turns of agents that may change the running editor, against stand-in programs.
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zeile_services::{
     AgentRunRequest, AgentStreamEvent, LiveLink, ServiceHub, ServiceHubConfig, ServiceReply,
 };
+
+mod script;
 
 const TOKEN: &str = "5ecre7-0f-0ne-turn";
 
@@ -23,8 +24,7 @@ impl Dir {
 
     fn script(&self, body: &str) -> PathBuf {
         let path = self.0.join("agent");
-        std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        script::write_script(&path, &format!("#!/bin/sh\nset -eu\n{body}"));
         path
     }
 
