@@ -948,12 +948,8 @@ fn category_section(
 }
 
 fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor, stacked: bool) -> El {
-    // The small ones have room at the side in any window.
-    let small = matches!(
-        d.control,
-        SettingControl::Toggle | SettingControl::Stepper { .. }
-    );
-    let stacked = stacked && !small;
+    // A switch has room at the side in any window.
+    let stacked = stacked && !matches!(d.control, SettingControl::Toggle);
     let focused = v.focused_setting_id.as_deref() == Some(d.id);
     let id = d.id.to_owned();
     let look = t.row_look(focused);

@@ -313,7 +313,8 @@ fn settings_and_their_controls_keep_apart() {
             let about = zeile_protocol::SETTINGS_CATALOG.iter().find(|d| d.id == id);
             let about = text(&all, about.unwrap().description);
             let control = el(&all, control);
-            assert_apart(&[about.clone(), control.clone()], size);
+            let name = text(&all, id);
+            assert_apart(&[name, about.clone(), control.clone()], size);
             let card = el(&all, &format!("setting-{id}"));
             for part in [&about, &control] {
                 assert!(
