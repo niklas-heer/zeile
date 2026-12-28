@@ -2,7 +2,7 @@
 
 **Zeile is a native Rust editor you can program in [Morrow](https://github.com/morrow-lang/morrow).** Start with a shortcut. Build a panel when you need more room. Give it a command, a mode and a place in the editor.
 
-[Design a plugin in your browser](https://zeile.nheer.io/#studio) · [What’s new in 1.7.1](docs/releases/v1.7.1.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.io/docs/)
+[Design a plugin in your browser](https://zeile.nheer.io/#studio) · [What’s new in 1.8.0](docs/releases/v1.8.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.io/docs/)
 
 <a href="https://youtu.be/-THCfU3mV8U"><img src="site/public/assets/film-v1/watch.webp" width="560" alt="Watch Why I built Zeile, a 4 minute 35 second film by Niklas Heer"></a>
 
@@ -14,12 +14,12 @@ Upgrading? Keep your settings and plugins. The [compatibility guide](docs/compat
 
 | Platform | How to get Zeile |
 | --- | --- |
-| Linux x86-64, glibc 2.39+ | [Download the archive](https://github.com/niklas-heer/zeile/releases/download/v1.7.1/zeile-v1.7.1-x86_64-unknown-linux-gnu.tar.gz) and [SHA256SUMS](https://github.com/niklas-heer/zeile/releases/download/v1.7.1/SHA256SUMS). Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. |
+| Linux x86-64, glibc 2.39+ | [Download the archive](https://github.com/niklas-heer/zeile/releases/download/v1.8.0/zeile-v1.8.0-x86_64-unknown-linux-gnu.tar.gz) and [SHA256SUMS](https://github.com/niklas-heer/zeile/releases/download/v1.8.0/SHA256SUMS). Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. |
 | Arch Linux and Omarchy | Enable the signed [nheer repository](https://github.com/niklas-heer/arch-repo#quick-start), then run `sudo pacman -Syu nheer/zeile`. Use the same command to upgrade. |
-| macOS 14+ on Apple Silicon | [Download the signed and notarized app](https://github.com/niklas-heer/zeile/releases/download/v1.7.1/Zeile-1.7.1-1.zip) or [the command-line archive](https://github.com/niklas-heer/zeile/releases/download/v1.7.1/zeile-v1.7.1-aarch64-apple-darwin.tar.gz). [Verify the checksum](docs/releases/v1.7.1.md#install-or-upgrade) before opening it. |
+| macOS 14+ on Apple Silicon | [Download the signed and notarized app](https://github.com/niklas-heer/zeile/releases/download/v1.8.0/Zeile-1.8.0-1.zip) or [the command-line archive](https://github.com/niklas-heer/zeile/releases/download/v1.8.0/zeile-v1.8.0-aarch64-apple-darwin.tar.gz). [Verify the checksum](docs/releases/v1.8.0.md#install-or-upgrade) before opening it. |
 | Homebrew on Apple Silicon | Run `brew install --cask niklas-heer/tap/zeile` for the app and CLI, or `brew install --formula niklas-heer/tap/zeile` for the CLI alone. |
 
-**Downloaded the Mac app?** Move it to Applications and choose **Zeile → Install zeile Command in PATH…**. The command in `~/.local/bin` points to the app and follows its updates. Choose **Check for Updates…** or turn on automatic checks in the Zeile menu. If the menu item is missing in an older version, download 1.7 and replace the app in Applications.
+**Downloaded the Mac app?** Move it to Applications and choose **Zeile → Install zeile Command in PATH…**. The command in `~/.local/bin` points to the app and follows its updates. Choose **Check for Updates…** or turn on automatic checks in the Zeile menu. If the menu item is missing in an older version, download 1.8 and replace the app in Applications.
 
 **Installed with Homebrew?** Use `brew upgrade --cask zeile` or `brew upgrade --formula zeile` to match your installation. [See the upgrade guide](docs/compatibility.md#update-your-installation).
 
@@ -34,10 +34,10 @@ cargo build --locked --release -p zeile-app
 
 ## Learn Zeile
 
-- [Build your first plugin](https://zeile.nheer.io/docs/v1.7.1/learn/). Choose a step size, download a working counter and run its test in Zeile.
-- [Find a shortcut](https://zeile.nheer.io/docs/v1.7.1/keys/) in any of the six presets.
-- [Search the Morrow API](https://zeile.nheer.io/docs/v1.7.1/api/) for a function, record field or permission.
-- [Troubleshoot a plugin](https://zeile.nheer.io/docs/v1.7.1/help/) or choose an earlier version in the [documentation](https://zeile.nheer.io/docs/).
+- [Build your first plugin](https://zeile.nheer.io/docs/v1.8.0/learn/). Choose a step size, download a working counter and run its test in Zeile.
+- [Find a shortcut](https://zeile.nheer.io/docs/v1.8.0/keys/) in any of the six presets.
+- [Search the Morrow API](https://zeile.nheer.io/docs/v1.8.0/api/) for a function, record field or permission.
+- [Troubleshoot a plugin](https://zeile.nheer.io/docs/v1.8.0/help/) or choose an earlier version in the [documentation](https://zeile.nheer.io/docs/).
 
 ## Ask for a change
 
@@ -108,7 +108,7 @@ Run `zeile --scene charts` and drag a bar in the quarterly report. Zeile preview
 
 This board is a [Morrow plugin](examples/task_board/src/task_board.mr). Click **Mark done** and it changes `- [ ]` to `- [x]` in the note. Close the board, undo the edit and the task reopens. The same plugin adds gutter marks, a status count and keys for moving between open tasks.
 
-Run the board in memory with Zeile 1.7.1. No project or plugin installation is needed.
+Run the board in memory with Zeile 1.8.0. No project or plugin installation is needed.
 
 ```sh
 zeile --scene board
@@ -120,7 +120,7 @@ Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers
 
 Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in parentheses or `s` to sort selected lines and remove duplicates. Press `Esc` and undo with `u`. All [ten editing commands](plugins/editing.mr) use the same public interface available to your plugins.
 
-The [programming guide](docs/programming.md) covers native controls, plugin commands and tool replacements. You can replace 25 tools in Zeile 1.7.1. You can [edit the Start Page and pickers](docs/workshop.md#change-the-start-page-and-pickers) in Morrow. Or [design a panel in the browser](https://zeile.nheer.io/#studio), choose **Save .mr** and open the file in Zeile.
+The [programming guide](docs/programming.md) covers native controls, plugin commands and tool replacements. You can replace 25 tools in Zeile 1.8.0. You can [edit the Start Page and pickers](docs/workshop.md#change-the-start-page-and-pickers) in Morrow. Or [design a panel in the browser](https://zeile.nheer.io/#studio), choose **Save .mr** and open the file in Zeile.
 
 [Press F6 to reach the sidebar](docs/accessibility.md). Tab through the controls, press Enter to run one, then press F6 again to resize the panel with the arrow keys. Escape returns to your selection.
 
