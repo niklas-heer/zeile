@@ -345,7 +345,7 @@ impl Controller {
             && let Err(why) = self.check_writes(plugin, &run.result.writes, seen)
         {
             run.result.writes.clear();
-            run.result.toasts = self.plugins.advice_failed(plugin, &why);
+            run.result.toasts = self.plugins.advice_refused(plugin, run.before.take(), &why);
             run.call_original = limits.allow_original;
             failed = Some(why);
         }

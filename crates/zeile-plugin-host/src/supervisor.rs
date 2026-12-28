@@ -515,6 +515,8 @@ pub struct AdviceRun {
     /// failed (trap, fuel, wall clock, decode), or when it was skipped (busy, held,
     /// unapproved, or disabled). Always `false` when `allow_original` is `false`.
     pub call_original: bool,
+    /// The state before a run that succeeded and changed it, for [`PluginSupervisor::advice_refused`].
+    pub before: Option<StateEnvelope>,
     /// Wall-clock time spent inside `dispatch_advice`.
     pub took: Duration,
 }
@@ -1611,6 +1613,7 @@ impl PluginSupervisor {
         let skip = || AdviceRun {
             result: DispatchResult::default(),
             call_original: limits.allow_original,
+            before: None,
             took: started.elapsed(),
         };
         let Self {
@@ -1679,6 +1682,7 @@ impl PluginSupervisor {
                         true
                     }
                 });
+                let before = (loaded.state != state).then(|| loaded.state.clone());
                 loaded.set_state(state);
                 loaded.view_dirty = true;
                 loaded.last_error = None;
@@ -1692,6 +1696,7 @@ impl PluginSupervisor {
                         error: None,
                     },
                     call_original,
+                    before,
                     took: started.elapsed(),
                 }
             }
@@ -1708,16 +1713,30 @@ impl PluginSupervisor {
                         error: Some(msg),
                     },
                     call_original: limits.allow_original,
+                    before: None,
                     took: started.elapsed(),
                 }
             }
         }
     }
 
-    /// Count a failed advice run of `plugin`: one of [`Self::dispatch_advice`], or one whose
-    /// writes the app cannot apply. The third within [`ADVICE_FAULT_WINDOW`] switches advice
-    /// off and answers with the notice about it.
-    pub fn advice_failed(&mut self, plugin: &str, why: &str) -> Vec<UiToast> {
+    /// The app cannot apply what a run of [`Self::dispatch_advice`] wants to write, so it counts
+    /// as failed and `plugin` goes back to the state `before`.
+    pub fn advice_refused(
+        &mut self,
+        plugin: &str,
+        before: Option<StateEnvelope>,
+        why: &str,
+    ) -> Vec<UiToast> {
+        if let Some((loaded, before)) = self.plugins.get_mut(plugin).zip(before) {
+            loaded.set_state(before);
+        }
+        self.advice_failed(plugin, why)
+    }
+
+    /// Count a failed advice run of `plugin`. The third within [`ADVICE_FAULT_WINDOW`]
+    /// switches advice off and answers with the notice about it.
+    fn advice_failed(&mut self, plugin: &str, why: &str) -> Vec<UiToast> {
         let Some(loaded) = self.plugins.get_mut(plugin) else {
             return Vec::new();
         };

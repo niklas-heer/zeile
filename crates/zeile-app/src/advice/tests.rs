@@ -569,6 +569,30 @@ fn an_edit_batch_that_does_not_fit_leaves_the_command_to_run() {
 }
 
 #[test]
+fn a_plugin_forgets_a_run_whose_writes_are_refused() {
+    let mut e = Editor::open("advice-forgets", "ébc");
+    let declared = format!("advice: [{}]", advice("delete_selection", "Instead", "act"));
+    let state = |e: &Editor| e.c.plugins.plugin("forgets").unwrap().state.json.clone();
+    // The first place is inside a character, the second is not.
+    for (at, remembers) in [(1, false), (2, true)] {
+        let act = format!(
+            r#"editor.Event::Action(_) => {{
+                let item = editor.TextEdit(start_byte: {at}, end_byte: {at}, insert: "x")
+                let _ = editor.edit(editor.EditBatch(buffer_id: editor.buffer_id(), edits: [item]))
+                editor.StateEnvelope(json: "after")
+            }},
+            _ => state,"#
+        );
+        e.install("forgets", &source(&declared).replace(ACTIONS, &act));
+        let before = state(&e);
+        assert_ne!(before, "after");
+        e.keys("d");
+        assert_eq!(state(&e) == "after", remembers, "{:?}", e.c.ws.status());
+        e.undo();
+    }
+}
+
+#[test]
 fn one_write_that_cannot_be_made_drops_them_all() {
     let mut e = Editor::open("advice-writes", "ébc");
     let select = |at: usize| {
