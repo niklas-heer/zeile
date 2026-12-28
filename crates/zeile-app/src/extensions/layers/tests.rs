@@ -293,3 +293,17 @@ fn the_pause_key_ends_every_chord_and_a_typing_filter() {
     e.keys("“");
     assert_eq!(e.text(), "\"““bc");
 }
+
+/// `:` answers the quit question with the command line, whatever a plugin made of it.
+#[test]
+fn a_remapped_colon_changes_nothing_behind_the_quit_question() {
+    let mut e = Editor::open("quit-colon", "abc");
+    e.plugin("remap", r#"keys: [":": "delete_selection"]"#);
+    e.keys("ix");
+    e.c.handle_key(KeyInput::new(LogicalKey::Escape));
+    assert!(!e.c.on_close_request());
+    let before = e.text();
+    e.keys(":");
+    assert_eq!(e.text(), before);
+    assert!(e.c.ws.command_line().is_some() && e.c.quit_confirm().is_none());
+}

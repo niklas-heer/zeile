@@ -3087,9 +3087,9 @@ impl Controller {
     }
 
     /// Keys while the unsaved-changes confirmation is up: `q` discards and quits, Esc
-    /// cancels. A chord with Ctrl, Alt or Super, and `:` where it opens the command line,
-    /// dismiss it and reach the editor, so `:w` works. Every other key does nothing, as nobody
-    /// sees what it would do behind the question.
+    /// cancels, and `:` opens the command line for `:w`, whatever it is bound to. A chord with
+    /// Ctrl, Alt or Super dismisses it and reaches the editor. Every other key does nothing, as
+    /// nobody sees what it would do behind the question.
     fn quit_confirm_key(&mut self, key: KeyInput) -> Option<bool> {
         self.quit_confirm.as_ref()?;
         let plain = !key.ctrl && !key.alt && !key.super_key;
@@ -3102,11 +3102,13 @@ impl Controller {
                 self.decide_quit(false);
                 Some(true)
             }
-            (_, Some(':')) if plain && self.ws.mode() != Mode::Insert => {
+            (_, Some(':')) if plain => {
                 self.quit_confirm = None;
                 self.studio.drawer.focused = false;
+                let out = self.ws.execute_command(CommandId::CommandMode);
+                self.handle_outcome(out);
                 self.bump();
-                None
+                Some(true)
             }
             _ if plain => Some(true),
             _ => {
