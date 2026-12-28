@@ -81,6 +81,13 @@ impl ToastQueue {
         Some(self.items.remove(index))
     }
 
+    /// Drops the toasts that `gone` picks.
+    pub(crate) fn drop_where(&mut self, gone: impl Fn(&UiToast) -> bool) {
+        while let Some(i) = self.items.iter().position(&gone) {
+            self.remove(i);
+        }
+    }
+
     /// Drops the toasts whose time is up. Returns true when any went.
     pub(crate) fn expire(&mut self, now: Instant) -> bool {
         let before = self.items.len();

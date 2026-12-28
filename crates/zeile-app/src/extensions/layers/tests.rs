@@ -145,6 +145,8 @@ fn the_pause_key_takes_everything_of_plugins_away_and_brings_it_back() {
 
     pause(&mut e);
     assert!(!e.c.suspended());
+    // Not next to a toast that says the opposite.
+    assert_eq!(e.toasts(), ["Changes of plugins are back"]);
     assert_eq!(bound(&e, Mode::Normal, "C-y").as_deref(), Some("undo"));
     assert_eq!(bound(&e, Mode::Normal, "C-g").as_deref(), Some("undo"));
     e.keys("d");

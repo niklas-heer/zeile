@@ -59,6 +59,10 @@ impl Layers {
 
 type Problem = (Severity, String);
 
+/// What the toasts of the emergency key say, each in place of the other.
+const SUSPENDED: &str = "Only your own setup is on";
+const RESUMED: &str = "Changes of plugins are back";
+
 /// How the person switches everything off, as the window names it.
 pub(super) const WAY_OUT: &str = if cfg!(target_os = "macos") {
     "⌃⌥Esc"
@@ -421,7 +425,7 @@ impl Controller {
         }
         self.settle_layers();
         self.settle_suspension(
-            "Only your own setup is on",
+            SUSPENDED,
             &format!(
                 "Styles, keys, modes, commands and popups of plugins and live sessions are off. \
                  {WAY_OUT} brings them back."
@@ -437,13 +441,13 @@ impl Controller {
             self.resume_live();
         }
         self.settle_layers();
-        self.settle_suspension(
-            "Changes of plugins are back",
-            &format!("{WAY_OUT} switches them off again."),
-        );
+        self.settle_suspension(RESUMED, &format!("{WAY_OUT} switches them off again."));
     }
 
     fn settle_suspension(&mut self, title: &str, detail: &str) {
+        // The other half of the switch no longer holds.
+        self.toasts
+            .drop_where(|t| t.title == SUSPENDED || t.title == RESUMED);
         self.toast("info", title, detail);
         self.status(Severity::Info, format!("{title}. {detail}"));
         self.publish_surfaces();
