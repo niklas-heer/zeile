@@ -117,7 +117,7 @@ To restore the classic arrangement, delete the `layout` field. You can also set 
 
 ## The Config Studio and your layout
 
-You edit `layout` in `config.mr` itself. The Config Studio has no controls for it, but it keeps your layout. When you change another setting there, Zeile rewrites `config.mr` and writes `layout` back with the fields you changed. Before it replaces the file, it checks that the new file loads to the same settings. A hand-written `config.mr` is first copied to `config.mr.bak`.
+You edit `layout` in `config.mr` itself. The Config Studio has no controls for it, but it keeps your layout. When you change another setting there, Zeile rewrites `config.mr` and writes `layout` back with the fields you changed. Before it replaces the file, it checks that the new file loads to the same settings. A hand-written `config.mr` is first copied to `config.mr.bak`, or to `config.mr.bak2` and so on when there is a backup with other text.
 
 ## Keep several tools open
 

@@ -5084,6 +5084,18 @@ mod wave6c {
             original,
             "the first backup stays"
         );
+        assert!(!dir.join("config.mr.bak2").exists(), "it is the same text");
+        assert!(studio(&c).was_handwritten, "the words about it stay");
+
+        // Another text of the user's is not lost either.
+        let other = original.replace("15", "17");
+        std::fs::write(&config, &other).unwrap();
+        c.reload_config();
+        set(&mut c, SettingsCmd::Toggle("indent_guides".into()));
+        assert!(has_toast(&c, "info", BACKUP_TOAST));
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read("config.mr.bak"), original);
+        assert_eq!(read("config.mr.bak2"), other);
         assert!(is_rendered_config_mr(
             &std::fs::read_to_string(&config).unwrap()
         ));
