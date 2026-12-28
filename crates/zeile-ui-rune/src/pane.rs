@@ -257,7 +257,9 @@ fn tab(
                 .help_when_truncated(tab.title.clone()),
         )
         .child(trailing);
-    if tab.active {
+    // The line belongs to the built-in shape. On a painted or rounded tab it would stick out.
+    let own_shape = look.now().bg.is_some() || look.now().radius.is_some();
+    if tab.active && !own_shape {
         let underline = el()
             .key(format!("tab-underline-{}", pane_id.0))
             .pin(Some(0.0), None, Some(0.0), Some(0.0))

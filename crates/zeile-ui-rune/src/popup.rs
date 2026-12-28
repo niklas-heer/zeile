@@ -217,7 +217,14 @@ impl Ink {
     }
 }
 
-/// The letters `ranges` of `label` that match what was typed: `popup.match`.
+/// The text colour of a palette row whose style also paints its background. Built-in colours
+/// could vanish on that, so what the row holds takes this one.
+pub(crate) fn row_ink(t: &Theme, selected: bool) -> Option<Color> {
+    let row = t.part_when(Part::PaletteRow, PartState::Selected, selected);
+    row.bg.and(row.fg).map(paint)
+}
+
+/// The letters `ranges` of `label` in a palette row that match what was typed: `popup.match`.
 pub(crate) fn match_spans(
     t: &Theme,
     label: &str,
@@ -225,17 +232,12 @@ pub(crate) fn match_spans(
     selected: bool,
 ) -> Vec<Span> {
     let style = t.part_when(Part::PopupMatch, PartState::Selected, selected);
+    let ink = row_ink(t, selected).unwrap_or(t.accent);
     ranges
         .iter()
         .filter(|(s, e)| s < e && *e <= label.len())
         .filter(|(s, e)| label.is_char_boundary(*s) && label.is_char_boundary(*e))
-        .map(|&(s, e)| {
-            face(
-                Span::new(s, e).color(t.accent).weight(700.0),
-                style,
-                t.accent,
-            )
-        })
+        .map(|&(s, e)| face(Span::new(s, e).color(ink).weight(700.0), style, ink))
         .collect()
 }
 
@@ -589,6 +591,20 @@ mod tests {
         let plain = Theme::from_palette(&ThemePalette::dark());
         let built = Span::new(0, 2).color(plain.accent).weight(700.0);
         assert_eq!(match_spans(&plain, "save", &[(0, 2)], true), [built]);
+    }
+
+    #[test]
+    fn matching_letters_stay_readable_on_a_painted_row() {
+        let t = theme(vec![StyleRule {
+            part: "popup.row".into(),
+            state: "selected".into(),
+            bg: "$accent".into(),
+            fg: "#ffffff".into(),
+            ..StyleRule::default()
+        }]);
+        let color = |selected| match_spans(&t, "save", &[(0, 2)], selected)[0].color;
+        assert_eq!(color(true), Some(Color::srgb_u8(255, 255, 255)));
+        assert_eq!(color(false), Some(t.accent));
     }
 
     #[test]

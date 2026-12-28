@@ -395,7 +395,10 @@ fn no_style_hides_what_enter_runs() {
         host.set_popup("command_palette", Box::new(draw));
         styled(&mut host, rules);
         let rt = open("command_palette", host);
-        (text(&rt, "save 20").text_color, el(&rt, "picker-row-20").rect)
+        (
+            text(&rt, "save 20").text_color,
+            el(&rt, "picker-row-20").rect,
+        )
     };
     let mut hidden = rule("palette.row", "selected");
     hidden.fg = "#00000000".into();

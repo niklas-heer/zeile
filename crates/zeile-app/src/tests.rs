@@ -3756,7 +3756,7 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        43,
+        44,
         "all headless scenes including the programmable editor examples"
     );
 

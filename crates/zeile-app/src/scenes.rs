@@ -48,6 +48,7 @@ pub const SCENES: &[&str] = &[
     "start",
     "whichkey",
     "light",
+    "clay",
     "git_workbench",
     "settings",
     "reviews",
@@ -443,6 +444,7 @@ pub fn apply(c: &mut Controller, name: &str) {
         }
         "whichkey" => whichkey(c),
         "light" => light(c),
+        "clay" => clay(c),
         "git_workbench" => git_workbench(c),
         "settings" => settings(c),
         "reviews" => reviews(c),
@@ -1055,6 +1057,20 @@ fn whichkey(c: &mut Controller) {
 fn light(c: &mut Controller) {
     code(c);
     let _ = c.set_theme("zeile-light");
+}
+
+/// The file picker over the code scene, with every part in the look of `examples/clay`.
+fn clay(c: &mut Controller) {
+    palette(c);
+    c.show_sidebar("outline");
+    let look = zeile_protocol::eval_config(include_str!("../../../examples/clay/config.mr"));
+    let look = look.expect("the example is valid");
+    let next = zeile_protocol::EditorConfig {
+        theme: look.theme,
+        style: look.style,
+        ..c.config.config().clone()
+    };
+    c.use_config(&next);
 }
 
 /// The unstaged change to `src/config.rs` in the workbench scene, as `git diff` prints it.

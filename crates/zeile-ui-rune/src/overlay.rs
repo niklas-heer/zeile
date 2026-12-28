@@ -185,6 +185,9 @@ fn prefix_hints(t: &Theme) -> El {
     r
 }
 
+const PREVIEW_W: f32 = 420.0;
+const PREVIEW_GAP: f32 = 10.0;
+
 /// The unified palette: files, commands, and buffers behind one query, with a live
 /// preview beside the list in wide windows.
 fn picker(
@@ -204,12 +207,19 @@ fn picker(
         .as_ref()
         .filter(|_| window.0 >= PREVIEW_MIN_WINDOW_W);
     // A styled width is that of the whole card; the list gives way, the preview does not.
-    let beside = if preview.is_some() { 420.0 } else { 0.0 };
+    let beside = if preview.is_some() {
+        PREVIEW_W + PREVIEW_GAP
+    } else {
+        0.0
+    };
     let look = t.part(Part::Palette);
-    let list_w = look.width.map_or(620.0, |w| {
-        let pad = look.pad_x.map_or(10.0, f32::from);
-        (f32::from(w) - 2.0 * pad - beside).max(120.0)
-    });
+    let pad = look.pad_x.map_or(10.0, f32::from);
+    let border = look.border_width.map_or(1.0, f32::from);
+    let edges = 2.0 * (pad.max(border));
+    let card_w = look
+        .width
+        .map_or(if preview.is_some() { 1060.0 } else { 640.0 }, f32::from);
+    let list_w = (card_w - edges - beside).max(120.0);
     let rows = window_of(p.rows.len(), p.selected, VISIBLE_ROWS);
     let doc = matches!(p.kind, PickerKind::Commands)
         .then(|| {
@@ -280,7 +290,7 @@ fn picker(
                     .truncate_head(),
             );
         if !r.category.is_empty() {
-            line = line.child(category_pill(t, &r.category));
+            line = line.child(category_pill(t, &r.category, crate::popup::row_ink(t, sel)));
         }
         if !r.hint.is_empty() {
             line = line.child(keycaps(t, &r.hint, &format!("picker-keys-{i}")));
@@ -301,10 +311,10 @@ fn picker(
         .children(
             matches!(p.kind, PickerKind::Commands | PickerKind::Files).then(|| prefix_hints(t)),
         );
-    let mut card = panel_card(t, "picker-card", list_w + beside + 20.0)
+    let mut card = panel_card(t, "picker-card", list_w + beside + edges)
         .card_look(t, Part::Palette, motion::MORPH)
         .child(header);
-    let body = row().w_full().gap(10.0).items_start().child(list);
+    let body = row().w_full().gap(PREVIEW_GAP).items_start().child(list);
     card = card.child(match preview {
         Some(pv) => body.child(preview_pane(t, pv, features)),
         None => body,
@@ -362,7 +372,7 @@ fn preview_pane(t: &Theme, pv: &PalettePreview, features: CodeFeatures) -> El {
     }
     col()
         .key("palette-preview")
-        .w(420.0)
+        .w(PREVIEW_W)
         .h(VISIBLE_ROWS as f32 * 31.0)
         .min_w(0.0)
         .radius(8.0)
@@ -623,8 +633,8 @@ fn category_tone(t: &Theme, category: &str) -> Color {
 }
 
 /// A small tonal pill naming a command's category.
-fn category_pill(t: &Theme, category: &str) -> El {
-    let tone = category_tone(t, category);
+fn category_pill(t: &Theme, category: &str, ink: Option<Color>) -> El {
+    let tone = ink.unwrap_or_else(|| category_tone(t, category));
     el().px(6.0)
         .h(17.0)
         .radius(5.0)

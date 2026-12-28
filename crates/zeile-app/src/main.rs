@@ -96,6 +96,7 @@ Options:
                            start      the start page: keymap homes, themes, projects
                            whichkey   the which-key sheet after `space`
                            light      the code scene in Zeile Light
+                           clay       every part restyled by the examples/clay config
                            git_workbench  the full-canvas Git Workbench with hunk controls
                            settings   the Config Studio with the live typography card
                            reviews    the Git Workbench's Reviews tab on a pull request

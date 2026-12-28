@@ -1,0 +1,45 @@
+import editor
+
+/// Zeile out of coloured clay: soft shapes, thick edges and a big round caret.
+pub pure fn config() -> editor.EditorConfig {
+    editor.EditorConfig(
+        theme: "zeile-light",
+        style: editor.StyleSheet(
+            tokens: [
+                "bg": "#fff6e9",
+                "chrome": "#ffd9b8",
+                "text": "#4a2f27",
+                "muted": "#8a6455",
+                "accent": "#e4572e",
+                "berry": "#b5179e",
+                "sea": "#1d7874",
+            ],
+            rules: [
+                editor.StyleRule(part: "toolbar", bg: "$chrome", height: 40),
+                editor.StyleRule(part: "tabs", bg: "$chrome", height: 40, gap: 6),
+                editor.StyleRule(part: "tabs.tab", radius: 14, fg: "$muted"),
+                editor.StyleRule(
+                    part: "tabs.tab", state: "selected",
+                    bg: "$accent", fg: "#ffffff", radius: 14, weight: 700,
+                ),
+                editor.StyleRule(part: "status", bg: "$sea", fg: "#ffffff", height: 34),
+                editor.StyleRule(part: "status.mode", bg: "#ffffff", fg: "$sea", radius: 10, weight: 800),
+                editor.StyleRule(part: "panel", bg: "#ffe8d2", fg: "$text"),
+                editor.StyleRule(part: "panel.row", radius: 10),
+                editor.StyleRule(part: "editor.caret", bg: "$accent", radius: 6),
+                editor.StyleRule(part: "editor.caret", state: "insert", shape: "bar", width: 5),
+                editor.StyleRule(part: "editor.gutter", fg: "$muted/60"),
+                editor.StyleRule(part: "editor.gutter", state: "selected", fg: "$accent", weight: 800),
+                editor.StyleRule(part: "syntax.keyword", fg: "$berry", weight: 800),
+                editor.StyleRule(part: "syntax.string", fg: "$sea"),
+                editor.StyleRule(part: "syntax.comment", fg: "$muted", italic: 1),
+                editor.StyleRule(
+                    part: "popup",
+                    bg: "#ffffff", fg: "$text", border: "$accent", border_width: 4, radius: 22,
+                ),
+                editor.StyleRule(part: "popup.row", radius: 12),
+                editor.StyleRule(part: "popup.row", state: "selected", bg: "$accent", fg: "#ffffff"),
+            ],
+        ),
+    )
+}

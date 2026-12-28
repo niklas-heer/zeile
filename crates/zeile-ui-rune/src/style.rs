@@ -159,8 +159,49 @@ impl Theme {
             (t.bg, t.surface_alt, t.active_row) = (tint(0.07), tint(0.1), tint(0.1));
             (t.raised, t.float) = (tint(0.13), tint(0.19));
         }
+        if let Some(bg) = style.bg.filter(|bg| bg.a == u8::MAX).map(paint) {
+            for tone in [
+                &mut t.success,
+                &mut t.warning,
+                &mut t.error,
+                &mut t.info,
+                &mut t.accent,
+                &mut t.number,
+                &mut t.function,
+                &mut t.string,
+                &mut t.type_,
+                &mut t.keyword,
+            ] {
+                *tone = legible(*tone, bg);
+            }
+        }
         Cow::Owned(t)
     }
+}
+
+/// `tone`, moved toward white or black until a sign in it can be told from `bg`.
+fn legible(tone: Color, bg: Color) -> Color {
+    const ENOUGH: f32 = 3.0;
+    let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+    let apart = |c: Color| {
+        let (a, b) = (light(c), light(bg));
+        a.max(b) / a.min(b)
+    };
+    if apart(tone) >= ENOUGH {
+        return tone;
+    }
+    // The end that is further away always gets there.
+    let end = if light(bg) < 0.18 { 1.0 } else { 0.0 };
+    let toward = |by: f32| Color {
+        r: tone.r + (end - tone.r) * by,
+        g: tone.g + (end - tone.g) * by,
+        b: tone.b + (end - tone.b) * by,
+        a: tone.a,
+    };
+    (1..=10)
+        .map(|step| toward(step as f32 / 10.0))
+        .find(|c| apart(*c) >= ENOUGH)
+        .unwrap_or_else(|| toward(1.0))
 }
 
 /// `top` wherever it differs from `rest`, and `under` everywhere else.
@@ -426,6 +467,35 @@ mod tests {
     use super::*;
     use crate::host::{StyleLayer, StyleOwner};
     use zeile_protocol::StyleRule;
+
+    #[test]
+    fn signs_stay_legible_on_any_painted_bar() {
+        let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+        for palette in [ThemePalette::dark(), ThemePalette::light()] {
+            let t = Theme::from_palette(&palette);
+            for bg in [
+                "#1d7874", "#ffffff", "#000000", "#e4572e", "#808080", "#ffd9b8",
+            ] {
+                let bar = PartStyle {
+                    bg: Rgba::parse(bg),
+                    fg: Rgba::parse("#ffffff"),
+                    ..PartStyle::PLAIN
+                };
+                let inside = t.inside(&bar);
+                let under = light(paint(bar.bg.unwrap()));
+                for tone in [inside.success, inside.warning, inside.error, inside.number] {
+                    let (a, b) = (light(tone).max(under), light(tone).min(under));
+                    assert!(a / b >= 3.0, "{bg}: {tone:?}");
+                }
+            }
+            // Without a background of its own a bar keeps every colour with a meaning.
+            let text_only = PartStyle {
+                fg: Rgba::parse("#ffffff"),
+                ..PartStyle::PLAIN
+            };
+            assert_eq!(t.inside(&text_only).success, t.success);
+        }
+    }
 
     #[test]
     fn a_token_recolours_what_derives_from_it_and_the_rest_stays() {
