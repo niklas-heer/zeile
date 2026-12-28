@@ -530,6 +530,9 @@ fn one_shot_commands_change_the_editor() {
     assert!(out.contains("key insert:C-j = move_down\n"), "{out}");
     let (_, out, _) = cli(&env, &["bind", "insert:C-j", "null"]);
     assert!(!out.contains("key "), "{out}");
+    let (code, out, _) = cli(&env, &["bind", "g", "k", "move_down"]);
+    assert_eq!(code, OK);
+    assert!(out.contains("key g k = move_down\n"), "{out}");
     let (code, out, _) = cli(&env, &["remove", "my_counter"]);
     assert_eq!((code, out.as_str()), (OK, "removed live_my_counter\n"));
 }

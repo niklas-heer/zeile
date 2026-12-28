@@ -605,9 +605,10 @@ impl Ask {
                 name: module(name)?,
             },
             ["style", setting, rest @ ..] if !rest.is_empty() => style_request(setting, rest)?,
-            ["bind", key, command] => LiveRequest::Bind {
+            // A sequence such as `g k` needs no quotes.
+            ["bind", keys @ .., command] if !keys.is_empty() => LiveRequest::Bind {
                 keys: BTreeMap::from([(
-                    (*key).to_owned(),
+                    keys.join(" "),
                     (*command != "null").then(|| (*command).to_owned()),
                 )]),
             },
