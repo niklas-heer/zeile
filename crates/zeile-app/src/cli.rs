@@ -14,7 +14,7 @@ use zeile_core::{Keymap, KeymapPreset};
 use zeile_plugin_host::authoring::KeysOver;
 use zeile_plugin_host::{
     CapabilityLockfile, ConfigManager, ExploreSummary, HostSnapshot, PluginBrokerPolicy,
-    PluginImpactSummary, PluginSupervisor, binding_target, explore_resolved,
+    PluginImpactSummary, PluginSupervisor, explore_resolved,
 };
 use zeile_services::{StatsPeriod, StatsStore, WrappedReport};
 
@@ -666,21 +666,24 @@ fn with_fields(mut json: Value, fields: &[(&str, Value)]) -> Value {
     json
 }
 
-/// The keymap a plugin's keys lie on: the home from `config.mr` with the bindings that are not
-/// the ones every config starts with.
-fn own_keymap(config: &ConfigManager) -> Keymap {
-    let config = config.config();
-    let mut keymap = Keymap::for_preset(KeymapPreset::parse(&config.keymap).unwrap_or_default());
+/// The keymap a plugin's keys lie on, as the editor builds it from `config.mr`.
+fn own_keymap(env: &CliEnv) -> Keymap {
+    let manager = env.config();
+    let config = manager.config();
+    let preset = KeymapPreset::parse(&config.keymap).unwrap_or_default();
     let defaults = ConfigManager::load_default();
-    let defaults = &defaults.config().keybindings;
-    let own = config.keybindings.iter();
-    let own = own
-        .filter(|(key, value)| defaults.get(*key) != Some(*value))
-        .map(|(key, value)| (key.clone(), binding_target(value)))
-        .collect();
+    let written = manager.has_user_config()
+        && !manager
+            .path()
+            .is_none_or(crate::settings::config_is_generated);
     // A mistake in the config is not one of the plugin, and the editor tells about it.
-    let _ = keymap.apply_config(&own);
-    keymap
+    crate::extensions::person_keymap(
+        preset,
+        &config.keybindings,
+        &defaults.config().keybindings,
+        written,
+    )
+    .0
 }
 
 fn plugin_check(env: &CliEnv, spec: &str, tests: bool) -> Result<Report, Failure> {
@@ -690,7 +693,7 @@ fn plugin_check(env: &CliEnv, spec: &str, tests: bool) -> Result<Report, Failure
         &plugin.source,
         tests,
         env.modules().as_ref(),
-        KeysOver::Person(&own_keymap(&env.config())),
+        KeysOver::Person(&own_keymap(env)),
     );
     let mut text = format!("{} · {}\n", plugin.name, report.summary);
     let mut messages = Vec::new();

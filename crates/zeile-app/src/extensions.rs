@@ -22,7 +22,7 @@ use zeile_ui_rune::SurfaceItem;
 use crate::controller::Controller;
 use crate::plugins::Reads;
 
-pub(crate) use layers::{Suspension, live_binding};
+pub(crate) use layers::{Suspension, live_binding, person_keymap};
 
 /// Most plugins one signal is delivered to, in plugin-name order.
 const MAX_SIGNAL_RECEIVERS: usize = 8;

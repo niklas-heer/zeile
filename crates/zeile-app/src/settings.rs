@@ -55,7 +55,7 @@ pub(crate) struct ConfigStudio {
 
 /// Whether the file at `path` is exactly what Zeile would render (a missing file counts:
 /// nothing hand-written can be lost).
-fn config_is_generated(path: &Path) -> bool {
+pub(crate) fn config_is_generated(path: &Path) -> bool {
     std::fs::read_to_string(path).map_or(true, |source| is_rendered_config_mr(&source))
 }
 

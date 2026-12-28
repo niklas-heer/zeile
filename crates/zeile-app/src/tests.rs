@@ -7932,6 +7932,10 @@ fn cli_plugin_check_tries_the_keys_on_the_keymap_of_the_person() {
     configure(r#"keybindings: ["g x": "save"]"#);
     let (code, out, _) = check(free);
     assert!(code == 1 && out.contains("runs `save`"), "{out}");
+    // Also where every config starts with that binding and this home has another one.
+    configure(r#"keymap: "doom", keybindings: ["space p": "command_palette"]"#);
+    let (code, out, _) = check(r#""space p": "move_down""#);
+    assert_eq!(code, 1, "{out}");
 }
 
 #[test]

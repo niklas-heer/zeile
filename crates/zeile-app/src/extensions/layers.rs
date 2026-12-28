@@ -78,25 +78,56 @@ fn overrides(spec: &Extensions) -> bool {
     !spec.keys.is_empty() || !spec.advice.is_empty()
 }
 
-impl Controller {
-    /// The config's keybindings as override entries: `plugin.NAME` becomes
-    /// `open_plugin_buffer:NAME`. A hand-written `config.mr` is honored entry by entry.
-    /// The embedded default config, and a `config.mr` Zeile rendered from it (the Config
-    /// Studio writes the default bindings out with every other field), leave entries equal
-    /// to the defaults to the keymap home, so Doom keeps `SPC f f` and Neovim keeps its
-    /// own leader tree after a setting is changed.
-    fn keybinding_overrides(
-        &self,
-        keybindings: &BTreeMap<String, String>,
-    ) -> BTreeMap<String, String> {
-        let user = self.config.has_user_config() && !self.config_studio.generated;
-        keybindings
+/// The keymap of home `preset` with the `keybindings` of a config, and what is wrong with
+/// those. `plugin.NAME` becomes `open_plugin_buffer:NAME`.
+///
+/// A config that was `written` by hand is honored entry by entry. The embedded default config,
+/// and a `config.mr` Zeile rendered from it (the Config Studio writes the default bindings out
+/// with every other field), leave entries equal to the `defaults` to the keymap home, so Doom
+/// keeps `SPC f f` and Neovim keeps its own leader tree after a setting is changed.
+pub(crate) fn person_keymap(
+    preset: KeymapPreset,
+    keybindings: &BTreeMap<String, String>,
+    defaults: &BTreeMap<String, String>,
+    written: bool,
+) -> (Keymap, Result<usize, Vec<Problem>>) {
+    let own = keybindings
+        .iter()
+        .filter(|(k, v)| written || defaults.get(*k) != Some(*v))
+        .map(|(k, v)| (k.clone(), binding_target(v)))
+        .collect();
+    let mut km = Keymap::for_preset(preset);
+    let mut problems = Vec::new();
+    // The plugin group lives in Morrow. Keep the rest of each home intact
+    // and apply user overrides last, including explicit no_op bindings.
+    if matches!(
+        preset,
+        KeymapPreset::Helix | KeymapPreset::Neovim | KeymapPreset::Doom
+    ) {
+        let group = defaults
             .iter()
-            .filter(|(k, v)| user || self.default_bindings.get(*k) != Some(*v))
+            .filter(|(k, _)| k.starts_with("space i "))
             .map(|(k, v)| (k.clone(), binding_target(v)))
-            .collect()
+            .collect();
+        if let Err(errors) = km.apply_overrides(&group) {
+            let text = format!("Invalid plugin shortcut: {errors:?}");
+            problems.push((Severity::Error, text));
+        }
     }
+    let applied = km.apply_config(&own);
+    if let Err(errors) = &applied {
+        let first = errors.first().map(|e| format!("{e:?}")).unwrap_or_default();
+        let text = format!("config: {} keybinding error(s): {first}", errors.len());
+        problems.push((Severity::Warning, text));
+    }
+    let applied = match applied {
+        Ok(n) if problems.is_empty() => Ok(n),
+        _ => Err(problems),
+    };
+    (km, applied)
+}
 
+impl Controller {
     /// The keymap of home `preset` with the person's own bindings, before any layer, and what
     /// is wrong with those.
     pub(crate) fn own_keymap(&self, preset: KeymapPreset) -> (Keymap, Result<usize, Vec<Problem>>) {
@@ -109,36 +140,8 @@ impl Controller {
         preset: KeymapPreset,
         keybindings: &BTreeMap<String, String>,
     ) -> (Keymap, Result<usize, Vec<Problem>>) {
-        let mut km = Keymap::for_preset(preset);
-        let mut problems = Vec::new();
-        // The plugin group lives in Morrow. Keep the rest of each home intact
-        // and apply user overrides last, including explicit no_op bindings.
-        if matches!(
-            preset,
-            KeymapPreset::Helix | KeymapPreset::Neovim | KeymapPreset::Doom
-        ) {
-            let group = self
-                .default_bindings
-                .iter()
-                .filter(|(k, _)| k.starts_with("space i "))
-                .map(|(k, v)| (k.clone(), binding_target(v)))
-                .collect();
-            if let Err(errors) = km.apply_overrides(&group) {
-                let text = format!("Invalid plugin shortcut: {errors:?}");
-                problems.push((Severity::Error, text));
-            }
-        }
-        let applied = km.apply_config(&self.keybinding_overrides(keybindings));
-        if let Err(errors) = &applied {
-            let first = errors.first().map(|e| format!("{e:?}")).unwrap_or_default();
-            let text = format!("config: {} keybinding error(s): {first}", errors.len());
-            problems.push((Severity::Warning, text));
-        }
-        let applied = match applied {
-            Ok(n) if problems.is_empty() => Ok(n),
-            _ => Err(problems),
-        };
-        (km, applied)
+        let written = self.config.has_user_config() && !self.config_studio.generated;
+        person_keymap(preset, keybindings, &self.default_bindings, written)
     }
 
     /// Lays the keys of plugins on `km`. A live module gets only those that take away nothing
