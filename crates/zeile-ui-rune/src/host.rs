@@ -17,7 +17,7 @@ use zeile_display::{
 };
 use zeile_protocol::{
     Action, EditorConfig, FONT_FAMILY_AUTO, MAX_FONT_SIZE, MAX_LINE_HEIGHT_PCT, MIN_FONT_SIZE,
-    MIN_LINE_HEIGHT_PCT, SettingCategory, UiDocument, UiNode, UiToast,
+    MIN_LINE_HEIGHT_PCT, PopupData, SettingCategory, StyleSheet, UiDocument, UiNode, UiToast,
 };
 
 use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
@@ -32,12 +32,88 @@ pub enum OpenDialog {
     Folder,
 }
 
+/// A paste command that waits for the system clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteRequest {
+    pub command: CommandId,
+    /// Tells it from every other request of the host, which counts from 1.
+    pub id: u64,
+    /// The key that asked for it belongs to a plugin or a live session.
+    pub by_others: bool,
+    /// A later paste began before this one was answered.
+    pub overtaken: bool,
+}
+
+impl PasteRequest {
+    /// The person has pasted again before this one was answered. Its text still goes in, but
+    /// nothing else that waited for it happens.
+    #[must_use]
+    pub fn overtaken(self) -> Self {
+        Self {
+            overtaken: true,
+            ..self
+        }
+    }
+}
+
 /// A callback other threads run when new data is ready, waking the UI loop.
 pub type UiWaker = Arc<dyn Fn() + Send + Sync>;
+
+/// Who a style layer belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StyleOwner {
+    /// The active theme.
+    Theme(String),
+    /// `config.mr`.
+    Config,
+    Plugin(String),
+    /// A live session, by its id.
+    Live(String),
+}
+
+impl StyleOwner {
+    /// The id of the layer with what the person changed in the inspector. It lies over all
+    /// sessions, and no session can get this id.
+    pub const PERSON: &'static str = "you";
+
+    #[must_use]
+    pub fn is_person(&self) -> bool {
+        matches!(self, Self::Live(id) if id == Self::PERSON)
+    }
+}
+
+/// One sheet on top of the theme's colours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleLayer {
+    pub owner: StyleOwner,
+    pub sheet: Arc<StyleSheet>,
+}
+
+/// Every style layer, weakest first. `rev` changes with them, so the finished look is
+/// resolved once per change and never per frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StyleStack<'a> {
+    pub rev: u64,
+    pub layers: &'a [StyleLayer],
+}
 
 /// The editor behind the UI. The adapter reads state through `&self` while it builds a
 /// frame and routes input through `&mut self`.
 pub trait EditorHost: std::any::Any {
+    /// Style sheets to draw with.
+    fn style(&self) -> StyleStack<'_> {
+        StyleStack::default()
+    }
+    /// Whether a plugin draws the popup `surface`, one of
+    /// [`zeile_protocol::POPUP_SURFACES`]. Cheap: it is asked before any data is gathered.
+    fn draws_popup(&self, _surface: &str) -> bool {
+        false
+    }
+    /// What the plugin draws for `data`, or `None` for the native popup. The host keeps the
+    /// last answer, so asking again with the same data runs nothing.
+    fn draw_popup(&self, _data: &PopupData) -> Option<std::rc::Rc<UiDocument>> {
+        None
+    }
     /// The workspace: buffers, panes, split layout, modal state.
     fn workspace(&self) -> &Workspace;
     /// Consume a shortcut guide request from a native menu or the palette.
@@ -206,9 +282,23 @@ pub trait EditorHost: std::any::Any {
         )
     }
 
+    /// What row `index` of the open list runs, arguments included, so that two rows with the
+    /// same words are still told apart.
+    fn row_action(&self, _index: usize) -> String {
+        String::new()
+    }
+
     /// Frosted notifications for the bottom-right corner, oldest first.
     fn toasts(&self) -> &[UiToast] {
         &[]
+    }
+
+    /// What the button of the toast at `index` stands for.
+    fn toast_button(&self, index: usize) -> ToastButton {
+        ToastButton {
+            id: index as u64,
+            about: String::new(),
+        }
     }
 
     /// Plugin contributions to the editor surfaces (status line, toolbar, tab strip,
@@ -294,14 +384,14 @@ pub trait EditorHost: std::any::Any {
     }
 
     /// The paste command that waits for the system clipboard. [`EditorHost::paste`] runs it.
-    fn take_paste_request(&mut self) -> Option<CommandId> {
+    fn take_paste_request(&mut self) -> Option<PasteRequest> {
         None
     }
 
     /// Pastes `text` from the system clipboard, or the yanked text when it has none. `None`
-    /// for `command` pastes at the caret, as `Cmd+V` does everywhere on a Mac.
-    fn paste(&mut self, command: Option<CommandId>, text: Option<&str>) {
-        let _ = (command, text);
+    /// for `request` pastes at the caret, as `Cmd+V` does everywhere on a Mac.
+    fn paste(&mut self, request: Option<PasteRequest>, text: Option<&str>) {
+        let _ = (request, text);
     }
 
     /// The system dialog the host wants, with the folder it starts in. What the person picks
@@ -411,11 +501,23 @@ impl SurfaceItem {
     ];
 }
 
+/// The button of a toast. A command alone does not say which text it is about.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToastButton {
+    /// Tells this toast from every other one, also from one with the same words.
+    pub id: u64,
+    /// The name of the text that was in front when the toast was made, if that is still open.
+    pub about: String,
+}
+
 /// Pointer-driven actions the UI reports to the host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     #[cfg(target_os = "macos")]
     CheckUpdates,
+    /// `Ctrl+Alt+Escape`: switch off every style, key, command and popup that plugins and
+    /// live sessions changed, or bring them back.
+    PauseOverrides,
     /// Focus a pane without moving its caret.
     FocusPane(PaneId),
     /// Focus `pane` and put its caret at `offset` (absolute buffer bytes).
@@ -503,6 +605,8 @@ pub enum UiCommand {
     },
     /// Choose the overlay row at `index`.
     OverlayPick(usize),
+    /// Move the selection of the overlay to the row at `index`, without choosing it.
+    OverlaySelect(usize),
     FilterThemes(ThemeFilter),
     OverlayClose,
     /// Approve or deny a pending plugin.
@@ -603,8 +707,8 @@ pub enum UiCommand {
     },
     /// Close the toast at `index` of [`EditorHost::toasts`].
     DismissToast(usize),
-    /// Run a toast's action command (its `action_cmd`).
-    ToastAction(String),
+    /// Press the button of the toast with this [`ToastButton::id`].
+    ToastAction(u64),
     /// Choose a keymap home by preset id (`helix`, `neovim`, `emacs`, `doom`, `vscode`,
     /// `zed`).
     SelectKeymap(String),
@@ -2087,8 +2191,11 @@ pub struct SettingsView {
     pub rendered_mr: String,
     /// Where the config lives, e.g. `~/.config/zeile/config.mr`.
     pub config_path: String,
-    /// The file on disk is hand-written: saving backs it up to `config.mr.bak` first.
+    /// The file on disk is hand-written: saving backs it up first.
     pub is_handwritten_source: bool,
+    /// It was, when Settings opened. The words about it keep their place, so that nothing
+    /// jumps under the pointer after the first change.
+    pub was_handwritten: bool,
     /// Installed monospace families for the code font picker.
     pub mono_fonts: Vec<FontOption>,
     /// Installed proportional families for the interface font picker.

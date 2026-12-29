@@ -1255,7 +1255,7 @@ fn toasts_stack_bottom_right_and_dismiss() {
     rt.click("toast-1-action");
     rt.frame(1.0 / 60.0);
     assert!(
-        host_cmds(&rt).contains(&UiCommand::ToastAction("plugin.git_status".into())),
+        host_cmds(&rt).contains(&UiCommand::ToastAction(1)),
         "{:?}",
         host_cmds(&rt)
     );
@@ -1868,15 +1868,22 @@ mod wave6b {
         assert!(git_cmds(&rt).contains(&GitWorkbenchCmd::PromptSubmit));
         assert!(view(&rt).prompt.is_none());
 
-        // The file discard confirmation, answered with a click.
+        // The file discard confirmation, answered with a click. The computer is busy while the
+        // card slides in, so that takes longer than a second and must not make it deaf.
         press(&mut rt, Key::Text("x".into()));
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
         settle(&mut rt);
         assert!(matches!(
             view(&rt).prompt.map(|p| p.kind),
             Some(GitPromptKind::ConfirmDiscard { is_hunk: false, .. })
         ));
+        // A click counts once the question was in sight for half a second.
+        std::thread::sleep(std::time::Duration::from_millis(550));
         rt.click("git-prompt-confirm");
-        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
         assert!(git_cmds(&rt).contains(&GitWorkbenchCmd::ConfirmDiscard));
 
         // IME text with no field open is dropped, not inserted into the buffer.

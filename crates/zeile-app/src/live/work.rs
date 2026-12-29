@@ -440,7 +440,8 @@ impl Controller {
                 let (snapshot, parts) = self.live_snapshot(&name, "", &reaches);
                 seen = parts;
                 let scope = self.live.sessions.scope(&put.session);
-                self.plugins.live_job(
+                let place = put.place.clone().unwrap_or_else(|| self.place_of(&name));
+                let job = self.plugins.live_job(
                     &put.session,
                     &name,
                     std::mem::take(&mut put.source),
@@ -448,7 +449,8 @@ impl Controller {
                     put.reset,
                     scope,
                     snapshot,
-                )
+                );
+                job.map(|job| job.placed(place))
             }
             Task::Edit(edit) => {
                 self.follow_live_modules();
@@ -651,9 +653,15 @@ impl Controller {
         self.live.changed();
     }
 
-    fn commit(&mut self, mut run: Running, prepared: Prepared) {
+    fn commit(&mut self, mut run: Running, mut prepared: Prepared) {
         let begun = Instant::now();
         let name = run.name.clone();
+        if prepared.is_live() {
+            let free = prepared
+                .extensions()
+                .map(|spec| self.free_keys(&name, spec));
+            prepared = prepared.with_free_keys(free.unwrap_or_default());
+        }
         let (place, note, author) = match &run.task {
             Task::Reload(_) | Task::Load(_) | Task::Approve(_) => {
                 return self.commit_file(run, prepared);

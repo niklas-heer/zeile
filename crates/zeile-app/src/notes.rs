@@ -329,6 +329,14 @@ fn slug(s: &str) -> String {
         .collect()
 }
 
+/// Where a link or a path leads.
+pub(crate) enum Target {
+    Open(BufferId),
+    File(PathBuf),
+    /// Nothing is there yet. A note of this name can be written.
+    New(String),
+}
+
 impl Controller {
     // ----- note paths ----------------------------------------------------------------
 
@@ -476,26 +484,28 @@ impl Controller {
         self.bump();
     }
 
-    /// Opens what `target` names: an open buffer, a file, or (with `notes`) a vault note
-    /// it resolves to. With `create`, a target that resolves to nothing becomes a new
-    /// unsaved note. Returns false (with a status message) when nothing opened.
-    pub(crate) fn open_target(&mut self, target: &str, notes: bool, create: bool) -> bool {
+    /// What `target` names: an open buffer, a file, or (with `notes`) a vault note it
+    /// resolves to. With `create`, a target that resolves to nothing is a new note.
+    pub(crate) fn find_target(
+        &self,
+        target: &str,
+        notes: bool,
+        create: bool,
+    ) -> Result<Target, String> {
         let target = target.trim();
         let target = target.strip_prefix("file:").unwrap_or(target);
         if target.is_empty() {
-            return false;
+            return Err(String::new());
         }
         if let Some(id) = self.buffer_for_note(target) {
-            self.show_text_buffer(id);
-            return true;
+            return Ok(Target::Open(id));
         }
         let direct = self.resolve(target);
         if direct.is_file() {
-            return self.open_disk_note(&direct);
+            return Ok(Target::File(direct));
         }
         if !notes {
-            self.status(Severity::Warning, format!("File not found: {target}"));
-            return false;
+            return Err(format!("File not found: {target}"));
         }
         let resolved = self
             .knowledge()
@@ -504,12 +514,11 @@ impl Controller {
             .map(|n| n.rel_path.clone());
         if let Some(rel) = resolved {
             if let Some(id) = self.buffer_for_note(&rel) {
-                self.show_text_buffer(id);
-                return true;
+                return Ok(Target::Open(id));
             }
             let path = self.resolve(&rel);
             if path.is_file() {
-                return self.open_disk_note(&path);
+                return Ok(Target::File(path));
             }
         }
         // Before the vault scan arrives, a bare note name still finds its file.
@@ -518,14 +527,34 @@ impl Controller {
             for ext in ["md", "org"] {
                 let path = self.resolve(&format!("{name}.{ext}"));
                 if path.is_file() {
-                    return self.open_disk_note(&path);
+                    return Ok(Target::File(path));
                 }
             }
         }
         if !create {
-            self.status(Severity::Warning, format!("Unresolved link: [[{target}]]"));
-            return false;
+            return Err(format!("Unresolved link: [[{target}]]"));
         }
+        Ok(Target::New(name.to_owned()))
+    }
+
+    /// Opens what [`Self::find_target`] finds, a new note without saving it. Returns false
+    /// (with a status message) when nothing opened.
+    pub(crate) fn open_target(&mut self, target: &str, notes: bool, create: bool) -> bool {
+        let name = match self.find_target(target, notes, create) {
+            Ok(Target::Open(id)) => {
+                self.show_text_buffer(id);
+                return true;
+            }
+            Ok(Target::File(path)) => return self.open_disk_note(&path),
+            Ok(Target::New(name)) => name,
+            Err(why) => {
+                if !why.is_empty() {
+                    self.status(Severity::Warning, why);
+                }
+                return false;
+            }
+        };
+        let name = name.as_str();
         let rel = if Path::new(name).extension().is_some() {
             name.to_owned()
         } else {

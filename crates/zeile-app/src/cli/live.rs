@@ -13,18 +13,19 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use zeile_protocol::Action;
 use zeile_protocol::live::{
     LIVE_PROTOCOL, LiveAnswer, LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule,
     LiveOutcome, LivePlace, LiveRequest, LiveScope, LiveStatus, MAX_LIVE_SOURCE_BYTES,
     live_plugin_name,
 };
+use zeile_protocol::{Action, Part, StyleSheet, no_such_part, setting_descriptor};
 use zeile_services::live::{
     LIVE_KEY_ENV, LIVE_SOCKET_ENV, LiveClient, LiveClientError, LiveInstance, live_instances,
     live_key, live_runtime_dir, live_secret,
 };
 
-use crate::live::guide;
+use crate::live::{check_look_setting, guide};
+use crate::styles::{rule_from, sheet_words};
 
 mod mcp;
 mod picture;
@@ -62,7 +63,15 @@ Commands:
   undo [NAME]                        go back one change
   remove NAME                        take a module away
   style SETTING VALUE                change a setting for this session, `null` restores it
+  style PART[:STATE] PROPERTY=VALUE...
+                                     restyle a part: style editor.caret:insert shape=bar width=3;
+                                     `width=null` takes one property back, `null` alone all
+  style '$NAME' COLOUR               change a colour everywhere: style '$accent' '#ff8800'
+  bind KEY COMMAND                   give a key another meaning for this session, such as
+                                     bind insert:C-j move_down; `null` gives it back
   api [WORDS]                        search the plugin interface; without words, the guide
+  api style [WORD]                   parts, states and properties that `style` knows
+  api bind [WORD]                    commands that a key can run and a plugin can change
   source NAME                        source of a live module or a built-in tool
   status                             modules, scope and overrides
   list                               running editors
@@ -364,6 +373,45 @@ impl PutFile {
     }
 }
 
+/// `style` with what follows it: `editor.caret:insert shape=bar`, `$accent #ff8800` or a
+/// setting and its value. `null` takes any of them back, and one property as in `radius=null`.
+/// Names are checked here, so that nobody is asked about a typing mistake.
+fn style_request(target: &str, rest: &[&str]) -> Result<LiveRequest, String> {
+    let mut sheet = StyleSheet::default();
+    let mut settings = BTreeMap::new();
+    let (part, state) = target.split_once(':').unwrap_or((target, ""));
+    let taken_back = matches!(rest, ["null"]);
+    if let Some(name) = target.strip_prefix('$') {
+        let [value] = rest else {
+            return Err(format!("`{target}` takes one colour, such as #ff8800"));
+        };
+        let value = if taken_back { "" } else { value };
+        sheet.tokens.insert(name.to_owned(), value.to_owned());
+    } else if Part::from_id(part).is_some()
+        || (setting_descriptor(target).is_none() && (target.contains(':') || rest[0].contains('=')))
+    {
+        let mut props = Vec::new();
+        for word in rest.iter().filter(|_| !taken_back) {
+            let (name, value) = word
+                .split_once('=')
+                .ok_or_else(|| format!("write `{word}` as PROPERTY=VALUE, such as radius=6"))?;
+            props.push((name, value.to_owned()));
+        }
+        sheet.rules.push(rule_from(part, state, props)?);
+    } else if let Err(why) = check_look_setting(target) {
+        return Err(match setting_descriptor(target) {
+            Some(_) => why,
+            None => format!("{}. {why}", no_such_part(target)),
+        });
+    } else {
+        let text = rest.join(" ");
+        let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        settings.insert(target.to_owned(), value);
+    }
+    sheet.validate_patch().map_err(|e| e.to_string())?;
+    Ok(LiveRequest::Style { settings, sheet })
+}
+
 /// `right`, `replace:status_line` and so on.
 fn parse_place(text: &str) -> Result<LivePlace, String> {
     Ok(match text {
@@ -374,14 +422,19 @@ fn parse_place(text: &str) -> Result<LivePlace, String> {
         "bottom" => LivePlace::Bottom,
         "floating" => LivePlace::Floating,
         _ => match text.strip_prefix("replace:") {
-            Some(surface) if zeile_protocol::REPLACEABLE_SURFACES.contains(&surface) => {
-                LivePlace::Replace(surface.to_owned())
-            }
             Some(surface) => {
-                return Err(format!(
-                    "`{surface}` cannot be replaced. Choose one of: {}",
-                    zeile_protocol::REPLACEABLE_SURFACES.join(", ")
-                ));
+                let known = [
+                    zeile_protocol::REPLACEABLE_SURFACES,
+                    zeile_protocol::POPUP_SURFACES,
+                ]
+                .concat();
+                if !known.contains(&surface) {
+                    return Err(format!(
+                        "`{surface}` cannot be replaced. Choose one of: {}",
+                        known.join(", ")
+                    ));
+                }
+                LivePlace::Replace(surface.to_owned())
             }
             None => {
                 return Err(format!(
@@ -551,13 +604,14 @@ impl Ask {
             ["remove", name] => LiveRequest::Remove {
                 name: module(name)?,
             },
-            ["style", setting, rest @ ..] if !rest.is_empty() => {
-                let text = rest.join(" ");
-                let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
-                LiveRequest::Style {
-                    settings: BTreeMap::from([((*setting).to_owned(), value)]),
-                }
-            }
+            ["style", setting, rest @ ..] if !rest.is_empty() => style_request(setting, rest)?,
+            // A sequence such as `g k` needs no quotes.
+            ["bind", keys @ .., command] if !keys.is_empty() => LiveRequest::Bind {
+                keys: BTreeMap::from([(
+                    keys.join(" "),
+                    (*command != "null").then(|| (*command).to_owned()),
+                )]),
+            },
             ["api", rest @ ..] => LiveRequest::Api {
                 query: rest.join(" "),
             },
@@ -751,6 +805,20 @@ fn status_text(status: &LiveStatus, paint: Paint) -> String {
     }
     for (id, value) in &status.style {
         let _ = writeln!(out, "style {} = {value}", plain(id));
+    }
+    for line in sheet_words(&status.sheet) {
+        let _ = writeln!(out, "style {}", plain(&line));
+    }
+    for (key, command) in &status.keys {
+        let _ = writeln!(out, "key {} = {}", plain(key), plain(command));
+    }
+    for (key, command) in &status.keys_waiting {
+        let _ = writeln!(
+            out,
+            "key {} = {} · waits until the person allows it",
+            plain(key),
+            plain(command)
+        );
     }
     out
 }

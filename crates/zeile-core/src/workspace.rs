@@ -16,11 +16,19 @@ use crate::pos::{
     Affinity, BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange, SelectionSet,
 };
 use crate::transaction::{
-    ChangeSet, ChangeSetError, HistoryReplay, Transaction, TransactionError, TreeSitterEdit,
-    UndoHistory,
+    ChangeSet, ChangeSetError, HistoryMark, HistoryReplay, Transaction, TransactionError,
+    TreeSitterEdit, UndoHistory,
 };
 
 // ----- text documents -------------------------------------------------------
+
+/// Where every text buffer's history was at [`Workspace::begin_step`].
+#[derive(Debug)]
+pub struct StepMark(Vec<(BufferId, HistoryMark)>);
+
+/// A step that waits for something from outside, see [`Workspace::pause_step`].
+#[derive(Debug)]
+pub struct PausedStep(BTreeMap<BufferId, (HistoryMark, Revision)>);
 
 /// What applying a transaction produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2000,6 +2008,56 @@ impl Workspace {
             doc.begin_undo_group();
         }
         applied
+    }
+
+    /// Begins several changes that undo as one, whichever buffers they reach.
+    pub fn begin_step(&mut self) -> StepMark {
+        let docs = self.buffers.iter_mut().filter_map(|(id, buffer)| {
+            let BufferKind::Text(doc) = buffer else {
+                return None;
+            };
+            Some((*id, doc.history.mark()))
+        });
+        StepMark(docs.collect())
+    }
+
+    /// Ends what [`Self::begin_step`] began: one undo per buffer takes all of it back.
+    pub fn end_step(&mut self, step: StepMark) {
+        let typing = self.mode == Mode::Insert;
+        for (id, mark) in step.0 {
+            if let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&id) {
+                doc.history.merge_since(mark, typing);
+            }
+        }
+    }
+
+    /// Ends `step` for now. The person goes on with other things until
+    /// [`Self::resume_step`].
+    pub fn pause_step(&mut self, step: StepMark) -> PausedStep {
+        let marks = step.0.clone();
+        self.end_step(step);
+        let seen = marks.into_iter().filter_map(|(id, mark)| {
+            let doc = self.buffers.get(&id)?.as_text_document()?;
+            Some((id, (mark, doc.revision())))
+        });
+        PausedStep(seen.collect())
+    }
+
+    /// Goes on with a paused step. In a buffer whose text changed meanwhile, what comes now
+    /// is a step of its own, so one undo never takes back what happened in between.
+    pub fn resume_step(&mut self, paused: &PausedStep) -> StepMark {
+        let docs = self.buffers.iter_mut().filter_map(|(id, buffer)| {
+            let BufferKind::Text(doc) = buffer else {
+                return None;
+            };
+            let same = paused.0.get(id).filter(|(_, at)| *at == doc.revision);
+            let mark = match same {
+                Some((earlier, _)) => doc.history.mark_again(*earlier),
+                None => doc.history.mark(),
+            };
+            Some((*id, mark))
+        });
+        StepMark(docs.collect())
     }
 
     /// Applies a change made outside the editor as one step of undo, and counts the text as

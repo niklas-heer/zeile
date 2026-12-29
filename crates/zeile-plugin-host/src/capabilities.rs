@@ -12,12 +12,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 
-use morrow::{Program, ReachSnapshot, reach_diff};
+use morrow::{Program, ReachExport, ReachSnapshot, reach_diff};
 use serde::{Deserialize, Serialize};
 use zeile_protocol::{
-    BUILTIN_PLUGINS, CapabilitySummary, PLUGIN_EXPORTS, compile_builtin_plugin, compile_plugin,
-    verify_plugin_contract,
+    BUILTIN_PLUGINS, CapabilitySummary, Extensions, PLUGIN_EXPORTS, compile_builtin_plugin,
+    compile_plugin, sources::plugin_extensions, verify_plugin_contract,
 };
 
 /// Version of the lockfile JSON format.
@@ -266,7 +267,7 @@ impl CapabilityLockfile {
             }
             // Built-ins are compiled in CI; a failure here leaves them unapproved.
             if let Ok(module) = compile_builtin_plugin(name, false) {
-                let summary = CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS);
+                let summary = CapabilitySummary::for_module(&module, PLUGIN_EXPORTS);
                 if self.approve_if_missing(name, &source_sha256(source), &summary) {
                     seeded.push((*name).to_owned());
                 }
@@ -336,11 +337,28 @@ impl CapabilityDiffSummary {
     }
 }
 
-/// Keep only the plugin exports of `snapshot`, so helper exports never count.
-fn plugin_exports_only(mut snapshot: ReachSnapshot) -> ReachSnapshot {
+/// Keep only the plugin exports of `program`, plus any keys and advice declared in
+/// `extensions()` as an `"extensions"` export entry when non-empty.
+fn plugin_reach_snapshot(program: &Program, extensions: Option<&Extensions>) -> ReachSnapshot {
+    let mut snapshot = ReachSnapshot::from_program(program);
     snapshot
         .exports
         .retain(|e| PLUGIN_EXPORTS.contains(&e.name.as_str()));
+    let declared: BTreeSet<String> = match extensions {
+        Some(ext) => ext.declared_reaches().collect(),
+        None if program.find_export("extensions").is_some() => {
+            plugin_extensions(&Arc::new(program.clone()))
+                .map(|ext| ext.declared_reaches().collect())
+                .unwrap_or_default()
+        }
+        None => BTreeSet::new(),
+    };
+    if !declared.is_empty() {
+        snapshot.exports.push(ReachExport {
+            name: "extensions".to_owned(),
+            may_call: declared.into_iter().collect(),
+        });
+    }
     snapshot
 }
 
@@ -362,11 +380,21 @@ fn edges(edges: Vec<morrow::ReachEdge>) -> Vec<CapabilityEdge> {
         .collect()
 }
 
-/// Compare the plugin-export reachability of `old` (`None`: a plugin installed for the
-/// first time) with `new`, and check `new` against the `editor` contract.
+/// Compare the plugin-export reachability (including declared keys and advice) of `old`
+/// (`None`: a plugin installed for the first time) with `new`, and check `new` against the
+/// `editor` contract.
 pub fn diff_plugin_programs(old: Option<&Program>, new: &Program) -> CapabilityDiffSummary {
-    let old_snap = plugin_exports_only(old.map(ReachSnapshot::from_program).unwrap_or_default());
-    let new_snap = plugin_exports_only(ReachSnapshot::from_program(new));
+    diff_plugin_with_extensions(old.map(|p| (p, None)), (new, None))
+}
+
+fn diff_plugin_with_extensions(
+    old: Option<(&Program, Option<&Extensions>)>,
+    new: (&Program, Option<&Extensions>),
+) -> CapabilityDiffSummary {
+    let old_snap = old.map_or_else(ReachSnapshot::default, |(p, ext)| {
+        plugin_reach_snapshot(p, ext)
+    });
+    let new_snap = plugin_reach_snapshot(new.0, new.1);
     let diff = reach_diff(&old_snap, &new_snap, None);
     let (before, after) = (reachable_union(&old_snap), reachable_union(&new_snap));
     let added_externs: Vec<String> = after.difference(&before).cloned().collect();
@@ -394,7 +422,7 @@ pub fn diff_plugin_programs(old: Option<&Program>, new: &Program) -> CapabilityD
             .into_iter()
             .map(|c| format!("{}: {} -> {}", c.extern_name, c.old, c.new))
             .collect(),
-        contract_errors: verify_plugin_contract(new).err().unwrap_or_default(),
+        contract_errors: verify_plugin_contract(new.0).err().unwrap_or_default(),
     }
 }
 
@@ -406,7 +434,10 @@ pub fn diff_plugin_capabilities(
 ) -> Result<CapabilityDiffSummary, String> {
     let old = compile_plugin(old_source, false).map_err(|e| format!("old source: {e}"))?;
     let new = compile_plugin(new_source, false).map_err(|e| format!("new source: {e}"))?;
-    Ok(diff_plugin_programs(Some(&old.program), &new.program))
+    Ok(diff_plugin_with_extensions(
+        Some((&old.program, Some(&old.extensions))),
+        (&new.program, Some(&new.extensions)),
+    ))
 }
 
 #[cfg(test)]

@@ -305,6 +305,15 @@ pub struct CompiledModule {
     pub extensions: crate::Extensions,
 }
 
+impl CompiledModule {
+    /// Every host function that `export` can call, straight or through others. `None` when
+    /// there is no such export.
+    pub fn reaches(&self, export: &str) -> Option<Vec<String>> {
+        let names = morrow::export_reaches(&self.program, export)?;
+        Some(names.iter().map(|name| name.to_string()).collect())
+    }
+}
+
 /// `SourceSet` with the interface as `editor` and `root_source` as `main`.
 pub fn source_set(root_source: &str) -> Result<SourceSet, ProtocolError> {
     let mut sources = SourceSet::new();
@@ -529,6 +538,10 @@ pub fn validate_config(config: &EditorConfig) -> Result<(), ProtocolError> {
         .layout
         .validate()
         .map_err(|e| ProtocolError::InvalidConfig(format!("layout: {e}")))?;
+    config
+        .style
+        .validate()
+        .map_err(|e| ProtocolError::InvalidConfig(format!("style: {e}")))?;
     validate_replacements(&config.replacements)
 }
 
@@ -536,10 +549,11 @@ pub fn validate_config(config: &EditorConfig) -> Result<(), ProtocolError> {
 /// the plugin is loaded is the host's concern: it keeps the built-in surface until it is.
 fn validate_replacements(replacements: &BTreeMap<String, String>) -> Result<(), ProtocolError> {
     for (surface, plugin) in replacements {
-        if !crate::REPLACEABLE_SURFACES.contains(&surface.as_str()) {
+        let known = [crate::REPLACEABLE_SURFACES, crate::POPUP_SURFACES].concat();
+        if !known.contains(&surface.as_str()) {
             return Err(ProtocolError::InvalidConfig(format!(
                 "replacements: unknown surface `{surface}`; choose one of: {}",
-                crate::REPLACEABLE_SURFACES.join(", ")
+                known.join(", ")
             )));
         }
         if !is_valid_plugin_name(plugin) {

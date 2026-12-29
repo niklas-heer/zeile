@@ -65,6 +65,10 @@ impl Controller {
     pub(super) fn keep_live(&mut self, module: Option<&str>) {
         let names: Vec<String> = match module {
             Some("") => return self.keep_live_style(),
+            Some(name) if let Some(session) = super::keys::session_of(name) => {
+                let session = session.to_owned();
+                return self.keep_live_keys(&session);
+            }
             Some(name) => vec![name.to_owned()],
             None => self
                 .plugins
@@ -449,6 +453,7 @@ impl Controller {
         }
         if unchanged && self.plugins.remove_live(None, &live).is_ok() {
             self.live.changes.retain(|c| c.module != live);
+            self.live_keys_follow(&live, name);
             self.live_module_gone(&live);
             self.sweep_sessions();
         }

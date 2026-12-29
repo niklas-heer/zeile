@@ -88,7 +88,7 @@ Open the Inspector’s **Morrow** tab and expand **Evaluate, inspect state & rew
 
 ## Filter text as you type
 
-Run `:input-filter editing` to turn curly quotes into straight quotes in the current document. The [editing plugin](../plugins/editing.mr) defines the conversion. Run `:input-filter off` to stop. Changing buffers or reloading the plugin ends the filter.
+Run `:input-filter editing` to turn curly quotes into straight quotes in the current document. The [editing plugin](../plugins/editing.mr) defines the conversion. Run `:input-filter off` to stop. Changing buffers, reloading the plugin or pressing `Ctrl+Alt+Escape` ends the filter.
 
 To write a filter, export a pure function from an approved plugin with the **Edit files** permission. For example, this one changes nonbreaking spaces into regular spaces.
 

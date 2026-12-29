@@ -8,13 +8,15 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use zeile_core::{
-    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, LanguageId, LogicalKey, PaneId,
+    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, LanguageId, LogicalKey, PaneId, Reach,
     Revision, Severity,
 };
 use zeile_display::{RulerMark, RulerSources, collect_ruler_marks};
-use zeile_protocol::{SymbolInfo, UiToast};
-use zeile_ui_rune::{BufferTab, RecentProject, StartPage};
+use zeile_plugin_host::binding_command;
+use zeile_protocol::{CapabilityKind, SymbolInfo, UiToast, capability_of};
+use zeile_ui_rune::{BufferTab, RecentProject, StartPage, ToastButton};
 
+use crate::advice::Original;
 use crate::controller::{Controller, plugin_name};
 use crate::session::Session;
 use crate::studio;
@@ -37,12 +39,25 @@ pub(crate) const WRAPPED_STATS_ENV: &str = "ZEILE_WRAPPED_STATS";
 pub(crate) const WRAPPED_PERIOD_ENV: &str = "ZEILE_WRAPPED_PERIOD";
 pub(crate) const WRAPPED_THEME_ENV: &str = "ZEILE_WRAPPED_THEME";
 
-/// The toasts on screen, oldest first, each with the moment it fades.
+/// The toasts on screen, oldest first.
 #[derive(Debug, Default)]
 pub(crate) struct ToastQueue {
     items: Vec<UiToast>,
-    deadlines: Vec<Instant>,
+    /// What the window does not show about each of them.
+    slips: Vec<Slip>,
+    last_id: u64,
 }
+
+#[derive(Debug)]
+struct Slip {
+    id: u64,
+    fades: Instant,
+    about: About,
+}
+
+/// The text that was in front when a toast was made, with the epoch of its workspace, as
+/// buffer ids start again with the next one.
+type About = Option<(u64, BufferId)>;
 
 impl ToastQueue {
     pub(crate) fn items(&self) -> &[UiToast] {
@@ -51,11 +66,14 @@ impl ToastQueue {
 
     /// Adds `toast`. The same toast again restarts its timer instead of stacking, and the
     /// oldest toast gives way once [`MAX_TOASTS`] are up.
-    pub(crate) fn push(&mut self, mut toast: UiToast) {
+    pub(crate) fn push(&mut self, mut toast: UiToast, about: About) {
         if !zeile_protocol::TOAST_SEVERITIES.contains(&toast.severity.as_str()) {
             toast.severity = "info".to_owned();
         }
-        if let Some(i) = self.items.iter().position(|t| *t == toast) {
+        // Two files may have the same name, and then only the text tells their toasts apart.
+        let about = about.filter(|_| !toast.action_cmd.is_empty());
+        let mut all = self.items.iter().zip(&self.slips);
+        if let Some(i) = all.position(|(t, slip)| *t == toast && slip.about == about) {
             self.remove(i);
         }
         // Errors and toasts with a button stay long enough to read and press.
@@ -64,8 +82,12 @@ impl ToastQueue {
             ("warning", true) => 7,
             _ => 4,
         };
-        self.deadlines
-            .push(Instant::now() + Duration::from_secs(secs));
+        self.last_id += 1;
+        self.slips.push(Slip {
+            id: self.last_id,
+            fades: Instant::now() + Duration::from_secs(secs),
+            about,
+        });
         self.items.push(toast);
         while self.items.len() > MAX_TOASTS {
             self.remove(0);
@@ -76,8 +98,22 @@ impl ToastQueue {
         if index >= self.items.len() {
             return None;
         }
-        self.deadlines.remove(index);
+        self.slips.remove(index);
         Some(self.items.remove(index))
+    }
+
+    /// Drops the toasts that `gone` picks.
+    pub(crate) fn drop_where(&mut self, gone: impl Fn(&UiToast) -> bool) {
+        while let Some(i) = self.items.iter().position(&gone) {
+            self.remove(i);
+        }
+    }
+
+    /// Takes down the toast with this id.
+    fn take(&mut self, id: u64) -> Option<(UiToast, About)> {
+        let index = self.slips.iter().position(|slip| slip.id == id)?;
+        let about = self.slips[index].about;
+        Some((self.remove(index)?, about))
     }
 
     /// Drops the toasts whose time is up. Returns true when any went.
@@ -85,7 +121,7 @@ impl ToastQueue {
         let before = self.items.len();
         let mut i = 0;
         while i < self.items.len() {
-            if self.deadlines[i] <= now {
+            if self.slips[i].fades <= now {
                 self.remove(i);
             } else {
                 i += 1;
@@ -94,9 +130,14 @@ impl ToastQueue {
         self.items.len() != before
     }
 
+    /// When the next toast goes.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.slips.iter().map(|slip| slip.fades).min()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.items.clear();
-        self.deadlines.clear();
+        self.slips.clear();
     }
 }
 
@@ -162,6 +203,13 @@ fn when_label(modified: SystemTime) -> String {
         days @ 2..=30 => format!("{days} days ago"),
         _ => format!("{:04}-{:02}-{:02}", then.year, then.month, then.day),
     }
+}
+
+/// A command as the button of a toast has it, without its colon, and what that is when a key
+/// could run it as well.
+fn bare_command(cmd: &str) -> (&str, Option<CommandId>) {
+    let cmd = cmd.trim().trim_start_matches(':').trim();
+    (cmd, binding_command(cmd))
 }
 
 impl Controller {
@@ -359,9 +407,53 @@ impl Controller {
 
     // ----- toasts --------------------------------------------------------------------
 
+    /// A toast about the text in front. A view of a plugin has no text, and what is done there
+    /// works on the one before it.
     pub(crate) fn push_toast(&mut self, toast: UiToast) {
-        self.toasts.push(toast);
+        let front = self.ws.active_buffer_id();
+        let text = self.source.filter(|_| self.text_doc(front).is_none());
+        self.push_toast_about(toast, text.unwrap_or(front));
+    }
+
+    pub(crate) fn push_toast_about(&mut self, toast: UiToast, buffer: BufferId) {
+        self.toasts
+            .push(toast, Some((self.workspace_epoch, buffer)));
         self.bump();
+    }
+
+    /// The button of toast `index`, for the window.
+    pub(crate) fn button_of_toast(&self, index: usize) -> ToastButton {
+        let Some(slip) = self.toasts.slips.get(index) else {
+            return ToastButton::default();
+        };
+        ToastButton {
+            id: slip.id,
+            about: self
+                .still_open(slip.about)
+                .map_or_else(String::new, |id| self.buffer_name(id)),
+        }
+    }
+
+    fn still_open(&self, about: About) -> Option<BufferId> {
+        let (epoch, id) = about?;
+        (epoch == self.workspace_epoch && self.ws.buffer(id).is_some()).then_some(id)
+    }
+
+    /// The title of buffer `id`, or its path when another one has the same title.
+    fn buffer_name(&self, id: BufferId) -> String {
+        let Some(buffer) = self.ws.buffer(id) else {
+            return String::new();
+        };
+        let title = buffer.title();
+        let twin = self
+            .ws
+            .buffers()
+            .any(|(o, b)| o != id && b.title() == title);
+        let path = buffer.as_text_document().and_then(|d| d.path());
+        match path.filter(|_| twin) {
+            Some(path) => self.rel_path(path),
+            None => title,
+        }
     }
 
     /// A toast without a button. `severity` is `info`, `success`, `warning`, or `error`.
@@ -399,14 +491,95 @@ impl Controller {
         }
     }
 
-    /// The button of a toast: runs its command and takes the toast down.
-    pub(crate) fn toast_action(&mut self, cmd: &str) {
-        if let Some(i) = self.toasts.items().iter().position(|t| t.action_cmd == cmd) {
-            self.toasts.remove(i);
+    /// The button of toast `id`: takes the toast down and runs its command. One that can work
+    /// on a text goes back to the text the toast was about, whatever is in front by now.
+    pub(crate) fn toast_action(&mut self, id: u64) {
+        let Some((toast, about)) = self.toasts.take(id) else {
+            return;
+        };
+        let cmd = &toast.action_cmd;
+        if self.works_on_text(cmd) {
+            let Some(buffer) = self.still_open(about) else {
+                self.toast(
+                    "info",
+                    "Nothing changed",
+                    "The file this was about is not open any more.",
+                );
+                return;
+            };
+            if bare_command(cmd).1 == Some(CommandId::CloseBufferForce) {
+                self.drop_buffer(buffer);
+                return;
+            }
+            self.go_to_text(buffer);
         }
         if !self.run_command_text(cmd) {
             self.toast("warning", "Unknown command", cmd.trim());
         }
+        self.bump();
+    }
+
+    /// Whether `cmd`, as [`Self::run_command_text`] reads it, can work on the text in front.
+    /// One that opens a view or changes the window does not.
+    fn works_on_text(&self, cmd: &str) -> bool {
+        let (line, command) = bare_command(cmd);
+        if let Some(command) = command {
+            return match command.reach() {
+                Reach::Text | Reach::TextBy(_) | Reach::Keys(_) | Reach::Front => true,
+                Reach::Window | Reach::View(_) => false,
+                Reach::Action(plugin) => self.action_works_on_text(plugin),
+            };
+        }
+        let (name, arg) = line.split_once(' ').unwrap_or((line, ""));
+        match name {
+            "rename" | "plugin-mode" => true,
+            "run" => arg
+                .split_once(':')
+                .is_some_and(|(plugin, _)| self.action_works_on_text(plugin.trim())),
+            _ => false,
+        }
+    }
+
+    /// Whether the actions of `plugin` can read or change the text in front, or move in it.
+    fn action_works_on_text(&self, plugin: &str) -> bool {
+        let Some(plugin) = self.plugins.plugin(&plugin_name(plugin)) else {
+            return false;
+        };
+        let reaches = plugin.module.as_ref().and_then(|m| m.reaches("update"));
+        let Some(reaches) = reaches else {
+            return true;
+        };
+        reaches.iter().any(|name| {
+            matches!(
+                name.as_str(),
+                "editor.symbols_json"
+                    | "editor.jump_to"
+                    | "editor.set_selections"
+                    | "editor.switch_projection"
+                    | "editor.call_original"
+            ) || capability_of(name).is_none_or(|c| {
+                matches!(
+                    c.kind,
+                    CapabilityKind::ReadBuffer | CapabilityKind::EditBuffer
+                )
+            })
+        })
+    }
+
+    /// Brings `buffer` to the front, also from under whatever covers the panes.
+    fn go_to_text(&mut self, buffer: BufferId) {
+        self.close_canvases();
+        self.close_agent_studio();
+        self.close_start_page();
+        if buffer != self.ws.active_buffer_id() || self.source != Some(buffer) {
+            self.show_text_buffer(buffer);
+        }
+    }
+
+    /// Closes `buffer` with whatever is in it.
+    fn drop_buffer(&mut self, buffer: BufferId) {
+        self.ws.close_buffer(buffer);
+        self.focus_text_pane();
         self.bump();
     }
 
@@ -433,8 +606,7 @@ impl Controller {
 
     /// Runs `command` as a key would, including the commands only the host handles.
     pub(crate) fn run_command(&mut self, command: CommandId) {
-        let out = self.ws.execute_command(command);
-        self.handle_outcome(out);
+        self.perform(&command.clone(), Original::Command(command));
     }
 
     // ----- the start page ------------------------------------------------------------
@@ -716,23 +888,21 @@ impl Controller {
     /// Closes `buffer` (a tab's close button). Unsaved changes are never dropped silently:
     /// the buffer comes to the front and a toast offers to discard them.
     pub(crate) fn close_buffer(&mut self, buffer: BufferId) {
-        let Some(kind) = self.ws.buffer(buffer) else {
-            return;
-        };
-        if self.ws.is_buffer_modified(buffer) {
-            let title = kind.title();
-            self.show_text_buffer(buffer);
-            self.push_toast(UiToast {
-                severity: "warning".to_owned(),
-                title: format!("{title} has unsaved changes"),
-                detail: "Save it first, or close it and lose them.".to_owned(),
-                action_cmd: "close_buffer_force".to_owned(),
-            });
+        if self.ws.buffer(buffer).is_none() {
             return;
         }
-        self.ws.close_buffer(buffer);
-        self.focus_text_pane();
-        self.bump();
+        if self.ws.is_buffer_modified(buffer) {
+            self.show_text_buffer(buffer);
+            let toast = UiToast {
+                severity: "warning".to_owned(),
+                title: format!("{} has unsaved changes", self.buffer_name(buffer)),
+                detail: "Save it first, or close it and lose them.".to_owned(),
+                action_cmd: "close_buffer_force".to_owned(),
+            };
+            self.push_toast_about(toast, buffer);
+            return;
+        }
+        self.drop_buffer(buffer);
     }
 
     /// Files and folders the system hands over: from the Finder, `open -a`, or a dialog. A

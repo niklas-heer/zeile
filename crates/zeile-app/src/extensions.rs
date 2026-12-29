@@ -8,6 +8,7 @@
 //! `Extensions.signals`. Receivers run like hooks, with every write refused, so a signal
 //! can never borrow a receiver's capabilities, emit further signals, or queue work.
 mod filters;
+mod layers;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -20,6 +21,8 @@ use zeile_ui_rune::SurfaceItem;
 
 use crate::controller::Controller;
 use crate::plugins::Reads;
+
+pub(crate) use layers::{Suspension, live_binding, person_keymap};
 
 /// Most plugins one signal is delivered to, in plugin-name order.
 const MAX_SIGNAL_RECEIVERS: usize = 8;
@@ -59,6 +62,8 @@ pub(crate) struct ExtensionState {
     // Captures module swaps and manual actions even if they did not edit a file.
     rendered: BTreeMap<String, (u64, u64)>,
     layer: Option<KeyLayer>,
+    pub(crate) layers: layers::Layers,
+    pub(crate) advice: crate::advice::Advice,
     /// Signals committed runs emitted, delivered after their dispatch chain finished.
     pending_signals: VecDeque<PluginSignal>,
 }
@@ -243,6 +248,9 @@ impl Controller {
             self.leave_plugin_mode("toggle");
             return;
         }
+        if !self.may_take_typing() {
+            return;
+        }
         let Some(spec) = self.extension(plugin).filter(|s| !s.mode_keys.is_empty()) else {
             self.status(Severity::Error, format!("No active mode for {plugin}"));
             return;
@@ -297,6 +305,27 @@ impl Controller {
         if let Some((owner, action)) = exit {
             self.dispatch_plugin_action(&owner, Action::new(&action).with_text(reason));
         }
+    }
+
+    /// Ends the mode of a plugin, its typing filter and every chord, without a word to the
+    /// plugin.
+    fn drop_plugin_typing(&mut self) {
+        self.extensions.layer = None;
+        self.extensions.filter = None;
+        self.ws.keymap_mut().reset_pending();
+    }
+
+    /// Whether plugins may take what the person types. Says so when they may not.
+    fn may_take_typing(&mut self) -> bool {
+        if self.suspended() {
+            self.say_plugins_off();
+        }
+        !self.suspended()
+    }
+
+    pub(crate) fn say_plugins_off(&mut self) {
+        let text = format!("Plugins are off. {} brings them back.", layers::WAY_OUT);
+        self.status(Severity::Info, text);
     }
 
     fn current_layer(&self) -> Option<&KeyLayer> {
@@ -630,10 +659,15 @@ impl Controller {
         self.publish_surfaces();
     }
 
+    /// How many more signals the queue takes.
+    pub(crate) fn signals_left(&self) -> usize {
+        MAX_PENDING_SIGNALS.saturating_sub(self.extensions.pending_signals.len())
+    }
+
     /// Queue a committed `editor.emit_signal` write for delivery. The queue is bounded;
     /// a full queue drops the signal and says so once per overflowing signal.
     pub(crate) fn queue_signal(&mut self, from: &str, topic: String, payload_json: String) {
-        if self.extensions.pending_signals.len() >= MAX_PENDING_SIGNALS {
+        if self.signals_left() == 0 {
             self.status(
                 Severity::Warning,
                 format!("plugin {from}: signal `{topic}` dropped (queue is full)"),

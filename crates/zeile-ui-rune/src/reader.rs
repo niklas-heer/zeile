@@ -109,15 +109,19 @@ pub(crate) fn document(s: &UiState, pane: PaneId) -> Option<El> {
     };
     let editable = matches!(buffer, BufferKind::Text(_));
     let start = page.start;
-    let mut field = silent(&edit, TextStyle::new(m.font, 400.0).mono().lh(m.line_h))
-        .key(field_key(pane))
-        .label(buffer.title())
-        .absolute(at[0], at[1])
-        .read_only(!editable)
-        .a11y_text_actions(&[Action::SetTextSelection, Action::ReplaceSelectedText])
-        .on_a11y_text_action(move |s: &mut UiState, action, _: &mut Tx| {
-            act(s, pane, start, action)
-        });
+    let mut field = silent(
+        &edit,
+        TextStyle::new(m.font, 400.0)
+            .mono()
+            .lh(m.line_h)
+            .tracking(m.letter_spacing),
+    )
+    .key(field_key(pane))
+    .label(buffer.title())
+    .absolute(at[0], at[1])
+    .read_only(!editable)
+    .a11y_text_actions(&[Action::SetTextSelection, Action::ReplaceSelectedText])
+    .on_a11y_text_action(move |s: &mut UiState, action, _: &mut Tx| act(s, pane, start, action));
     if active && s.reader.in_text.get() {
         field = field.a11y_focused();
     }

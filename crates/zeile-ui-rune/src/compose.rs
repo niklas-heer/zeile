@@ -9,9 +9,12 @@ use std::ops::Range;
 
 use rune::{Color, Span, SpanBox};
 use zeile_display::{
-    BadgeKind, DisplayFace, RelativeDay, RowSpec, ceil_char_boundary, floor_char_boundary,
+    BadgeKind, BgKind, DisplayFace, RelativeDay, RowCaret, RowSpec, ceil_char_boundary,
+    floor_char_boundary,
 };
+use zeile_protocol::{Part, PartState, PartStyle, Shape};
 
+use crate::style::paint;
 use crate::theme::{INLINE_CODE_PAD, Theme};
 
 /// A hair space painted (not padded) in the accent color as the Insert-mode bar caret, so
@@ -25,7 +28,7 @@ const BAR_PAD: f32 = 0.9;
 const PROPORTIONAL_CARET_PAD: f32 = 1.5;
 
 /// How carets in this row are drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct CaretStyle {
     /// The row belongs to the focused pane.
     pub focused: bool,
@@ -36,6 +39,14 @@ pub(crate) struct CaretStyle {
     pub layer: bool,
     /// Draw Org badges as chips (rich rows only).
     pub badges: bool,
+    /// Resolved visual shape of the primary caret when styled (`None` follows `is_insert`).
+    pub shape: Option<Shape>,
+    /// Override color for the primary caret (already contrast-checked).
+    pub caret_bg: Option<Color>,
+    /// Override glyph color inside a primary block caret.
+    pub caret_fg: Option<Color>,
+    /// How wide a rule makes the primary bar caret, in points.
+    pub bar_width: Option<u16>,
 }
 
 /// Everything one row's text element needs.
@@ -147,6 +158,29 @@ fn span(start: usize, end: usize) -> Span {
     Span::new(start, end)
 }
 
+/// Emits a zero-pad [`SpanBox`] when `part` sets `radius` or `border`, returning whether it did.
+fn push_styled_box(
+    boxes: &mut Vec<(Range<usize>, SpanBox)>,
+    range: Range<usize>,
+    bg: Color,
+    part: &PartStyle,
+) -> bool {
+    if part.radius.is_none() && part.border.is_none() {
+        return false;
+    }
+    let mut bx = SpanBox::new().bg(bg).pad_y(0.0, 0.0);
+    if let Some(rad) = part.radius {
+        bx = bx.radius(f32::from(rad));
+    }
+    match (part.border_width.map(f32::from), part.border.map(paint)) {
+        (Some(w), Some(c)) if w > 0.0 => bx = bx.border(c, w),
+        (None, Some(c)) => bx = bx.border(c, 1.0),
+        _ => {}
+    }
+    boxes.push((range, bx));
+    true
+}
+
 /// Composes a row. `base_size` is the row's font size (for inline-code sizing).
 pub(crate) fn compose_row(
     row: &RowSpec,
@@ -156,6 +190,8 @@ pub(crate) fn compose_row(
 ) -> ComposedText {
     let text = row.text.as_str();
     let len = text.len();
+    // About how wide the hair space of a bar caret is.
+    let hair = base_size * 0.08;
     let mut inserts: Vec<Insertion> = Vec::new();
     let mut pad_bg: Option<Color> = None;
     let mut pad_fg: Option<Color> = None;
@@ -163,12 +199,26 @@ pub(crate) fn compose_row(
     // Carets: Insert-mode bars become inserted hair spaces; block carets past the last
     // character need a trailing pad cell to sit on.
     let caret_colors = |primary: bool| -> Color {
+        if primary && let Some(bg) = style.caret_bg {
+            return bg;
+        }
         let c = if primary {
             theme.caret
         } else {
             theme.caret_secondary
         };
         if style.focused { c } else { c.alpha(0.45) }
+    };
+    let caret_shape = |c: &RowCaret| -> Shape {
+        if c.is_primary
+            && let Some(shape) = style.shape
+        {
+            shape
+        } else if c.is_insert {
+            Shape::Bar
+        } else {
+            Shape::Block
+        }
     };
     // The caret layer paints the primary caret itself.
     let layered = |primary: bool| style.layer && primary;
@@ -177,7 +227,8 @@ pub(crate) fn compose_row(
         if layered(caret.is_primary) {
             continue;
         }
-        if caret.is_insert {
+        let shape = caret_shape(caret);
+        if shape == Shape::Bar {
             inserts.push(Insertion {
                 at,
                 kind: InsertKind::Bar {
@@ -185,22 +236,27 @@ pub(crate) fn compose_row(
                 },
                 text: BAR_CARET.to_owned(),
             });
-        } else if at >= len {
+        } else if at >= len && shape == Shape::Block {
             pad_bg = Some(caret_colors(caret.is_primary));
-            pad_fg = Some(theme.bg);
+            pad_fg = Some(
+                style
+                    .caret_fg
+                    .filter(|_| caret.is_primary)
+                    .unwrap_or(theme.bg),
+            );
         }
     }
     // The layered block caret lies under the text, so no background may cover its cell.
     let caret_cell = row
         .carets
         .iter()
-        .find(|c| style.focused && !c.is_insert && layered(c.is_primary))
+        .find(|c| style.focused && layered(c.is_primary) && caret_shape(c) == Shape::Block)
         .map(|c| floor_char_boundary(text, c.byte_offset.min(len)));
     // A selection that runs over the line break shows as a selected pad cell.
     for sel in &row.selections {
         if sel.end > len && pad_bg.is_none() && caret_cell != Some(len) {
             pad_bg = Some(if sel.is_primary {
-                theme.selection
+                theme.selection_bg(style.focused)
             } else {
                 theme.selection_secondary
             });
@@ -276,6 +332,11 @@ pub(crate) fn compose_row(
     let mut strikes = Vec::new();
     let mut boxes: Vec<(Range<usize>, SpanBox)> = Vec::new();
     let clamp = |o: usize| ceil_char_boundary(text, o.min(len));
+    let primary_caret = row
+        .carets
+        .iter()
+        .find(|c| c.is_primary)
+        .map(|c| floor_char_boundary(text, c.byte_offset.min(len)));
 
     // 1. Faces, run backgrounds, and run underlines.
     for run in &row.runs {
@@ -294,21 +355,50 @@ pub(crate) fn compose_row(
                 boxes.push((
                     s..e,
                     SpanBox::new()
-                        .bg(theme.raised)
+                        .bg(theme.inline_code_bg)
                         .pad_x(INLINE_CODE_PAD, INLINE_CODE_PAD),
                 ));
             } else {
-                spans.push(span(s, e).bg(theme.raised, 0.0));
+                spans.push(span(s, e).bg(theme.inline_code_bg, 0.0));
             }
         }
         if run.face == DisplayFace::Strikethrough {
             strikes.push((s, e));
         }
         if let Some(bg) = run.bg {
-            let mut sp = span(s, e);
-            sp.bg = Some(theme.bg_color(bg));
-            sp.bg_pad = 1.0;
-            spans.push(sp);
+            let color = theme.bg_color(bg);
+            if bg == BgKind::SearchMatch {
+                let selected = style.focused && primary_caret.is_some_and(|c| c >= rs && c < re);
+                let match_style = if selected {
+                    theme.part_in(Part::SearchMatch, PartState::Selected)
+                } else {
+                    theme.part(Part::SearchMatch)
+                };
+                let color = if selected {
+                    match_style.bg.map(paint).unwrap_or(color)
+                } else {
+                    color
+                };
+                let fg = if selected {
+                    match_style.fg.map(paint).or(theme.search_match_fg)
+                } else {
+                    theme.search_match_fg
+                };
+                if let Some(fg) = fg {
+                    spans.push(span(s, e).color(fg));
+                }
+                if !push_styled_box(&mut boxes, s..e, color, match_style) {
+                    let mut sp = span(s, e);
+                    sp.bg = Some(color);
+                    sp.bg_pad = 1.0;
+                    spans.push(sp);
+                }
+            } else {
+                let mut sp = span(s, e);
+                sp.bg = Some(color);
+                sp.bg_pad = 1.0;
+                spans.push(sp);
+            }
         }
         if let Some(kind) = run.underline {
             spans.push(span(s, e).underline(theme.underline_color(kind, run.face)));
@@ -330,60 +420,100 @@ pub(crate) fn compose_row(
     }
 
     // 2b. The bracket pair at the caret: a quiet fill and a bolder weight.
-    for b in &row.bracket_marks {
-        let (bs, be) = (clamp(b.start), clamp(b.end));
-        if bs < be {
-            let (s, e) = map.range(bs, be);
-            let sp = if caret_cell == Some(bs) {
-                span(s, e).weight(700.0)
-            } else {
-                span(s, e).bg(theme.bracket_match, 0.0).weight(700.0)
-            };
-            spans.push(sp);
-        }
-    }
-
-    // 3. Selections.
-    for sel in &row.selections {
-        let (ss, se) = (clamp(sel.start), clamp(sel.end));
-        let parts = match caret_cell.filter(|at| (ss..se).contains(at)) {
-            Some(at) => [(ss, at), (next_char_end(text, at), se)],
-            None => [(ss, se), (se, se)],
-        };
-        for (ss, se) in parts {
-            if ss < se {
-                let (s, e) = map.range(ss, se);
-                let mut sp = span(s, e);
-                sp.bg = Some(if sel.is_primary {
-                    theme.selection
+    if !row.bracket_marks.is_empty() {
+        let bracket_style = theme.part(Part::Bracket);
+        for b in &row.bracket_marks {
+            let (bs, be) = (clamp(b.start), clamp(b.end));
+            if bs < be {
+                let (s, e) = map.range(bs, be);
+                let sp = if caret_cell == Some(bs)
+                    || push_styled_box(&mut boxes, s..e, theme.bracket_bg, bracket_style)
+                {
+                    span(s, e).weight(700.0)
                 } else {
-                    theme.selection_secondary
-                });
-                sp.bg_pad = 0.0;
+                    span(s, e).bg(theme.bracket_bg, 0.0).weight(700.0)
+                };
                 spans.push(sp);
             }
         }
     }
 
-    // 4. Block carets on the cursor grapheme. A layered primary caret only tints its glyph.
-    for caret in row.carets.iter().filter(|c| !c.is_insert) {
-        let at = floor_char_boundary(text, caret.byte_offset.min(len));
-        if at < len && layered(caret.is_primary) {
+    // 3. Selections.
+    if !row.selections.is_empty() {
+        let sel_style = theme.part_in(
+            Part::Selection,
             if style.focused {
-                let (s, e) = map.range(at, next_char_end(text, at));
-                spans.push(span(s, e).color(theme.on_caret));
-            }
-        } else if at < len {
-            let end = next_char_end(text, at);
-            let (s, e) = map.range(at, end);
-            let mut sp = span(s, e).color(theme.on_caret);
-            sp.bg = Some(caret_colors(caret.is_primary));
-            sp.bg_pad = if style.proportional {
-                PROPORTIONAL_CARET_PAD
+                PartState::Focused
             } else {
-                0.0
+                PartState::Inactive
+            },
+        );
+        for sel in &row.selections {
+            let (ss, se) = (clamp(sel.start), clamp(sel.end));
+            let parts = match caret_cell.filter(|at| (ss..se).contains(at)) {
+                Some(at) => [(ss, at), (next_char_end(text, at), se)],
+                None => [(ss, se), (se, se)],
             };
-            spans.push(sp);
+            let color = if sel.is_primary {
+                theme.selection_bg(style.focused)
+            } else {
+                theme.selection_secondary
+            };
+            for (ss, se) in parts {
+                if ss < se {
+                    let (s, e) = map.range(ss, se);
+                    if sel.is_primary && push_styled_box(&mut boxes, s..e, color, sel_style) {
+                        continue;
+                    }
+                    let mut sp = span(s, e);
+                    sp.bg = Some(color);
+                    sp.bg_pad = 0.0;
+                    spans.push(sp);
+                }
+            }
+        }
+    }
+
+    // 4. Non-bar carets on the cursor grapheme. A layered primary block caret only tints its glyph.
+    for caret in &row.carets {
+        let shape = caret_shape(caret);
+        if shape == Shape::Bar {
+            continue;
+        }
+        let at = floor_char_boundary(text, caret.byte_offset.min(len));
+        if at >= len {
+            continue;
+        }
+        let (s, e) = map.range(at, next_char_end(text, at));
+        if layered(caret.is_primary) {
+            if style.focused && shape == Shape::Block {
+                spans.push(span(s, e).color(style.caret_fg.unwrap_or(theme.on_caret)));
+            }
+        } else {
+            let bg = caret_colors(caret.is_primary);
+            match shape {
+                Shape::Block => {
+                    let fg = style
+                        .caret_fg
+                        .filter(|_| caret.is_primary)
+                        .unwrap_or(theme.on_caret);
+                    let mut sp = span(s, e).color(fg);
+                    sp.bg = Some(bg);
+                    sp.bg_pad = if style.proportional {
+                        PROPORTIONAL_CARET_PAD
+                    } else {
+                        0.0
+                    };
+                    spans.push(sp);
+                }
+                Shape::Underline => {
+                    spans.push(span(s, e).underline(bg));
+                }
+                Shape::Hollow => {
+                    boxes.push((s..e, SpanBox::new().pad_y(0.0, 0.0).border(bg, 1.5)));
+                }
+                Shape::Bar => {}
+            }
         }
     }
 
@@ -417,7 +547,11 @@ pub(crate) fn compose_row(
             InsertKind::Bar { primary } => {
                 let mut sp = span(range.start, range.end).color(caret_colors(*primary));
                 sp.bg = Some(caret_colors(*primary));
-                sp.bg_pad = BAR_PAD;
+                // The hair space is about as wide as its padding on both sides.
+                sp.bg_pad = match style.bar_width.filter(|_| *primary) {
+                    Some(width) => ((f32::from(width) - hair) * 0.5).max(0.0),
+                    None => BAR_PAD,
+                };
                 spans.push(sp);
             }
         }
@@ -511,6 +645,10 @@ mod tests {
         proportional: false,
         layer: false,
         badges: false,
+        shape: None,
+        caret_bg: None,
+        caret_fg: None,
+        bar_width: None,
     };
 
     #[test]
@@ -543,6 +681,31 @@ mod tests {
                 .iter()
                 .any(|s| s.start == 2 && s.end == 3 && s.bg.is_some())
         );
+    }
+
+    #[test]
+    fn a_rule_sets_how_wide_the_primary_bar_caret_is() {
+        let mut r = row("ab");
+        for (byte_offset, is_primary) in [(1, true), (2, false)] {
+            r.carets.push(RowCaret {
+                byte_offset,
+                is_primary,
+                is_insert: true,
+            });
+        }
+        let pads = |bar_width| -> Vec<f32> {
+            let style = CaretStyle {
+                bar_width,
+                ..FOCUSED
+            };
+            let c = compose_row(&r, &theme(), 15.0, style);
+            assert_eq!(c.text, format!("a{BAR_CARET}b{BAR_CARET}"), "no text moves");
+            c.spans.iter().map(|s| s.bg_pad).collect()
+        };
+        assert_eq!(pads(None), [BAR_PAD, BAR_PAD]);
+        let wide = pads(Some(6));
+        assert!(wide[0] > 2.0 && wide[0] < 3.0, "{wide:?}");
+        assert_eq!(wide[1], BAR_PAD, "only the primary caret has a style");
     }
 
     #[test]
@@ -785,5 +948,114 @@ mod tests {
         assert_eq!(c.conceal, vec![11..17]);
         // A click on the chip lands on the badge's source start.
         assert_eq!(c.map.row_offset(9), 7);
+    }
+
+    #[test]
+    fn non_block_layered_caret_keeps_selection_and_glyph_intact() {
+        use std::sync::Arc;
+        use zeile_protocol::{StyleRule, StyleSheet};
+
+        use crate::host::{StyleLayer, StyleOwner, StyleStack};
+        use crate::style::themed;
+
+        let base = ThemePalette::dark();
+        let sheet = StyleSheet {
+            rules: vec![
+                StyleRule {
+                    part: "editor.selection".into(),
+                    state: "inactive".into(),
+                    bg: "#334455".into(),
+                    ..StyleRule::default()
+                },
+                StyleRule {
+                    part: "editor.search_match".into(),
+                    fg: "#111111".into(),
+                    bg: "#ffee00".into(),
+                    radius: 3,
+                    ..StyleRule::default()
+                },
+                StyleRule {
+                    part: "markup.code".into(),
+                    bg: "#223344".into(),
+                    ..StyleRule::default()
+                },
+            ],
+            ..StyleSheet::default()
+        };
+        let layers = [StyleLayer {
+            owner: StyleOwner::Config,
+            sheet: Arc::new(sheet),
+        }];
+        let t = themed(
+            &base,
+            StyleStack {
+                rev: 1,
+                layers: &layers,
+            },
+        );
+        let mut r = row("fn main");
+        r.carets.push(RowCaret {
+            byte_offset: 3,
+            is_primary: true,
+            is_insert: false,
+        });
+        r.selections.push(RowSelection {
+            start: 0,
+            end: 7,
+            is_primary: true,
+        });
+
+        // A hollow or underline layered caret does not carve out the selection or tint the glyph.
+        for shape in [Shape::Hollow, Shape::Underline, Shape::Bar] {
+            let c = compose_row(
+                &r,
+                &t,
+                14.0,
+                CaretStyle {
+                    focused: true,
+                    layer: true,
+                    shape: Some(shape),
+                    ..FOCUSED
+                },
+            );
+            assert!(
+                c.spans
+                    .iter()
+                    .any(|s| s.start == 0 && s.end == 7 && s.bg == Some(t.selection)),
+                "{shape:?} keeps continuous selection"
+            );
+            assert!(
+                !c.spans.iter().any(|s| s.color == Some(t.on_caret)),
+                "{shape:?} does not tint glyph with on_caret"
+            );
+        }
+
+        // Inactive selection uses the inactive selection bg.
+        let inactive = compose_row(
+            &r,
+            &t,
+            14.0,
+            CaretStyle {
+                focused: false,
+                layer: true,
+                ..FOCUSED
+            },
+        );
+        assert!(
+            inactive
+                .spans
+                .iter()
+                .any(|s| s.bg == Some(t.selection_inactive))
+        );
+
+        // Styled search match emits fg + rounded SpanBox.
+        let mut sm = row("find me");
+        let mut run = StyledRun::new(0, 4, DisplayFace::Plain);
+        run.bg = Some(BgKind::SearchMatch);
+        sm.runs.push(run);
+        let composed = compose_row(&sm, &t, 14.0, FOCUSED);
+        assert_eq!(composed.boxes.len(), 1);
+        assert_eq!(composed.boxes[0].0, 0..4);
+        assert!(composed.spans.iter().any(|s| s.color == t.search_match_fg));
     }
 }

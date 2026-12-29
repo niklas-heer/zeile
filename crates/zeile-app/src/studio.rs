@@ -1043,19 +1043,26 @@ impl Controller {
             .is_some_and(TerminalSession::is_running)
     }
 
-    /// Starts `command` (or an interactive shell when empty) in `cwd` (the project root
-    /// when empty) and shows the drawer. A running shell gets the command typed instead.
-    pub(crate) fn terminal_open(&mut self, cwd: &str, command: &str) -> Result<(), String> {
-        self.studio.drawer.visible = true;
-        let command = command.trim();
+    /// The folder a terminal for `cwd` starts in, the project itself for `""`.
+    pub(crate) fn terminal_dir(&self, cwd: &str) -> Result<PathBuf, String> {
         let dir = if cwd.trim().is_empty() {
             self.root.clone()
         } else {
             PathBuf::from(cwd)
         };
-        if !dir.is_dir() {
-            return Err(format!("{} is not a directory", dir.display()));
+        if dir.is_dir() {
+            Ok(dir)
+        } else {
+            Err(format!("{} is not a directory", dir.display()))
         }
+    }
+
+    /// Starts `command` (or an interactive shell when empty) in `cwd` (the project root
+    /// when empty) and shows the drawer. A running shell gets the command typed instead.
+    pub(crate) fn terminal_open(&mut self, cwd: &str, command: &str) -> Result<(), String> {
+        self.studio.drawer.visible = true;
+        let command = command.trim();
+        let dir = self.terminal_dir(cwd)?;
         // A shell started elsewhere must not run this command: restart it in `dir`.
         let elsewhere = self.studio.terminal.as_ref().is_some_and(|t| {
             let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -1338,19 +1345,32 @@ impl Controller {
         self.show_sidebar("projects");
     }
 
-    /// `editor.switch_project`: saves this workspace's session, then re-roots services,
-    /// git, the vault, plugins' policy, and the session on `path`.
-    pub(crate) fn switch_project(&mut self, path: &str) -> Result<(), String> {
+    /// The folder to go to for [`Self::switch_project`], `None` when it is open already.
+    /// `edited` says that there will be unsaved changes by then.
+    pub(crate) fn project_ahead(
+        &self,
+        path: &str,
+        edited: bool,
+    ) -> Result<Option<PathBuf>, String> {
         let target = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
         if !target.is_dir() {
             return Err(format!("{path} is not a directory"));
         }
         if target == self.root && self.opts.project {
-            return Ok(());
+            return Ok(None);
         }
-        if self.dirty_buffer_count() > 0 {
+        if edited || self.dirty_buffer_count() > 0 {
             return Err("save or discard your changes before switching projects".to_owned());
         }
+        Ok(Some(target))
+    }
+
+    /// `editor.switch_project`: saves this workspace's session, then re-roots services,
+    /// git, the vault, plugins' policy, and the session on `path`.
+    pub(crate) fn switch_project(&mut self, path: &str) -> Result<(), String> {
+        let Some(target) = self.project_ahead(path, false)? else {
+            return Ok(());
+        };
         self.save_session();
         // Commands typed after the switch must never run in the previous project.
         self.close_terminal_session();
@@ -1502,22 +1522,26 @@ impl Controller {
         self.refresh_open_plugins();
     }
 
+    /// The command that starts an agent, when there is something to ask it.
+    fn agent_program(&self, prompt: &str) -> Result<(String, Vec<String>), String> {
+        if prompt.trim().is_empty() {
+            return Err("describe the task first".to_owned());
+        }
+        let argv = &self.config.config().agent_command;
+        match argv.split_first() {
+            Some((program, args)) if !program.trim().is_empty() => {
+                Ok((program.trim().to_owned(), args.to_vec()))
+            }
+            _ => Err(AGENT_COMMAND_HINT.to_owned()),
+        }
+    }
+
     /// Starts a background task: the configured `agent_command` with `prompt` as its
     /// last argument, run directly (never through a shell) in the project directory.
     fn agent_new_task(&mut self, prompt: &str) -> Result<String, String> {
         let prompt = prompt.trim();
-        if prompt.is_empty() {
-            return Err("describe the task first".to_owned());
-        }
-        let argv = self.config.config().agent_command.clone();
-        let program = argv
-            .first()
-            .map(|p| p.trim().to_owned())
-            .unwrap_or_default();
-        if program.is_empty() {
-            return Err(AGENT_COMMAND_HINT.to_owned());
-        }
-        let mut args: Vec<String> = argv[1..].to_vec();
+        let (program, configured) = self.agent_program(prompt)?;
+        let mut args = configured.clone();
         args.push(prompt.to_owned());
         let id = self.studio.next_task_id();
         let project = self
@@ -1534,7 +1558,7 @@ impl Controller {
             status: "queued".to_owned(),
             ..AgentTask::default()
         };
-        let shown = argv[1..]
+        let shown = configured
             .iter()
             .fold(format!("$ {program}"), |acc, a| format!("{acc} {a}"));
         task.push_log(format!("{shown} {prompt:?}"));
@@ -1616,6 +1640,35 @@ impl Controller {
         changed
     }
 
+    /// Whether [`Self::agent_control`] can do this now.
+    pub(crate) fn agent_can(
+        &self,
+        action: &str,
+        task_id: &str,
+        payload: &str,
+    ) -> Result<(), String> {
+        if let Some(thread) = self.agents.thread(task_id) {
+            match action {
+                "approve" | "reject" => {
+                    return crate::agents::thread_approval(thread, payload).map(|_| ());
+                }
+                "stop" | "focus" => return Ok(()),
+                _ => {}
+            }
+        }
+        let task = self.studio.agent.tasks.iter().find(|t| t.id == task_id);
+        match action {
+            "follow" => Ok(()),
+            "new_task" => self.agent_program(payload).map(|_| ()),
+            "focus" | "stop" | "approve" | "reject" | "retry" if task.is_none() => {
+                Err(format!("no agent task `{task_id}`"))
+            }
+            "retry" => self.agent_program("again").map(|_| ()),
+            "focus" | "stop" | "approve" | "reject" => Ok(()),
+            other => Err(format!("unknown agent action `{other}`")),
+        }
+    }
+
     /// `editor.agent_control`.
     pub(crate) fn agent_control(
         &mut self,
@@ -1623,6 +1676,7 @@ impl Controller {
         task_id: &str,
         payload: &str,
     ) -> Result<(), String> {
+        self.agent_can(action, task_id, payload)?;
         // Thread ids belong to the Agent Studio's provider threads.
         if let Some(result) = self.agent_thread_control(action, task_id, payload) {
             return result;
@@ -1787,17 +1841,69 @@ impl Controller {
         Ok((plugins, themes))
     }
 
+    /// Whether [`Self::plugin_manage`] can start this now.
+    pub(crate) fn can_manage_plugin(&self, action: &str, spec: &str) -> Result<(), String> {
+        let builtin = zeile_protocol::builtin_plugin_source(spec).is_some();
+        match action {
+            "install" => {
+                self.extension_dirs()?;
+                let spec = spec.trim();
+                if spec.strip_prefix("github:").unwrap_or(spec).is_empty() {
+                    return Err("name a repository to install".to_owned());
+                }
+            }
+            "remove" => {
+                if builtin || self.plugins.is_reserved_builtin(spec) {
+                    return Err(format!("`{spec}` is built in; disable it instead"));
+                }
+                self.extension_dirs()?;
+            }
+            "update" => {
+                if builtin {
+                    return Err(format!("`{spec}` is built in and updates with Zeile"));
+                }
+                self.extension_dirs()?;
+                self.update_source(spec)?;
+            }
+            "enable" => {
+                if !builtin && self.plugins.plugin(spec).is_none() {
+                    self.installed_plugin(spec)?;
+                }
+            }
+            "disable" => {}
+            other => return Err(format!("unknown plugin action `{other}`")),
+        }
+        Ok(())
+    }
+
+    fn update_source(&self, name: &str) -> Result<String, String> {
+        self.plugin_registry()
+            .into_iter()
+            .find(|e| e.name == name && !e.builtin)
+            .map(|e| e.source)
+            .filter(|s| !s.is_empty() && s != "local")
+            .ok_or_else(|| format!("`{name}` has no remembered source to update from"))
+    }
+
+    fn installed_plugin(&self, name: &str) -> Result<PathBuf, String> {
+        let dir = self
+            .opts
+            .plugin_dir
+            .as_ref()
+            .ok_or("no plugins directory")?;
+        zeile_services::installed_plugin_entry(dir, name)
+            .ok_or_else(|| format!("plugin `{name}` is not installed"))
+    }
+
     /// `editor.plugin_manage`.
     pub(crate) fn plugin_manage(&mut self, action: &str, spec: &str) -> Result<String, String> {
+        self.can_manage_plugin(action, spec)?;
         let message = match action {
             "install" => {
                 let (plugins, themes) = self.extension_dirs()?;
                 // The plugin manager marks `owner/repo` as `github:owner/repo`.
                 let spec = spec.trim();
                 let spec = spec.strip_prefix("github:").unwrap_or(spec).to_owned();
-                if spec.is_empty() {
-                    return Err("name a repository to install".to_owned());
-                }
                 let label = format!("Installing {spec}…");
                 self.spawn_extension_job(label.clone(), None, move || {
                     zeile_services::install_extension_from_git(&spec, &plugins, &themes)
@@ -1805,11 +1911,6 @@ impl Controller {
                 label
             }
             "remove" => {
-                if self.plugins.is_reserved_builtin(spec)
-                    || zeile_protocol::builtin_plugin_source(spec).is_some()
-                {
-                    return Err(format!("`{spec}` is built in; disable it instead"));
-                }
                 let (plugins, themes) = self.extension_dirs()?;
                 let msg = zeile_services::remove_extension(spec, &plugins, &themes)?;
                 self.plugins.unload(spec);
@@ -1819,17 +1920,8 @@ impl Controller {
                 msg
             }
             "update" => {
-                if zeile_protocol::builtin_plugin_source(spec).is_some() {
-                    return Err(format!("`{spec}` is built in and updates with Zeile"));
-                }
                 let (plugins, themes) = self.extension_dirs()?;
-                let source = self
-                    .plugin_registry()
-                    .into_iter()
-                    .find(|e| e.name == spec && !e.builtin)
-                    .map(|e| e.source)
-                    .filter(|s| !s.is_empty() && s != "local")
-                    .ok_or_else(|| format!("`{spec}` has no remembered source to update from"))?;
+                let source = self.update_source(spec)?;
                 let name = spec.to_owned();
                 let label = format!("Updating {name}…");
                 self.spawn_extension_job(label.clone(), Some(name.clone()), move || {
@@ -1947,9 +2039,7 @@ impl Controller {
         if zeile_protocol::builtin_plugin_source(name).is_some() {
             self.plugins.load_builtin(name)?;
         } else {
-            let dir = self.opts.plugin_dir.clone().ok_or("no plugins directory")?;
-            let entry = zeile_services::installed_plugin_entry(&dir, name)
-                .ok_or_else(|| format!("plugin `{name}` is not installed"))?;
+            let entry = self.installed_plugin(name)?;
             self.plugins.load_from_file(name, &entry)?;
         }
         self.next_prompt();

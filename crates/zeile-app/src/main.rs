@@ -6,6 +6,7 @@
 //! subcommands, and `zeile live|mcp` change a running editor (see [`cli`]). `--snap PATH --scene NAME` renders a scene headlessly
 //! (Rune's own flags); see [`scenes::SCENES`] for the names.
 
+mod advice;
 mod agents;
 mod appearance;
 mod authoring;
@@ -28,6 +29,7 @@ mod plugin_catalog;
 mod plugin_editing;
 mod plugin_storage;
 mod plugins;
+mod popup;
 mod projections;
 mod registry;
 mod replacements;
@@ -37,6 +39,7 @@ mod session;
 mod settings;
 mod shell;
 mod studio;
+mod styles;
 mod syntax_queries;
 mod templates;
 #[cfg(test)]
@@ -93,6 +96,7 @@ Options:
                            start      the start page: keymap homes, themes, projects
                            whichkey   the which-key sheet after `space`
                            light      the code scene in Zeile Light
+                           clay       every part restyled by the examples/clay config
                            git_workbench  the full-canvas Git Workbench with hunk controls
                            settings   the Config Studio with the live typography card
                            reviews    the Git Workbench's Reviews tab on a pull request

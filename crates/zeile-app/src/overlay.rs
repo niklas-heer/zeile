@@ -1931,10 +1931,18 @@ impl Controller {
                 let (score, matched) = palette_match(query, &label)
                     .map(|(s, r)| (s + 2, r))
                     .or_else(|| palette_match(query, &b.chord).map(|(s, _)| (s + 1, Vec::new())))
-                    .or_else(|| palette_match(query, &b.group).map(|(s, _)| (s, Vec::new())))?;
+                    .or_else(|| palette_match(query, &b.group).map(|(s, _)| (s, Vec::new())))
+                    .or_else(|| {
+                        let owner = palette_match(query, b.owner.as_deref()?);
+                        owner.map(|(s, _)| (s, Vec::new()))
+                    })?;
                 let row = PickerRow {
                     label,
-                    detail: name,
+                    // Whoever took a key has to stand behind it.
+                    detail: match b.owner {
+                        Some(owner) => format!("{name} · {owner}"),
+                        None => name,
+                    },
                     hint: b.chord,
                     category: b.group,
                     matched,
@@ -2239,6 +2247,25 @@ impl Controller {
     }
 
     // ----- picking -------------------------------------------------------------------
+
+    /// Moves the selection to overlay row `index`, as the arrow keys do.
+    pub(crate) fn overlay_select(&mut self, index: usize) {
+        if let Some(state) = self.overlay.as_mut() {
+            state.select(index);
+            self.update_preview();
+            self.bump();
+        }
+    }
+
+    /// What palette row `index` opens or runs, with every argument.
+    pub(crate) fn overlay_row_action(&self, index: usize) -> String {
+        match self.overlay.as_ref().map(|state| &state.data) {
+            Some(OverlayData::Palette { entries, .. }) => entries
+                .get(index)
+                .map_or_else(String::new, |entry| format!("{entry:?}")),
+            _ => String::new(),
+        }
+    }
 
     /// Activates overlay row `index` and closes the overlay.
     pub(crate) fn overlay_pick(&mut self, index: usize) {

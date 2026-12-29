@@ -4,6 +4,11 @@
 //! [`UiCommand::PluginAction`](crate::UiCommand::PluginAction), never a [`LiveCmd`].
 
 use zeile_protocol::live::{LiveRect, LiveScope};
+use zeile_protocol::{StyleRule, StyleSheet};
+
+/// How a change and a question about a session's keys are named: this, and the session. No
+/// plugin has such a name.
+pub const LIVE_KEYS: &str = "keys:";
 
 /// Live sessions as the window shows them. A host that offers live sessions always returns
 /// one, also while nobody is connected: the Ask field and the way out work from the start.
@@ -44,6 +49,26 @@ impl LiveUi {
     #[must_use]
     pub fn has_bar(&self) -> bool {
         self.paused || !self.clients.is_empty() || !self.changes.is_empty()
+    }
+
+    /// What **Keep** does now: the modules, or without any the look, or else the keys. `None`
+    /// when nothing here can be kept.
+    #[must_use]
+    pub fn to_keep(&self) -> Option<LiveCmd> {
+        let any = |fits: fn(&LiveChangeView) -> bool| {
+            let mut changes = self.changes.iter();
+            changes.any(|c| c.state == LiveChangeState::Applied && fits(c))
+        };
+        let module = if any(|c| c.of_module().is_some()) {
+            None
+        } else if any(|c| c.module.is_empty()) {
+            Some(String::new())
+        } else if any(LiveChangeView::is_keys) {
+            Some(LIVE_KEYS.to_owned())
+        } else {
+            return None;
+        };
+        Some(LiveCmd::Keep { module })
     }
 
     /// Who last changed `module`, by plugin name.
@@ -123,7 +148,8 @@ pub struct LiveNeed {
 pub struct LiveChangeView {
     /// Grows with every change.
     pub id: u64,
-    /// The plugin name of the module (`live_timer`), or empty for a style change.
+    /// The plugin name of the module (`live_timer`), empty for a style change, or
+    /// [`LIVE_KEYS`] and the session for a change of keys.
     pub module: String,
     pub client: String,
     /// One line, such as `Bigger timer digits`.
@@ -132,6 +158,20 @@ pub struct LiveChangeView {
     pub state: LiveChangeState,
     /// The person wrote it.
     pub yours: bool,
+}
+
+impl LiveChangeView {
+    /// It bound keys.
+    #[must_use]
+    pub fn is_keys(&self) -> bool {
+        self.module.starts_with(LIVE_KEYS)
+    }
+
+    /// The plugin name of the module it changed.
+    #[must_use]
+    pub fn of_module(&self) -> Option<&str> {
+        (!self.module.is_empty() && !self.is_keys()).then_some(&*self.module)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -155,7 +195,7 @@ pub struct LiveGrantPrompt {
     /// Plugin names of modules it takes over from a client with the same name that left.
     pub continues: Vec<String>,
     /// Everything the person allowed those modules before, in words that follow “may”, each
-    /// with the plugin names of the modules it counts for.
+    /// with the plugin names of the modules it counts for, or with the keys.
     pub keeps: Vec<(String, Vec<String>)>,
 }
 
@@ -213,6 +253,68 @@ pub struct LiveModuleLayout {
     pub rects: Vec<LiveRect>,
     /// Width and height of its panel, while that is on screen.
     pub size: Option<[f32; 2]>,
+    /// Width and height of the window.
+    pub window: [f32; 2],
+}
+
+/// What the person changes in the style inspector. Each rule is everything they set for its
+/// part and state, and takes the place of what they set there before. [`Self::apply`] says
+/// what that makes of their sheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StyleEdit {
+    /// Show it without making it a change. `None` takes the preview back.
+    Preview(Option<StyleRule>),
+    /// Make it one change in the timeline. A rule without properties takes theirs away.
+    Set(StyleRule),
+    /// The same two for a named colour. An empty value takes theirs away.
+    PreviewToken {
+        name: String,
+        value: String,
+    },
+    SetToken {
+        name: String,
+        value: String,
+    },
+}
+
+impl StyleEdit {
+    /// The person's own `sheet` with this edit in it.
+    #[must_use]
+    pub fn apply(&self, sheet: &StyleSheet) -> StyleSheet {
+        let mut next = sheet.clone();
+        match self {
+            Self::Preview(None) => {}
+            Self::Preview(Some(rule)) | Self::Set(rule) => {
+                next.rules
+                    .retain(|r| r.part != rule.part || r.state != rule.state);
+                if !rule.is_empty() {
+                    next.rules.push(rule.clone());
+                }
+            }
+            Self::PreviewToken { .. } | Self::SetToken { .. } => next.patch(&self.patch()),
+        }
+        next
+    }
+
+    /// What the edit is about, as a sheet that only holds that.
+    #[must_use]
+    pub fn patch(&self) -> StyleSheet {
+        let mut patch = StyleSheet::default();
+        match self {
+            Self::Preview(rule) => patch.rules.extend(rule.clone()),
+            Self::Set(rule) => patch.rules.push(rule.clone()),
+            Self::PreviewToken { name, value } | Self::SetToken { name, value } => {
+                patch.tokens.insert(name.clone(), value.clone());
+            }
+        }
+        patch
+    }
+
+    /// Whether it is a change, and not something to look at for a moment.
+    #[must_use]
+    pub const fn commits(&self) -> bool {
+        matches!(self, Self::Set(_) | Self::SetToken { .. })
+    }
 }
 
 /// What the person does with live sessions.
@@ -253,6 +355,11 @@ pub enum LiveCmd {
     /// Stop and hide every live module and style. Also `Ctrl+Alt+Escape`.
     Pause,
     Resume,
+    /// The person restyles a part themselves. Also works where live sessions are not on offer.
+    Style(Box<StyleEdit>),
+    /// Take values out of the `style` of `config.mr`, as [`StyleSheet::patch`] reads it: an
+    /// empty colour, a rule without properties, or the properties a rule clears.
+    Unset(Box<StyleSheet>),
     /// Show the question about this module now.
     Review {
         module: String,
@@ -263,7 +370,8 @@ pub enum LiveCmd {
     /// decide later. It waits in [`LiveUi::permission`].
     PutAside,
     /// Keep one module, or all of them, by installing it the usual way. An empty name
-    /// keeps the live look instead, by writing it to `config.mr`.
+    /// keeps the live look instead, by writing it to `config.mr`. [`LIVE_KEYS`] does the
+    /// same with the keys, of one session when its name follows.
     Keep {
         module: Option<String>,
     },

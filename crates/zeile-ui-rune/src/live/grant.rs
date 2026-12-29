@@ -30,6 +30,12 @@ const INTERFACE: &str = "live-grant-interface";
 const EDIT: &str = "live-grant-edit";
 /// Focus order. Deny comes first and has focus when the prompt opens.
 const CHOICES: [&str; 3] = [DENY, INTERFACE, EDIT];
+/// What each of [`CHOICES`] says.
+const ANSWERS: [&str; 3] = [
+    "Deny",
+    "Allow the interface only",
+    "Allow the interface and text edits",
+];
 
 /// Marks Zeile's own questions about agents. Not in the icon table plugins draw from.
 pub(crate) static SHIELD: Icon = Icon {
@@ -154,6 +160,22 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
     let aims = !tx.key_repeat();
     let armed = aims && now >= shown.armed_at && now >= shown.moved_at + REST_SECS;
     let plain_key = ev.mods == Mods::default();
+    let page = match ev.key {
+        Key::PageUp => -1,
+        Key::PageDown => 1,
+        _ => 0,
+    };
+    if plain_key && page != 0 {
+        // An answer that scrolls away is no longer the one Enter gives.
+        shown.focus = 0;
+        shown.moved_at = now;
+        tx.focus(DENY, true);
+        // One of the two has more than fits.
+        for area in ["live-grant-body", "live-grant-facts"] {
+            tx.scroll_page(area, page);
+        }
+        return;
+    }
     let step = match ev.key {
         Key::Tab if ev.mods.shift => Some(CHOICES.len() - 1),
         Key::Tab | Key::Right | Key::Down => Some(1),
@@ -164,6 +186,10 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
         shown.focus = (shown.focus + step) % CHOICES.len();
         shown.moved_at = now;
         tx.focus(CHOICES[shown.focus], true);
+        // In a low window the choices scroll with the text.
+        if shown.focus != 0 {
+            tx.scroll_into_view(CHOICES[shown.focus]);
+        }
         return;
     }
     // Not the space bar, which someone who types on is likely to press.
@@ -205,9 +231,15 @@ fn answer(s: &mut UiState, choice: usize) {
     );
 }
 
-/// Turns the client away when its prompt is up, as part of the way out.
+/// Turns the client away as part of the way out, also while its prompt still waits for a
+/// pause in typing.
 pub(super) fn refuse(s: &mut UiState) {
-    answer(s, 0);
+    if let Some(id) = waiting(s).map(|prompt| prompt.id) {
+        s.live.grant.answered = Some(id);
+        send(s, LiveCmd::Deny { id });
+    } else {
+        answer(s, 0);
+    }
 }
 
 /// The client that waits for a pause in typing before its prompt appears.
@@ -366,9 +398,6 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
     let facts = col()
         .key("live-grant-facts")
         .w_full()
-        .min_h(0.0)
-        .shrink_by(1.0)
-        .scroll(ScrollSpec::default())
         .gap(6.0)
         .px(2.0)
         .children(continues)
@@ -429,12 +458,12 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
         .gap(6.0)
         .child(choice(
             1,
-            "Allow the interface only",
+            ANSWERS[1],
             &format!("It must ask you before {any_button} may edit your text."),
         ))
         .child(choice(
             2,
-            "Allow the interface and text edits",
+            ANSWERS[2],
             "Its buttons may also edit open files, when you press them.",
         ));
     let foot = row()
@@ -475,17 +504,33 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
                         .nowrap(),
                 ),
         ));
+    // Only the facts scroll, so the answers stay in view. A low window has no room for that,
+    // and there everything above Deny scrolls.
+    let (body, facts) = if window.1 < 560.0 {
+        (col().scroll(ScrollSpec::default()), facts.shrink_by(0.0))
+    } else {
+        let facts = facts.min_h(0.0).shrink_by(1.0);
+        (col(), facts.scroll(ScrollSpec::default()))
+    };
     let card = panel_card(t, "live-grant-card", CARD_W.min(window.0 - 24.0))
-        .max_h(window.1 - 24.0)
+        .max_h(super::question_room(window.1))
         .padding(18.0)
         .gap(14.0)
-        .child(head)
-        .child(who)
-        .child(facts)
-        // Dim until it takes an answer, so an early click is no surprise.
-        .child(choices.opacity(if shown.ready { 1.0 } else { 0.55 }))
-        .child(super::question_hint(t, shown.entered))
-        .child(foot);
+        .child(
+            body.key("live-grant-body")
+                .w_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .shrink_by(1.0)
+                .gap(14.0)
+                .child(head)
+                .child(who)
+                .child(facts)
+                // Dim until it takes an answer, so an early click is no surprise.
+                .child(choices.opacity(if shown.ready { 1.0 } else { 0.55 })),
+        )
+        .child(super::question_hint(t, shown.entered, Some(ANSWERS[shown.focus])).shrink_by(0.0))
+        .child(foot.shrink_by(0.0));
     let scrim = scrim(t, "overlay-live-grant", false)
         .role("alertdialog")
         .label(format!("{name} wants to change Zeile"))

@@ -63,7 +63,7 @@ Make the buffer switcher show only unsaved files. You can try the change against
 
 Choose **Only unsaved files**, then **Try picker**. The list shrinks to `notes.md` and `week.pulse`. The [workshop guide](docs/workshop.md) shows how to keep your version or go back to the original.
 
-You can also [rewrite the toolbar](docs/chrome.md), [edit a CSV through a dashboard](docs/documents.md), [select code by its syntax](docs/syntax-queries.md) or [try a writing environment](docs/environments.md). [Browse the gallery](https://zeile.nheer.io/gallery/) to try four interactive demos.
+You can also [restyle any part of the window](docs/styling.md), [change what keys, commands and popups do](docs/overrides.md), [rewrite the toolbar](docs/chrome.md), [edit a CSV through a dashboard](docs/documents.md), [select code by its syntax](docs/syntax-queries.md) or [try a writing environment](docs/environments.md). [Browse the gallery](https://zeile.nheer.io/gallery/) to try four interactive demos.
 
 ## Build a tool with several panes
 

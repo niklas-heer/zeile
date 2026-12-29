@@ -135,6 +135,7 @@ fn modules(
             module: module.to_owned(),
             rects,
             size: panel_size(s, module, elements),
+            window: s.window.get().into(),
         })
         .collect();
     (found, moving)
@@ -174,6 +175,7 @@ fn regions(s: &UiState, elements: &[ElementInfo]) -> Vec<LiveModuleLayout> {
         module: String::new(),
         rects,
         size: None,
+        window: s.window.get().into(),
     }]
 }
 

@@ -16,11 +16,10 @@ use zeile_display::{
     BufferDecorations, ParsedMarkdown, ParsedOrg, Projection, ProjectionOptions, RowSpec,
     parse_markdown_document, parse_org_document,
 };
+use zeile_protocol::Part;
 
 use crate::host::{EditorHost, GitWorkbenchTab};
-use crate::metrics::{
-    CodeMetrics, DRAWER_MAX_H, DRAWER_MIN_H, MD_LINE_H, MONO_ADVANCE_EM, ZEN_TEXT_X,
-};
+use crate::metrics::{CodeMetrics, DRAWER_MAX_H, DRAWER_MIN_H, MONO_ADVANCE_EM, ZEN_TEXT_X};
 use crate::theme::{Theme, ThemePalette};
 
 /// Columns of room kept between the caret and the right or left edge of a code pane.
@@ -129,8 +128,10 @@ pub(crate) struct RulerThumb {
 #[derive(Debug, Default)]
 struct PaneCache {
     version: u64,
+    /// `host.style().rev` the rows were projected with.
+    style_rev: u64,
     /// [`CodeMetrics::cache_key`] the rows were projected with.
-    metrics: (u32, u32),
+    metrics: [u32; 6],
     meta: Option<PaneMeta>,
     estimates: Rc<Vec<f32>>,
     rows: HashMap<usize, RowSpec>,
@@ -158,7 +159,12 @@ pub struct UiState {
     pane_widths: RefCell<HashMap<PaneId, f32>>,
     /// Horizontal scroll of monospace rows, and the pane width it was made for, per pane.
     hscroll: RefCell<HashMap<PaneId, (f32, f32)>>,
-    theme: Cell<Option<(ThemePalette, Theme)>>,
+    theme: RefCell<Option<(ThemePalette, u64, Rc<Theme>)>>,
+    plain_theme: RefCell<Option<(ThemePalette, Rc<Theme>)>>,
+    /// The size of the window in the frame drawn last, endless before the first one.
+    pub(crate) window: Cell<(f32, f32)>,
+    /// The size [`Self::theme`] was made for.
+    themed_window: Cell<(f32, f32)>,
     /// Source lines of the rows built since the last poll, per pane.
     visible: RefCell<HashMap<PaneId, (usize, usize)>>,
     /// Height of each pane's body (below its header) in the last frame.
@@ -171,6 +177,8 @@ pub struct UiState {
     graph_layouts: RefCell<HashMap<String, (u64, Rc<GraphPositions>)>>,
     /// Seconds of the last poll; drives the terminal caret and the agent HUD pulse.
     pub(crate) now: Cell<f64>,
+    /// The controls under the pointer that a style rule makes larger there.
+    pub(crate) swell: RefCell<crate::swell::Swell>,
     /// The tab under the pointer (its close button shows).
     pub(crate) hover_tab: Option<(PaneId, BufferId)>,
     /// Pan and zoom of each graph canvas, by slot.
@@ -194,13 +202,29 @@ pub struct UiState {
     /// The Git Workbench row under the pointer (its quick actions show).
     pub(crate) git_hover: Option<(GitWorkbenchTab, usize)>,
     /// The Git Workbench selection last scrolled into view: tab, row, and hunk.
-    pub(crate) followed_git: Cell<Option<(GitWorkbenchTab, usize, usize)>>,
+    pub(crate) followed_git: Cell<Option<(GitWorkbenchTab, usize, usize, u64)>>,
     /// The Config Studio setting last scrolled into view.
     pub(crate) followed_setting: RefCell<Option<String>>,
     /// The Config Studio's `config.mr` footer card is expanded.
     pub(crate) settings_source_open: bool,
     /// The plugin context menu opened by a secondary click in a source pane.
     pub(crate) panel_inputs: crate::panel::PanelInputs,
+    /// The chosen row of the popup a plugin drew this frame, and the one last scrolled to.
+    pub(crate) popup_row: RefCell<Option<String>>,
+    pub(crate) followed_popup_row: Option<String>,
+    /// What the person clicked once in a popup that a plugin draws.
+    pub(crate) asked: Option<crate::asked::Asked>,
+    /// The question in front, and since when ([`crate::consent`]).
+    pub(crate) questions: RefCell<Vec<crate::consent::Asked>>,
+    /// A plugin draws the open palette in this frame, or the context menu.
+    pub(crate) palette_drawn: Cell<bool>,
+    pub(crate) menu_drawn: Cell<bool>,
+    /// The row the person clicked in the palette of a plugin, whose page stays where it is.
+    pub(crate) popup_page: Option<crate::popup::Page>,
+    /// The chosen row of the native list that is open, as last scrolled to.
+    pub(crate) followed_choice: Option<crate::overlay::Choice>,
+    /// The version of the host after which a poll last looked for that row.
+    pub(crate) popup_look: u64,
     pub(crate) studio_ui: crate::agent_studio::StudioUi,
     pub(crate) surface_menu: Option<crate::surface::SurfaceMenu>,
     /// Inspect mode: the hover highlight and the keyboard's region cursor.
@@ -241,13 +265,17 @@ impl UiState {
             parsed_org: RefCell::new(HashMap::new()),
             pane_widths: RefCell::new(HashMap::new()),
             hscroll: RefCell::new(HashMap::new()),
-            theme: Cell::new(None),
+            theme: RefCell::default(),
+            plain_theme: RefCell::default(),
+            window: Cell::new((f32::INFINITY, f32::INFINITY)),
+            themed_window: Cell::default(),
             visible: RefCell::new(HashMap::new()),
             pane_heights: RefCell::new(HashMap::new()),
             zen: Cell::new(false),
             pane_bodies: RefCell::new(HashMap::new()),
             graph_layouts: RefCell::new(HashMap::new()),
             now: Cell::new(0.0),
+            swell: RefCell::default(),
             hover_tab: None,
             graph_views: HashMap::new(),
             graph_hover: None,
@@ -268,6 +296,15 @@ impl UiState {
             panel_inputs: Default::default(),
             studio_ui: Default::default(),
             surface_menu: None,
+            popup_row: RefCell::default(),
+            followed_popup_row: None,
+            asked: None,
+            questions: RefCell::default(),
+            palette_drawn: Cell::new(false),
+            menu_drawn: Cell::new(false),
+            popup_page: None,
+            followed_choice: None,
+            popup_look: 0,
             inspect: Default::default(),
             guide: Default::default(),
             clipboard: Default::default(),
@@ -285,6 +322,18 @@ impl UiState {
         }
     }
 
+    /// A permission or quit question has the keyboard. One of an agent that opened on its own
+    /// leaves the keys where they were.
+    pub(crate) fn asked(&self) -> bool {
+        match self.host.capability_prompt() {
+            Some(p) => !p
+                .ask
+                .as_ref()
+                .is_some_and(crate::host::CapabilityAsk::is_uninvited),
+            None => self.host.quit_confirm().is_some(),
+        }
+    }
+
     /// One of Zeile's own questions (capability approval, quit confirmation, a client
     /// asking to connect) is on screen. Nothing may cover it or take its keys.
     pub(crate) fn trusted_prompt(&self) -> bool {
@@ -298,7 +347,8 @@ impl UiState {
         self.metrics.get()
     }
 
-    /// Reads the host's font size, line height, and ligatures for the next frame.
+    /// Reads the host's font size, line height, ligatures, and active style geometry
+    /// (`editor.text`, `editor.gutter`) for the next frame.
     ///
     /// The column width is measured every frame. Rune draws the first frames before the code
     /// font has loaded and does not announce the switch, so a width kept here would stay the
@@ -306,11 +356,22 @@ impl UiState {
     pub(crate) fn refresh_metrics(&self) {
         let prefs = self.host.view_prefs();
         let font = prefs.code_font_size();
+        let t = self.theme();
+        let text = t.part(Part::Text);
+        let gutter = t.part(Part::Gutter);
+        let letter_spacing = text.spacing.map_or(0.0, |s| f32::from(s) / 10.0);
+        let text_pad_x = text.pad_x.map_or(0.0, f32::from);
+        let gutter_width = gutter.width.map(f32::from);
+        let gutter_pad_x = gutter.pad_x.map_or(0.0, f32::from);
         self.metrics.set(CodeMetrics {
             font,
             line_h: prefs.row_height(),
-            char_w: measure_column(font),
+            char_w: measure_column(font, letter_spacing),
             ligatures: prefs.ligatures,
+            letter_spacing,
+            text_pad_x,
+            gutter_width,
+            gutter_pad_x,
         });
     }
 
@@ -432,17 +493,46 @@ impl UiState {
         pos
     }
 
-    /// Resolved colors for the host's current palette.
-    pub(crate) fn theme(&self) -> Theme {
-        let palette = self.host.theme();
-        match self.theme.get() {
-            Some((p, t)) if p == palette => t,
-            _ => {
-                let t = Theme::from_palette(&palette);
-                self.theme.set(Some((palette, t)));
-                t
-            }
+    /// `e` drawn with [`Self::plain_theme`], on the plain canvas when a style may have changed
+    /// what lies under it.
+    pub(crate) fn on_plain_ground(&self, e: rune::El) -> rune::El {
+        if self.host.style().layers.is_empty() {
+            return e;
         }
+        let ground = rune::el().shrink_by(0.0).fill(self.plain_theme().bg);
+        ground.child(e)
+    }
+
+    /// The host's palette with every style layer applied.
+    pub(crate) fn theme(&self) -> Rc<Theme> {
+        let (palette, stack) = (self.host.theme(), self.host.style());
+        let window = self.window.get();
+        let mut held = self.theme.borrow_mut();
+        if let Some((p, rev, theme)) = &*held
+            && (*p, *rev) == (palette, stack.rev)
+            && (!theme.sized || self.themed_window.get() == window)
+        {
+            return Rc::clone(theme);
+        }
+        let theme = Rc::new(crate::style::themed_for(&palette, stack, window));
+        self.themed_window.set(window);
+        *held = Some((palette, stack.rev, Rc::clone(&theme)));
+        theme
+    }
+
+    /// The host's palette alone. Every question that can lose work or allow something draws with
+    /// it, so nothing that was restyled can hide or disguise them.
+    pub(crate) fn plain_theme(&self) -> Rc<Theme> {
+        let palette = self.host.theme();
+        let mut held = self.plain_theme.borrow_mut();
+        if let Some((p, theme)) = &*held
+            && *p == palette
+        {
+            return Rc::clone(theme);
+        }
+        let theme = Rc::new(Theme::from_palette(&palette));
+        *held = Some((palette, Rc::clone(&theme)));
+        theme
     }
 
     /// The editor host.
@@ -614,7 +704,7 @@ impl UiState {
     /// Left edge of code text: after the gutter, or a plain margin in zen mode.
     pub(crate) fn code_text_x(&self) -> f32 {
         if self.zen.get() {
-            ZEN_TEXT_X
+            ZEN_TEXT_X + self.metrics().text_pad_x
         } else {
             self.metrics().code_text_x()
         }
@@ -695,8 +785,9 @@ impl UiState {
         let Some(col) = caret else {
             return;
         };
-        let char_w = self.metrics().char_w;
-        let view_w = (width - self.code_text_x() - 8.0).max(char_w * 4.0);
+        let m = self.metrics();
+        let char_w = m.char_w;
+        let view_w = (width - self.code_text_x() - m.text_pad_x - 8.0).max(char_w * 4.0);
         let margin = (HSCROLL_MARGIN_COLS * char_w).min(view_w / 3.0);
         let caret_x = col as f32 * char_w;
         // A pane that got wider shows as much of the line's start as the caret allows.
@@ -713,15 +804,22 @@ impl UiState {
 
     fn refresh(&self, pane: PaneId) {
         let version = self.host.version();
+        let style_rev = self.host.style().rev;
         let metrics = self.metrics().cache_key();
         let mut cache = self.cache.borrow_mut();
         let entry = cache.entry(pane).or_default();
-        if entry.meta.is_some() && entry.version == version && entry.metrics == metrics {
+        if entry.meta.is_some()
+            && entry.version == version
+            && entry.style_rev == style_rev
+            && entry.metrics == metrics
+        {
             return;
         }
         entry.version = version;
+        entry.style_rev = style_rev;
         entry.metrics = metrics;
         entry.rows.clear();
+        self.hit_rows.borrow_mut().retain(|&(p, _), _| p != pane);
         let computed = self.with_projection(pane, |p| {
             let ws = self.host.workspace();
             let insert = pane == ws.active_pane_id() && ws.has_bar_caret();
@@ -749,8 +847,9 @@ impl UiState {
             let estimates = if meta.fixed_height {
                 Vec::new()
             } else {
+                let md_line_h = self.theme().prose_line_h();
                 (0..p.row_count())
-                    .map(|r| p.estimated_row_height(r, MD_LINE_H))
+                    .map(|r| p.estimated_row_height(r, md_line_h))
                     .collect()
             };
             (meta, estimates)
@@ -780,23 +879,27 @@ impl UiState {
             .unwrap_or_else(|| self.metrics().line_h)
     }
 
-    /// The spec of one row, projecting a window of rows on a miss.
-    pub(crate) fn row_spec(&self, pane: PaneId, row: usize) -> Option<RowSpec> {
+    /// The spec of one row together with its pane metadata, refreshing the cache once.
+    pub(crate) fn row_spec_and_meta(
+        &self,
+        pane: PaneId,
+        row: usize,
+    ) -> Option<(RowSpec, PaneMeta)> {
         self.refresh(pane);
-        if let Some(spec) = self
-            .cache
-            .borrow()
-            .get(&pane)
-            .and_then(|c| c.rows.get(&row))
-        {
-            return Some(spec.clone());
-        }
-        let count = self.pane_meta(pane).row_count;
-        if row >= count {
+        let meta = {
+            let cache = self.cache.borrow();
+            let entry = cache.get(&pane)?;
+            let meta = entry.meta.unwrap_or(PaneMeta::EMPTY);
+            if let Some(spec) = entry.rows.get(&row) {
+                return Some((spec.clone(), meta));
+            }
+            meta
+        };
+        if row >= meta.row_count {
             return None;
         }
         let start = row.saturating_sub(WINDOW_BEFORE);
-        let end = (row + WINDOW_AFTER).min(count);
+        let end = (row + WINDOW_AFTER).min(meta.row_count);
         let built: Vec<RowSpec> = self.with_projection(pane, |p| p.rows(start..end).collect())?;
         let mut cache = self.cache.borrow_mut();
         let entry = cache.entry(pane).or_default();
@@ -807,7 +910,12 @@ impl UiState {
             }
             entry.rows.insert(spec.row_idx, spec);
         }
-        found
+        found.map(|spec| (spec, meta))
+    }
+
+    /// The spec of one row, projecting a window of rows on a miss.
+    pub(crate) fn row_spec(&self, pane: PaneId, row: usize) -> Option<RowSpec> {
+        self.row_spec_and_meta(pane, row).map(|(spec, _)| spec)
     }
 
     /// Pane and buffer numbers start over on project switch. Discard the
@@ -870,16 +978,21 @@ impl UiState {
     }
 }
 
-/// The advance of one column of the code font at `size` points, measured over a run of
-/// digits so rounding inside the shaper averages out. Falls back to the typical 0.6em.
-fn measure_column(size: f32) -> f32 {
+/// The advance of one column of the code font at `size` points with `letter_spacing` points
+/// added between letters, measured over a run of digits so rounding inside the shaper averages
+/// out. Falls back to the typical 0.6em + `letter_spacing`.
+fn measure_column(size: f32, letter_spacing: f32) -> f32 {
     const SAMPLE: &str = "00000000000000000000000000000000";
-    let w = rune::text::advance(SAMPLE, rune::tok::TextStyle::new(size, 400.0).mono())
-        / SAMPLE.len() as f32;
-    if w.is_finite() && w > size * 0.3 && w < size * 1.2 {
+    let w = rune::text::advance(
+        SAMPLE,
+        rune::tok::TextStyle::new(size, 400.0)
+            .mono()
+            .tracking(letter_spacing),
+    ) / SAMPLE.len() as f32;
+    if w.is_finite() && w > size * 0.3 && w < size * 1.2 + letter_spacing * 1.5 {
         w
     } else {
-        size * MONO_ADVANCE_EM
+        size * MONO_ADVANCE_EM + letter_spacing
     }
 }
 
@@ -958,5 +1071,129 @@ mod tests {
             .execute_command(CommandId::InsertText("x".into()));
         let buffer = s.host.workspace().buffer(id).unwrap();
         assert!(!Rc::ptr_eq(&first, &s.parsed_markdown(id, buffer).unwrap()));
+    }
+
+    #[test]
+    fn row_cache_drops_when_style_rev_changes_and_only_then() {
+        use std::sync::Arc;
+        use zeile_protocol::{StyleRule, StyleSheet};
+
+        use crate::host::{
+            CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, SidebarPanel, StyleLayer,
+            StyleOwner, StyleStack, UiCommand, UiOverlay, UiWaker,
+        };
+        use zeile_core::{BufferId, KeyInput};
+        use zeile_display::BufferDecorations;
+
+        struct RevHost {
+            inner: SimpleHost,
+            layers: Vec<StyleLayer>,
+            rev: u64,
+        }
+        impl EditorHost for RevHost {
+            fn style(&self) -> StyleStack<'_> {
+                StyleStack {
+                    rev: self.rev,
+                    layers: &self.layers,
+                }
+            }
+            fn workspace(&self) -> &Workspace {
+                self.inner.workspace()
+            }
+            fn decorations(&self, buffer: BufferId) -> Option<&BufferDecorations> {
+                self.inner.decorations(buffer)
+            }
+            fn version(&self) -> u64 {
+                self.inner.version()
+            }
+            fn chrome(&self) -> ChromeInfo {
+                self.inner.chrome()
+            }
+            fn overlay(&self) -> Option<&UiOverlay> {
+                self.inner.overlay()
+            }
+            fn sidebar(&self) -> &[SidebarPanel] {
+                self.inner.sidebar()
+            }
+            fn panel_document(&self, buffer: BufferId) -> Option<&zeile_protocol::UiDocument> {
+                self.inner.panel_document(buffer)
+            }
+            fn capability_prompt(&self) -> Option<&CapabilityPrompt> {
+                self.inner.capability_prompt()
+            }
+            fn conflict(&self) -> Option<&ConflictBanner> {
+                self.inner.conflict()
+            }
+            fn setup(&mut self, waker: UiWaker) {
+                self.inner.setup(waker);
+            }
+            fn poll(&mut self, now_secs: f64) -> bool {
+                self.inner.poll(now_secs)
+            }
+            fn handle_key(&mut self, key: KeyInput) -> bool {
+                self.inner.handle_key(key)
+            }
+            fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+                self.inner.ime_preedit(text, cursor);
+            }
+            fn ime_commit(&mut self, text: &str) {
+                self.inner.ime_commit(text);
+            }
+            fn command(&mut self, command: UiCommand) {
+                self.inner.command(command);
+            }
+            fn apply_scene(&mut self, name: &str) {
+                self.inner.apply_scene(name);
+            }
+        }
+
+        let mut ws = Workspace::new();
+        ws.open_document(TextDocument::new(DocumentText::from(
+            "let a = 1;\nlet b = 2;\n",
+        )));
+        let pane = ws.active_pane_id();
+        let mut s = UiState::new(Box::new(RevHost {
+            inner: SimpleHost::new(ws),
+            layers: Vec::new(),
+            rev: 0,
+        }));
+
+        // Populate row cache at rev 0.
+        assert!(s.row_spec(pane, 0).is_some());
+        assert!(s.cache.borrow()[&pane].rows.contains_key(&0));
+        let theme_rev0 = s.theme();
+
+        // Same rev and version: refresh keeps the cached rows and cached theme.
+        s.refresh(pane);
+        assert!(s.cache.borrow()[&pane].rows.contains_key(&0));
+        assert!(Rc::ptr_eq(&theme_rev0, &s.theme()));
+
+        // Bumping style rev alone (without host version change) invalidates cache & theme.
+        let version = s.host.version();
+        let host = s.host_as_mut::<RevHost>().unwrap();
+        host.layers = vec![StyleLayer {
+            owner: StyleOwner::Config,
+            sheet: Arc::new(StyleSheet {
+                rules: vec![StyleRule {
+                    part: "syntax.keyword".into(),
+                    fg: "#ff0000".into(),
+                    ..StyleRule::default()
+                }],
+                ..StyleSheet::default()
+            }),
+        }];
+        host.rev = 1;
+        assert_eq!(s.host.version(), version);
+
+        s.refresh(pane);
+        assert!(s.cache.borrow()[&pane].rows.is_empty());
+        assert_eq!(s.cache.borrow()[&pane].style_rev, 1);
+        assert!(!Rc::ptr_eq(&theme_rev0, &s.theme()));
+
+        // Repopulate at rev 1, then confirm it stays cached while rev stays 1.
+        assert!(s.row_spec(pane, 0).is_some());
+        assert!(s.cache.borrow()[&pane].rows.contains_key(&0));
+        s.refresh(pane);
+        assert!(s.cache.borrow()[&pane].rows.contains_key(&0));
     }
 }

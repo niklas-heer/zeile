@@ -157,6 +157,38 @@ impl KeyInput {
         }
     }
 
+    /// The letter of the clipboard shortcut this key is wherever nothing is bound to it: `c`
+    /// copies, `x` cuts and `v` pastes. Super holds all three, and Ctrl also pastes.
+    #[must_use]
+    pub const fn clipboard_letter(&self) -> Option<char> {
+        let LogicalKey::Char(c) = self.key else {
+            return None;
+        };
+        let c = c.to_ascii_lowercase();
+        let held = !self.alt && ((self.super_key && !self.ctrl) || (self.ctrl && c == 'v'));
+        if held && matches!(c, 'c' | 'x' | 'v') {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    /// The edit this key makes on an active Emacs region while nothing is bound to it.
+    fn region_edit(self) -> Option<CommandId> {
+        if let Some(c) = self.printable_char() {
+            return Some(CommandId::InsertText(c.to_string()));
+        }
+        if self.ctrl || self.alt || self.super_key {
+            return None;
+        }
+        match self.key {
+            LogicalKey::Enter => Some(CommandId::InsertNewline),
+            LogicalKey::Backspace => Some(CommandId::Backspace),
+            LogicalKey::Delete => Some(CommandId::DeleteForward),
+            _ => None,
+        }
+    }
+
     const fn has_modifiers(&self) -> bool {
         self.ctrl || self.alt || self.shift || self.super_key
     }
@@ -566,6 +598,39 @@ pub enum CommandId {
     /// `tea`).
     OpenReviews,
 }
+
+/// What a command depends on besides the window, see [`CommandId::reach`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach<'a> {
+    /// It does the same wherever the person is.
+    Window,
+    /// The text in front: what is in it, its caret, its file, or how it is shown.
+    Text,
+    /// It shows something of the plugin with this name and runs none of its actions.
+    View(&'a str),
+    /// It runs an action of the plugin with this name.
+    Action(&'a str),
+    /// It works on the text in front through an action of the plugin with this name, or of
+    /// whichever one knows its language.
+    TextBy(Option<&'a str>),
+    /// It switches on keys of the plugin with this name for the text in front.
+    Keys(&'a str),
+    /// It runs an action of whichever plugin is in front.
+    Front,
+}
+
+/// The commands that take an argument after a colon.
+const ARGUMENT_FORMS: [&str; 9] = [
+    "find_char",
+    "till_char",
+    "insert_text",
+    "open_plugin_buffer",
+    "open_plugin_panel",
+    "plugin_command",
+    "plugin_mode",
+    "inspect_plugin",
+    "plugin_key_action",
+];
 
 static COMMANDS: &[(&str, CommandId, &str)] = &[
     ("move_left", CommandId::MoveLeft, "Move left"),
@@ -1265,6 +1330,9 @@ impl CommandId {
     pub fn from_name(name: &str) -> Option<Self> {
         let name = name.trim();
         if let Some((head, arg)) = name.split_once(':') {
+            if !ARGUMENT_FORMS.contains(&head) {
+                return None;
+            }
             let first = arg.chars().next();
             return match head {
                 "find_char" => first.map(|c| Self::FindChar(c, true)),
@@ -1301,6 +1369,12 @@ impl CommandId {
             .map(|(_, c, _)| c.clone())
     }
 
+    /// Other names of commands, each with the one it stands for.
+    #[must_use]
+    pub const fn aliases() -> &'static [(&'static str, &'static str)] {
+        ALIASES
+    }
+
     /// Every parameterless command, for the command palette.
     pub fn all() -> impl Iterator<Item = &'static Self> {
         COMMANDS.iter().map(|(_, c, _)| c)
@@ -1312,6 +1386,193 @@ impl CommandId {
     #[must_use]
     pub fn all_palette_commands() -> &'static [Self] {
         PALETTE_COMMANDS
+    }
+
+    /// Whether plugins and live sessions must leave this command, and the keys that run it,
+    /// alone. These are the ways out: whatever someone else changed, the person can still
+    /// save, undo, leave a mode, type, quit and take the change back. `config.mr` may bind
+    /// them freely.
+    #[must_use]
+    pub const fn is_sealed(&self) -> bool {
+        matches!(
+            self,
+            Self::Save
+                | Self::SaveAll
+                | Self::Undo
+                | Self::Redo
+                | Self::Quit
+                | Self::CloseBufferForce
+                | Self::NormalMode
+                | Self::InsertText(_)
+                | Self::Backspace
+                | Self::DeleteForward
+                | Self::OpenCommandPalette
+                | Self::ReloadConfig
+                | Self::ReloadPlugins
+                | Self::OpenPluginManager
+                | Self::ChangeZeile
+        )
+    }
+
+    /// Whether this throws away work that is saved nowhere, and asks nothing first.
+    #[must_use]
+    pub const fn can_lose_work(&self) -> bool {
+        matches!(self, Self::CloseBufferForce)
+    }
+
+    /// What this depends on. Keys and notices of others are judged by it, so there is no
+    /// catch-all: a new command has to be put where it belongs.
+    #[must_use]
+    pub fn reach(&self) -> Reach<'_> {
+        match self {
+            Self::PluginCommand { plugin, .. } => Reach::Action(plugin),
+            Self::PluginMode(plugin) => Reach::Keys(plugin),
+            Self::OpenPluginBuffer(plugin)
+            | Self::OpenPluginPanel(plugin)
+            | Self::InspectPlugin(plugin) => Reach::View(plugin),
+            // Whatever its name says, it is Enter on the line of the view in front.
+            Self::PluginKeyAction(_) => Reach::Front,
+            Self::MoveLeft
+            | Self::MoveRight
+            | Self::MoveUp
+            | Self::MoveDown
+            | Self::WordForward
+            | Self::WordBackward
+            | Self::WordEnd
+            | Self::LineStart
+            | Self::LineEnd
+            | Self::FirstNonBlank
+            | Self::DocStart
+            | Self::DocEnd
+            | Self::PageUp
+            | Self::PageDown
+            | Self::ExtendLine
+            | Self::SelectAll
+            | Self::FindChar(..)
+            | Self::MatchBracket
+            | Self::SearchPrompt
+            | Self::SearchNext
+            | Self::SearchPrev
+            | Self::AddCursorBelow
+            | Self::AddCursorAbove
+            | Self::KeepPrimarySelection
+            | Self::CollapseSelection
+            | Self::FlipSelection
+            | Self::InsertBefore
+            | Self::InsertAfter
+            | Self::InsertLineStart
+            | Self::InsertLineEnd
+            | Self::OpenBelow
+            | Self::OpenAbove
+            | Self::DeleteSelection
+            | Self::ChangeSelection
+            | Self::Yank
+            | Self::PasteAfter
+            | Self::PasteBefore
+            | Self::Undo
+            | Self::Redo
+            | Self::InsertText(_)
+            | Self::InsertNewline
+            | Self::Backspace
+            | Self::DeleteForward
+            | Self::Indent
+            | Self::Unindent
+            | Self::DeleteLine
+            | Self::YankLine
+            | Self::KillToLineEnd
+            | Self::SelectMode
+            | Self::Save
+            | Self::CloseBuffer
+            | Self::CloseBufferForce
+            | Self::ToggleMarkdownProjection
+            | Self::GotoDefinition
+            | Self::Hover
+            | Self::TriggerCompletion
+            | Self::RenameSymbol
+            | Self::NextDiagnostic
+            | Self::PrevDiagnostic
+            | Self::CheckPlugin
+            | Self::TestPlugin
+            | Self::FollowLink
+            | Self::ToggleFoldAtCursor
+            | Self::CycleGlobalFolds => Reach::Text,
+            Self::FormatBuffer => Reach::TextBy(None),
+            Self::OrgCycleTodo | Self::OrgToggleCheckbox | Self::OrgPromote | Self::OrgDemote => {
+                Reach::TextBy(Some("org_mode"))
+            }
+            Self::NormalMode
+            | Self::CommandMode
+            | Self::SaveAll
+            | Self::Quit
+            | Self::ClosePane
+            | Self::SplitHorizontal
+            | Self::SplitVertical
+            | Self::FocusLeft
+            | Self::FocusRight
+            | Self::FocusUp
+            | Self::FocusDown
+            | Self::FocusNextPane
+            | Self::FocusPrevPane
+            | Self::CycleNextBuffer
+            | Self::CyclePrevBuffer
+            | Self::OpenFilePicker
+            | Self::OpenGlobalSearch
+            | Self::OpenCommandPalette
+            | Self::OpenBufferPicker
+            | Self::ReloadConfig
+            | Self::ReloadPlugins
+            | Self::ToggleSidebar
+            | Self::OpenThemePicker
+            | Self::OpenKeymapPicker
+            | Self::OpenInspector
+            | Self::NewPlugin
+            | Self::SetKeymapHelix
+            | Self::SetKeymapNeovim
+            | Self::SetKeymapEmacs
+            | Self::SetKeymapDoom
+            | Self::SetKeymapVsCode
+            | Self::SetKeymapZed
+            | Self::ToggleZenMode
+            | Self::ToggleMinimalMode
+            | Self::ToggleCompactChrome
+            | Self::OpenVaultGraph
+            | Self::OpenOrgAgenda
+            | Self::ToggleTerminal
+            | Self::OpenProjects
+            | Self::ToggleAgentMode
+            | Self::ToggleAgentFollow
+            | Self::OpenWrapped
+            | Self::OpenPluginManager
+            | Self::GrowSplit
+            | Self::ShrinkSplit
+            | Self::EqualizeSplits
+            | Self::ToggleMaximizePane
+            | Self::OpenStartPage
+            | Self::ChangeZeile
+            | Self::ToggleFileTree
+            | Self::ToggleWrappedCanvas
+            | Self::ExportWrappedPng
+            | Self::OpenCheatsheet
+            | Self::OpenGitWorkbench
+            | Self::OpenSettings
+            | Self::EditConfigSource
+            | Self::ToggleLigatures
+            | Self::ToggleNerdFont
+            | Self::IncreaseFontSize
+            | Self::DecreaseFontSize
+            | Self::ResetFontSize
+            | Self::OpenReviews => Reach::Window,
+        }
+    }
+
+    /// Every command there is. One that takes an argument is there once for each form that
+    /// [`Self::from_name`] reads, with `arg`.
+    pub fn every(arg: &str) -> impl Iterator<Item = Self> {
+        let forms: Vec<Self> = ARGUMENT_FORMS
+            .iter()
+            .filter_map(|form| Self::from_name(&format!("{form}:{arg}")))
+            .collect();
+        Self::all().cloned().chain(forms)
     }
 
     /// The command-palette group: `"Navigation"`, `"Editing"`, `"Search"`,
@@ -1778,6 +2039,18 @@ impl KeyTrieNode {
         }
     }
 
+    /// Every binding below this node, with the keys that lead there after `path`.
+    fn leaves(&self, path: &mut Vec<KeyInput>, out: &mut Vec<(Vec<KeyInput>, KeyAction)>) {
+        for (key, child) in &self.children {
+            path.push(*key);
+            match child {
+                KeyTrie::Leaf(action) => out.push((path.clone(), action.clone())),
+                KeyTrie::Node(n) => n.leaves(path, out),
+            }
+            path.pop();
+        }
+    }
+
     fn node_mut(&mut self, keys: &[KeyInput]) -> Option<&mut Self> {
         let Some((first, rest)) = keys.split_first() else {
             return Some(self);
@@ -1837,6 +2110,157 @@ pub struct KeyBindingEntry {
     /// The command's human description.
     pub description: String,
     pub command: CommandId,
+    /// Who bound it: `config.mr`, a plugin or a live session. `None` for the keymap home.
+    pub owner: Option<String>,
+}
+
+/// The owner of bindings that come from the person's own config.
+pub const CONFIG_OWNER: &str = "config.mr";
+
+/// Who bound a key, and what they call it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mark {
+    owner: String,
+    label: Option<String>,
+}
+
+/// One key of a [`KeyLayer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerKey {
+    pub mode: Mode,
+    pub keys: Vec<KeyInput>,
+    /// `None` takes the binding away (`no_op`).
+    pub command: Option<CommandId>,
+    /// What the owner calls the command, for hints.
+    pub label: Option<String>,
+    /// The command itself needs a yes, even when the key did nothing before. True for one
+    /// that is sealed or can lose work.
+    pub asks: bool,
+}
+
+/// The keys one plugin or live session binds on top of everything below it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyLayer {
+    /// Who the keys belong to, as the person reads it.
+    pub owner: String,
+    pub keys: Vec<LayerKey>,
+}
+
+impl KeyLayer {
+    /// Reads a layer in the notation of `config.mr`. `resolve` turns a value into a command
+    /// and what its owner calls it. One key that makes no sense fails the whole layer.
+    pub fn parse<'a>(
+        owner: &str,
+        bindings: impl IntoIterator<Item = (&'a String, &'a String)>,
+        preset: KeymapPreset,
+        resolve: impl Fn(&str) -> Option<(CommandId, Option<String>)>,
+    ) -> Result<Self, KeymapError> {
+        let mut layer = Self {
+            owner: owner.to_owned(),
+            keys: Vec::new(),
+        };
+        for (raw_keys, raw_command) in bindings {
+            let (mode, keys) = parse_binding(raw_keys, preset)?;
+            let (command, label) = if raw_command.trim() == NO_OP {
+                (None, None)
+            } else {
+                let (command, label) = resolve(raw_command).ok_or_else(|| KeymapError {
+                    input: raw_keys.clone(),
+                    message: format!("there is no command `{raw_command}`"),
+                })?;
+                (Some(command), label)
+            };
+            let asks = command
+                .as_ref()
+                .is_some_and(|c| c.is_sealed() || c.can_lose_work());
+            layer.keys.push(LayerKey {
+                mode,
+                keys,
+                command,
+                label,
+                asks,
+            });
+        }
+        Ok(layer)
+    }
+
+    /// The same layer, where commands that `asks` names need a yes as well.
+    #[must_use]
+    pub fn asking(mut self, asks: impl Fn(&CommandId) -> bool) -> Self {
+        for key in &mut self.keys {
+            key.asks |= key.command.as_ref().is_some_and(&asks);
+        }
+        self
+    }
+}
+
+/// A binding that a layer took away or gave another meaning, or a key that did nothing and now
+/// runs a command that [asks](LayerKey::asks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Displaced {
+    pub mode: Mode,
+    /// The key the layer binds, in the notation of the home.
+    pub key: String,
+    /// The binding that no longer works. Longer or shorter than `key` when one hides the
+    /// other.
+    pub lost: String,
+    /// The command that key ran. Empty when it did nothing.
+    pub was: String,
+    /// The command `key` runs now, or `None` when it does nothing.
+    pub now: Option<CommandId>,
+}
+
+impl Displaced {
+    /// Whether nothing is lost, and the question is only about what the key runs now.
+    #[must_use]
+    pub const fn is_new_key(&self) -> bool {
+        self.was.is_empty()
+    }
+
+    /// Whether a yes to `self` is one to `other` too. Who agreed to a command on a key that
+    /// did something also agreed to it on the free key.
+    #[must_use]
+    pub fn covers(&self, other: &Self) -> bool {
+        self == other
+            || other.is_new_key()
+                && (self.mode, &self.key, &self.now) == (other.mode, &other.key, &other.now)
+    }
+
+    /// Whether the layer took this away with `keys` in `mode`.
+    #[must_use]
+    pub fn is_about(&self, mode: Mode, keys: &[KeyInput], preset: KeymapPreset) -> bool {
+        self.mode == mode && self.key == preset.format_keys(keys)
+    }
+
+    /// As [`Self::is_about`], for a binding as `config.mr` writes it.
+    #[must_use]
+    pub fn is_of(&self, raw: &str, preset: KeymapPreset) -> bool {
+        parse_binding(raw, preset).is_ok_and(|(mode, keys)| self.is_about(mode, &keys, preset))
+    }
+
+    /// The key as `config.mr` writes it.
+    #[must_use]
+    pub fn raw(&self) -> String {
+        format!("{}:{}", self.mode.name().to_lowercase(), self.key)
+    }
+}
+
+/// The value that unbinds a key.
+const NO_OP: &str = "no_op";
+
+/// `"[mode:]keys"` in the notation of `preset`. Without a mode it is Normal mode.
+pub fn parse_binding(
+    raw: &str,
+    preset: KeymapPreset,
+) -> Result<(Mode, Vec<KeyInput>), KeymapError> {
+    let (mode, keys) = match raw.split_once(':') {
+        Some(("normal", rest)) => (Mode::Normal, rest),
+        Some(("insert", rest)) => (Mode::Insert, rest),
+        Some(("select", rest)) => (Mode::Select, rest),
+        _ => (Mode::Normal, raw),
+    };
+    let keys = KeyInput::parse_sequence_for(keys, preset)?;
+    Ok((mode, keys.into_iter().map(KeyInput::normalized).collect()))
 }
 
 /// Per-mode keymap tries plus the pending-key state.
@@ -1847,6 +2271,8 @@ pub struct Keymap {
     pending_mode: Mode,
     awaiting_char: Option<bool>,
     preset: KeymapPreset,
+    /// Bindings that do not come from the home.
+    marks: BTreeMap<(Mode, Vec<KeyInput>), Mark>,
 }
 
 impl Default for Keymap {
@@ -1975,6 +2401,7 @@ impl Keymap {
             pending_mode: Mode::Normal,
             awaiting_char: None,
             preset: KeymapPreset::Helix,
+            marks: BTreeMap::new(),
         }
     }
 
@@ -2912,7 +3339,18 @@ impl Keymap {
             .iter()
             .map(|(k, t)| {
                 let desc = match t {
-                    KeyTrie::Leaf(KeyAction::Command(c)) => c.description(),
+                    KeyTrie::Leaf(KeyAction::Command(c)) => {
+                        let mut keys = self.pending.clone();
+                        keys.push(*k);
+                        match self.mark(self.pending_mode, &keys) {
+                            // The person knows what they wrote themselves.
+                            Some(m) if m.owner != CONFIG_OWNER => {
+                                let what = m.label.clone().unwrap_or_else(|| c.description());
+                                format!("{what} · {}", m.owner)
+                            }
+                            _ => c.description(),
+                        }
+                    }
                     KeyTrie::Leaf(KeyAction::AwaitChar { inclusive: true }) => "Find char".into(),
                     KeyTrie::Leaf(KeyAction::AwaitChar { inclusive: false }) => "Till char".into(),
                     KeyTrie::Node(n) if n.label.is_empty() => "…".into(),
@@ -2948,23 +3386,9 @@ impl Keymap {
     /// Every binding in `mode` as `(keys, action)`, in key order.
     #[must_use]
     pub fn bindings(&self, mode: Mode) -> Vec<(Vec<KeyInput>, KeyAction)> {
-        fn walk(
-            node: &KeyTrieNode,
-            path: &mut Vec<KeyInput>,
-            out: &mut Vec<(Vec<KeyInput>, KeyAction)>,
-        ) {
-            for (key, child) in &node.children {
-                path.push(*key);
-                match child {
-                    KeyTrie::Leaf(action) => out.push((path.clone(), action.clone())),
-                    KeyTrie::Node(n) => walk(n, path, out),
-                }
-                path.pop();
-            }
-        }
         let mut out = Vec::new();
         if let Some(root) = self.modes.get(&mode) {
-            walk(root, &mut Vec::new(), &mut out);
+            root.leaves(&mut Vec::new(), &mut out);
         }
         out
     }
@@ -2984,6 +3408,7 @@ impl Keymap {
     pub fn bindings_summary_for(&self, mode: Mode) -> Vec<KeyBindingEntry> {
         fn walk(
             km: &Keymap,
+            mode: Mode,
             node: &KeyTrieNode,
             group: Option<&str>,
             path: &mut Vec<KeyInput>,
@@ -2992,13 +3417,19 @@ impl Keymap {
             for (key, child) in &node.children {
                 path.push(*key);
                 match child {
-                    KeyTrie::Leaf(KeyAction::Command(c)) => out.push(KeyBindingEntry {
-                        chord: km.preset.format_keys(path),
-                        keys: path.clone(),
-                        group: group.map_or_else(|| c.category().to_owned(), str::to_owned),
-                        description: c.description(),
-                        command: c.clone(),
-                    }),
+                    KeyTrie::Leaf(KeyAction::Command(c)) => {
+                        let mark = km.mark(mode, path);
+                        out.push(KeyBindingEntry {
+                            chord: km.preset.format_keys(path),
+                            keys: path.clone(),
+                            group: group.map_or_else(|| c.category().to_owned(), str::to_owned),
+                            description: mark
+                                .and_then(|m| m.label.clone())
+                                .unwrap_or_else(|| c.description()),
+                            command: c.clone(),
+                            owner: mark.map(|m| m.owner.clone()),
+                        });
+                    }
                     KeyTrie::Leaf(KeyAction::AwaitChar { .. }) => {}
                     KeyTrie::Node(n) => {
                         let label = if n.label.is_empty() {
@@ -3006,7 +3437,7 @@ impl Keymap {
                         } else {
                             Some(n.label.as_str())
                         };
-                        walk(km, n, label, path, out);
+                        walk(km, mode, n, label, path, out);
                     }
                 }
                 path.pop();
@@ -3014,7 +3445,7 @@ impl Keymap {
         }
         let mut out = Vec::new();
         if let Some(root) = self.modes.get(&mode) {
-            walk(self, root, None, &mut Vec::new(), &mut out);
+            walk(self, mode, root, None, &mut Vec::new(), &mut out);
         }
         out
     }
@@ -3023,6 +3454,31 @@ impl Keymap {
     #[must_use]
     pub fn format_keys(&self, keys: &[KeyInput]) -> String {
         self.preset.format_keys(keys)
+    }
+
+    fn mark(&self, mode: Mode, keys: &[KeyInput]) -> Option<&Mark> {
+        if self.marks.is_empty() {
+            return None;
+        }
+        self.marks.get(&(mode, keys.to_vec()))
+    }
+
+    /// Whether a plugin or a live session bound the keys that `key` completes in `mode`.
+    /// Ask before [`Self::feed`], which forgets the keys before it.
+    #[must_use]
+    pub fn bound_by_others(&self, mode: Mode, key: KeyInput) -> bool {
+        if self.marks.is_empty() {
+            return false;
+        }
+        let mut keys = if self.pending_mode == mode {
+            self.pending.clone()
+        } else {
+            Vec::new()
+        };
+        keys.push(key.normalized());
+        self.marks
+            .get(&(mode, keys))
+            .is_some_and(|mark| mark.owner != CONFIG_OWNER)
     }
 
     /// Applies user overrides from `config.mr`. Keys are `"[mode:]keys"`
@@ -3034,23 +3490,34 @@ impl Keymap {
         &mut self,
         overrides: &BTreeMap<String, String>,
     ) -> Result<usize, Vec<KeymapError>> {
+        self.override_keys(overrides, None)
+    }
+
+    /// [`Self::apply_overrides`] for the bindings the person wrote, so that lists of keys
+    /// can say so.
+    pub fn apply_config(
+        &mut self,
+        overrides: &BTreeMap<String, String>,
+    ) -> Result<usize, Vec<KeymapError>> {
+        self.override_keys(overrides, Some(CONFIG_OWNER))
+    }
+
+    fn override_keys(
+        &mut self,
+        overrides: &BTreeMap<String, String>,
+        owner: Option<&str>,
+    ) -> Result<usize, Vec<KeymapError>> {
         let mut errors = Vec::new();
         let mut applied = 0;
         for (raw_keys, raw_cmd) in overrides {
-            let (mode, keys) = match raw_keys.split_once(':') {
-                Some(("normal", rest)) => (Mode::Normal, rest),
-                Some(("insert", rest)) => (Mode::Insert, rest),
-                Some(("select", rest)) => (Mode::Select, rest),
-                _ => (Mode::Normal, raw_keys.as_str()),
-            };
-            let keys = match KeyInput::parse_sequence_for(keys, self.preset) {
+            let (mode, keys) = match parse_binding(raw_keys, self.preset) {
                 Ok(k) => k,
                 Err(e) => {
                     errors.push(e);
                     continue;
                 }
             };
-            if raw_cmd.trim() == "no_op" {
+            if raw_cmd.trim() == NO_OP {
                 self.unbind(mode, &keys);
                 applied += 1;
                 continue;
@@ -3058,6 +3525,13 @@ impl Keymap {
             match CommandId::from_name(raw_cmd) {
                 Some(cmd) => {
                     self.bind(mode, &keys, cmd);
+                    if let Some(owner) = owner {
+                        let mark = Mark {
+                            owner: owner.to_owned(),
+                            label: None,
+                        };
+                        self.marks.insert((mode, keys), mark);
+                    }
                     applied += 1;
                 }
                 None => errors.push(KeymapError {
@@ -3070,6 +3544,203 @@ impl Keymap {
             Ok(applied)
         } else {
             Err(errors)
+        }
+    }
+
+    /// Puts `layer` on top, all of it or nothing, and says which bindings it displaced.
+    ///
+    /// A layer leaves the ways out alone: Escape, typing, and every key that runs a sealed
+    /// command ([`CommandId::is_sealed`]). What a key does without a binding counts too, such
+    /// as pasting.
+    pub fn apply_layer(&mut self, layer: &KeyLayer) -> Result<Vec<Displaced>, KeymapError> {
+        let mut next = self.clone();
+        let mut lost = Vec::new();
+        let mut own: Vec<(Mode, &[KeyInput])> = Vec::new();
+        for LayerKey {
+            mode,
+            keys,
+            command,
+            label,
+            asks,
+        } in &layer.keys
+        {
+            let shown = self.preset.format_keys(keys);
+            let (known, mut same) = (lost.len(), false);
+            let refuse = |message: String| KeymapError {
+                input: shown.clone(),
+                message,
+            };
+            if keys.is_empty() {
+                return Err(refuse("an empty key".to_owned()));
+            }
+            if keys.iter().any(|k| k.key == LogicalKey::Escape) {
+                return Err(refuse("Escape always means the same".to_owned()));
+            }
+            if self.types_text(*mode, keys[0]) {
+                return Err(refuse(format!(
+                    "`{}` types text in {} mode",
+                    self.preset.format_key(&keys[0]),
+                    mode.name()
+                )));
+            }
+            if let Some((_, other)) = own
+                .iter()
+                .find(|(m, k)| m == mode && (k.starts_with(keys) || keys.starts_with(k)))
+            {
+                let other = self.preset.format_keys(other);
+                return Err(refuse(format!("it hides `{other}` of the same layer")));
+            }
+            own.push((*mode, keys));
+            let always = |keys: &[KeyInput], was: &str| {
+                refuse(format!(
+                    "`{}` runs `{was}`, and that key always works",
+                    self.preset.format_keys(keys)
+                ))
+            };
+            if let Some(command) = command
+                && let Some((was, runs)) = self.without_binding(*mode, keys[0])
+            {
+                if runs.as_ref().is_some_and(CommandId::is_sealed) {
+                    return Err(always(&keys[..1], &was));
+                }
+                if keys.len() > 1 || runs.as_ref() != Some(command) {
+                    lost.push(Displaced {
+                        mode: *mode,
+                        key: shown.clone(),
+                        lost: self.preset.format_key(&keys[0]),
+                        was,
+                        now: Some(command.clone()),
+                    });
+                } else {
+                    same = true;
+                }
+            }
+            // Against what is beneath, so that no key of the layer hides what another takes.
+            for (hidden, action) in self.hidden_by(*mode, keys) {
+                let was = match &action {
+                    KeyAction::Command(c) if c.is_sealed() => {
+                        return Err(always(&hidden, &c.name()));
+                    }
+                    KeyAction::Command(c) if Some(c) == command.as_ref() && hidden == *keys => {
+                        same = true;
+                        continue;
+                    }
+                    KeyAction::Command(c) => c.name(),
+                    KeyAction::AwaitChar { inclusive: true } => "find_char".to_owned(),
+                    KeyAction::AwaitChar { inclusive: false } => "till_char".to_owned(),
+                };
+                lost.push(Displaced {
+                    mode: *mode,
+                    key: shown.clone(),
+                    lost: self.preset.format_keys(&hidden),
+                    was,
+                    now: command.clone(),
+                });
+            }
+            if *asks && !same && lost.len() == known {
+                lost.push(Displaced {
+                    mode: *mode,
+                    key: shown.clone(),
+                    lost: shown.clone(),
+                    was: String::new(),
+                    now: command.clone(),
+                });
+            }
+            next.marks
+                .retain(|(m, k), _| m != mode || !(k.starts_with(keys) || keys.starts_with(k)));
+            if let Some(command) = command {
+                next.bind(*mode, keys, command.clone());
+                let mark = Mark {
+                    owner: layer.owner.clone(),
+                    label: label.clone(),
+                };
+                next.marks.insert((*mode, keys.clone()), mark);
+            } else {
+                next.unbind(*mode, keys);
+            }
+        }
+        *self = next;
+        Ok(lost)
+    }
+
+    /// What `key` does in `mode` although nothing is bound to it, by name, and the command if
+    /// a binding to that one does the same. A binding that starts with `key` ends that.
+    fn without_binding(&self, mode: Mode, key: KeyInput) -> Option<(String, Option<CommandId>)> {
+        if self.lookup(mode, &[key]).is_some() {
+            return None;
+        }
+        let only = |what: &str| Some((what.to_owned(), None));
+        let region = mode == Mode::Select && self.preset.default_mode() == Mode::Insert;
+        let command = match key.clipboard_letter() {
+            // It pastes at the caret, which no command does.
+            Some('v') => return only("paste"),
+            Some('c') => CommandId::Yank,
+            Some(_) => CommandId::DeleteSelection,
+            None if region => match key.region_edit()? {
+                // The command alone leaves the text of the region where it is.
+                CommandId::InsertNewline => return only("replace_region_with_newline"),
+                command => command,
+            },
+            // It runs what the marked line of a plugin's buffer offers.
+            None if mode == Mode::Select
+                && key.key == LogicalKey::Enter
+                && !key.has_modifiers() =>
+            {
+                return only("run_plugin_line");
+            }
+            None => return None,
+        };
+        Some((command.name(), Some(command)))
+    }
+
+    /// Whether `key` writes into the text in `mode` as long as nothing is bound to it.
+    fn types_text(&self, mode: Mode, key: KeyInput) -> bool {
+        let types = mode == Mode::Insert
+            || (mode == Mode::Select && self.preset.default_mode() == Mode::Insert);
+        types && key.printable_char().is_some()
+    }
+
+    /// The bindings that stop working once `keys` is bound: itself, longer chords that start
+    /// with it, and a shorter one it starts with.
+    fn hidden_by(&self, mode: Mode, keys: &[KeyInput]) -> Vec<(Vec<KeyInput>, KeyAction)> {
+        let mut out = Vec::new();
+        let Some(root) = self.modes.get(&mode) else {
+            return out;
+        };
+        for end in 1..=keys.len() {
+            match root.get(&keys[..end]) {
+                Some(KeyTrie::Leaf(action)) => {
+                    out.push((keys[..end].to_vec(), action.clone()));
+                    break;
+                }
+                Some(KeyTrie::Node(n)) if end == keys.len() => {
+                    n.leaves(&mut keys.to_vec(), &mut out);
+                }
+                Some(KeyTrie::Node(_)) => {}
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// Goes on with the chord typed in `old`, if its keys still lead somewhere here.
+    fn keep_pending(&mut self, old: &Self) {
+        self.reset_pending();
+        let found = self
+            .modes
+            .get(&old.pending_mode)
+            .and_then(|n| n.get(&old.pending));
+        let goes_on = match found {
+            Some(KeyTrie::Node(_)) => old.awaiting_char.is_none(),
+            Some(KeyTrie::Leaf(KeyAction::AwaitChar { inclusive })) => {
+                old.awaiting_char == Some(*inclusive)
+            }
+            _ => false,
+        };
+        if goes_on {
+            self.pending.clone_from(&old.pending);
+            self.pending_mode = old.pending_mode;
+            self.awaiting_char = old.awaiting_char;
         }
     }
 }
@@ -3100,6 +3771,51 @@ pub enum CommandOutcome {
     Host(HostRequest),
     /// The command failed; the message is also the status message.
     Failed(String),
+}
+
+/// What a key press asks for, before a command ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyStep {
+    /// The key runs a command. [`Workspace::run_key`] does it.
+    Run(KeyRun),
+    /// Nothing is left to run: the key wrote text, waits for more keys or means nothing.
+    Done(CommandOutcome),
+}
+
+/// A command that a key is about to run. It can run once.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct KeyRun {
+    command: CommandId,
+    by: RunBy,
+    /// For the key trace.
+    key: KeyInput,
+    mode: Mode,
+    /// A plugin or a live session bound the key.
+    by_others: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunBy {
+    Binding,
+    /// It replaces the active Emacs region.
+    Region,
+    /// The `:` line, which may name the command in its own way.
+    Line(String),
+    /// Enter in the search prompt.
+    Search,
+}
+
+impl KeyRun {
+    #[must_use]
+    pub const fn command(&self) -> &CommandId {
+        &self.command
+    }
+
+    /// Whether a plugin or a live session gave the key this command.
+    #[must_use]
+    pub const fn by_others(&self) -> bool {
+        self.by_others
+    }
 }
 
 impl CommandOutcome {
@@ -3733,15 +4449,80 @@ impl Workspace {
         key: KeyInput,
         filter: impl FnOnce(String) -> String,
     ) -> CommandOutcome {
+        match self.resolve_key(key, filter) {
+            KeyStep::Run(run) => self.run_key(run),
+            KeyStep::Done(outcome) => outcome,
+        }
+    }
+
+    /// Finds out what a key press means and stops short of running a command, so that the
+    /// host can step in between. Text goes straight into the buffer.
+    pub fn resolve_key(&mut self, key: KeyInput, filter: impl FnOnce(String) -> String) -> KeyStep {
         let mode = self.mode;
-        let (outcome, what) = self.resolve_key(key, filter);
-        let key = self.keymap.preset().format_key(&key.normalized());
-        self.key_trace.push(KeyTraceEntry {
+        let by_others = mode != Mode::CommandLine && self.keymap.bound_by_others(mode, key);
+        let done = match self.key_meaning(key, filter) {
+            Ok((command, by)) => {
+                return KeyStep::Run(KeyRun {
+                    command,
+                    by,
+                    key,
+                    mode,
+                    by_others,
+                });
+            }
+            Err(done) => done,
+        };
+        let (outcome, what) = done;
+        self.trace_key(key, mode, what);
+        KeyStep::Done(outcome)
+    }
+
+    /// Runs what [`Self::resolve_key`] found.
+    pub fn run_key(&mut self, run: KeyRun) -> CommandOutcome {
+        let KeyRun {
+            command,
+            by,
             key,
             mode,
-            outcome: what,
-        });
+            by_others: _,
+        } = run;
+        let mut what = None;
+        let outcome = match by {
+            RunBy::Binding => self.execute_command(command.clone()),
+            RunBy::Region => {
+                let deleted = self.replace_region();
+                if deleted && matches!(command, CommandId::Backspace | CommandId::DeleteForward) {
+                    self.last_was_kill = false;
+                    self.finish_command();
+                    CommandOutcome::Handled
+                } else {
+                    self.execute_command(command.clone())
+                }
+            }
+            RunBy::Line(line) => {
+                what = Some("command line".to_owned());
+                self.execute_command_line(&line)
+            }
+            RunBy::Search => {
+                what = Some("command line".to_owned());
+                self.execute_command(command.clone())
+            }
+        };
+        let what = what.unwrap_or_else(|| trace_outcome(&command, &outcome));
+        self.trace_key(key, mode, what);
         outcome
+    }
+
+    /// The host did something else instead of `run`.
+    pub fn skip_key(&mut self, run: &KeyRun, why: &str) {
+        self.last_was_kill = false;
+        let what = format!("{} {why}", run.command.name());
+        self.trace_key(run.key, run.mode, what);
+    }
+
+    fn trace_key(&mut self, key: KeyInput, mode: Mode, outcome: String) {
+        let key = self.keymap.preset().format_key(&key.normalized());
+        self.key_trace.push(KeyTraceEntry { key, mode, outcome });
     }
 
     /// The recent keystrokes and what they resolved to.
@@ -3768,7 +4549,8 @@ impl Workspace {
     }
 
     /// Installs a new keymap (for example a different preset with the user's
-    /// overrides applied) and drops pending keys. When the preset changes, it
+    /// overrides applied). A chord in progress goes on when its keys still lead
+    /// somewhere in the same home, and is dropped otherwise. When the preset changes, it
     /// also moves to the new home's resting mode (unless a prompt is open)
     /// and collapses selections for homes where motions do not select. When
     /// the preset is unchanged, as on a config hot reload, the mode and
@@ -3776,11 +4558,12 @@ impl Workspace {
     pub fn set_keymap(&mut self, keymap: Keymap) {
         let old_preset = self.keymap.preset();
         let new_preset = keymap.preset();
-        self.keymap = keymap;
-        self.keymap.reset_pending();
+        let old = std::mem::replace(&mut self.keymap, keymap);
         if new_preset == old_preset {
+            self.keymap.keep_pending(&old);
             return;
         }
+        self.keymap.reset_pending();
         let rest = new_preset.default_mode();
         if self.mode == Mode::CommandLine {
             if let Some(state) = self.command_line.as_mut() {
@@ -3812,22 +4595,9 @@ impl Workspace {
     }
 
     /// The edit an unbound key makes on an active Emacs region: typing,
-    /// Enter, and Backspace replace the region and return to typing.
+    /// Enter, Backspace, and Delete replace the region and return to typing.
     fn region_key_command(&self, k: KeyInput) -> Option<CommandId> {
-        if !self.emacs_region() {
-            return None;
-        }
-        if let Some(c) = k.printable_char() {
-            return Some(CommandId::InsertText(c.to_string()));
-        }
-        if k.ctrl || k.alt || k.super_key {
-            return None;
-        }
-        match k.key {
-            LogicalKey::Enter => Some(CommandId::InsertNewline),
-            LogicalKey::Backspace => Some(CommandId::Backspace),
-            _ => None,
-        }
+        self.emacs_region().then(|| k.region_edit())?
     }
 
     /// Deletes the active Emacs region (without touching the yank register),
@@ -3861,22 +4631,24 @@ impl Workspace {
         deleted
     }
 
-    /// Resolves and runs one key; returns the outcome and its trace text.
-    fn resolve_key(
+    /// The command `key` runs, or the outcome and the trace text of a key that runs none.
+    fn key_meaning(
         &mut self,
         key: KeyInput,
         filter: impl FnOnce(String) -> String,
-    ) -> (CommandOutcome, String) {
+    ) -> Result<(CommandId, RunBy), (CommandOutcome, String)> {
         if self.mode == Mode::CommandLine {
             self.last_was_kill = false;
-            let outcome = self.command_line_key(key);
-            return (outcome, "command line".to_owned());
+            return self
+                .command_line_key(key)
+                .map_err(|outcome| (outcome, "command line".to_owned()));
         }
         match self.keymap.feed(self.mode, key) {
             KeymapResult::Matched(cmd) => {
-                let outcome = self.execute_command(cmd.clone());
-                let what = trace_outcome(&cmd, &outcome);
-                (outcome, what)
+                if matches!(cmd, CommandId::InsertText(_)) {
+                    return Err(self.type_now(cmd));
+                }
+                Ok((cmd, RunBy::Binding))
             }
             KeymapResult::Pending => {
                 let label = self.keymap.pending_label().filter(|l| !l.is_empty());
@@ -3885,42 +4657,34 @@ impl Workspace {
                     Some(l) => format!("pending {keys} ({l})"),
                     None => format!("pending {keys}"),
                 };
-                (CommandOutcome::Pending, what)
+                Err((CommandOutcome::Pending, what))
             }
             KeymapResult::Cancelled => {
                 self.last_was_kill = false;
-                (CommandOutcome::Unhandled, "cancelled".to_owned())
+                Err((CommandOutcome::Unhandled, "cancelled".to_owned()))
             }
             KeymapResult::NotFound(k) => {
                 if let Some(cmd) = self.region_key_command(k) {
-                    let deleted = self.replace_region();
-                    let outcome = if deleted && cmd == CommandId::Backspace {
-                        self.last_was_kill = false;
-                        self.finish_command();
-                        CommandOutcome::Handled
-                    } else {
-                        self.execute_command(cmd.clone())
-                    };
-                    let what = trace_outcome(&cmd, &outcome);
-                    return (outcome, what);
+                    return Ok((cmd, RunBy::Region));
                 }
                 match self.unbound_key_command(k) {
-                    Some(cmd) => {
-                        let cmd = match cmd {
-                            CommandId::InsertText(text) => CommandId::InsertText(filter(text)),
-                            other => other,
-                        };
-                        let outcome = self.execute_command(cmd.clone());
-                        let what = trace_outcome(&cmd, &outcome);
-                        (outcome, what)
+                    Some(CommandId::InsertText(text)) => {
+                        Err(self.type_now(CommandId::InsertText(filter(text))))
                     }
+                    Some(cmd) => Ok((cmd, RunBy::Binding)),
                     None => {
                         self.last_was_kill = false;
-                        (CommandOutcome::Unhandled, "unbound".to_owned())
+                        Err((CommandOutcome::Unhandled, "unbound".to_owned()))
                     }
                 }
             }
         }
+    }
+
+    fn type_now(&mut self, cmd: CommandId) -> (CommandOutcome, String) {
+        let outcome = self.execute_command(cmd.clone());
+        let what = trace_outcome(&cmd, &outcome);
+        (outcome, what)
     }
 
     /// The command for a key with no binding: typing in Insert mode, and
@@ -4261,6 +5025,36 @@ impl Workspace {
             });
             Some(s)
         });
+    }
+
+    /// The command that `:` line `line` runs, when it is one that keys can run too.
+    #[must_use]
+    pub fn line_command(line: &str) -> Option<CommandId> {
+        let line = line.trim();
+        let (cmd, arg) = line
+            .split_once(char::is_whitespace)
+            .map_or((line, ""), |(c, a)| (c, a.trim()));
+        Some(match cmd {
+            "w" | "write" | "w!" | "write!" if !arg.is_empty() => return None,
+            "w" | "write" | "w!" | "write!" => CommandId::Save,
+            "wa" | "write-all" => CommandId::SaveAll,
+            "q" | "quit" | "q!" | "quit!" | "qa" | "quit-all" | "qa!" | "quit-all!" | "wq"
+            | "x" | "write-quit" => CommandId::Quit,
+            "vs" | "vsplit" => CommandId::SplitVertical,
+            "hs" | "hsplit" | "sp" | "split" => CommandId::SplitHorizontal,
+            "bc" | "bclose" | "buffer-close" => CommandId::CloseBuffer,
+            "bc!" | "bclose!" | "buffer-close!" => CommandId::CloseBufferForce,
+            "config-reload" => CommandId::ReloadConfig,
+            "plugins-reload" | "reload-plugins" => CommandId::ReloadPlugins,
+            "fmt" | "format" => CommandId::FormatBuffer,
+            "u" | "undo" => CommandId::Undo,
+            "redo" => CommandId::Redo,
+            // A file to open and a line to go to are no commands of their own.
+            "e" | "o" | "open" | "edit" if !arg.is_empty() => return None,
+            "" | "reload" => return None,
+            n if n.parse::<usize>().is_ok() => return None,
+            other => CommandId::from_name(other)?,
+        })
     }
 
     /// Runs a `:` command line, such as `w`, `q!`, `vsplit`, `open path`, a
@@ -4604,12 +5398,13 @@ impl Workspace {
         CommandOutcome::Handled
     }
 
-    fn command_line_key(&mut self, key: KeyInput) -> CommandOutcome {
+    /// One key on the `:` or `/` line. `Ok` is the command that Enter runs.
+    fn command_line_key(&mut self, key: KeyInput) -> Result<(CommandId, RunBy), CommandOutcome> {
         let Some(state) = self.command_line.as_mut() else {
             self.mode = self.resting_mode();
-            return CommandOutcome::Unhandled;
+            return Err(CommandOutcome::Unhandled);
         };
-        match key.key {
+        Err(match key.key {
             LogicalKey::Escape => {
                 self.mode = state.return_mode;
                 self.command_line = None;
@@ -4624,12 +5419,15 @@ impl Workspace {
                 self.command_line = None;
                 self.mode = return_mode;
                 match kind {
-                    PromptKind::Command => self.execute_command_line(&input),
+                    PromptKind::Command => match Self::line_command(&input) {
+                        Some(command) => return Ok((command, RunBy::Line(input))),
+                        None => self.execute_command_line(&input),
+                    },
                     PromptKind::Search => {
                         if !input.is_empty() {
                             self.last_search = Some(input);
                         }
-                        self.execute_command(CommandId::SearchNext)
+                        return Ok((CommandId::SearchNext, RunBy::Search));
                     }
                 }
             }
@@ -4647,7 +5445,7 @@ impl Workspace {
                 }
                 None => CommandOutcome::Unhandled,
             },
-        }
+        })
     }
 
     fn search(&mut self, forward: bool) -> CommandOutcome {
@@ -5669,6 +6467,22 @@ mod tests {
             Some(CommandId::OpenFilePicker)
         );
         assert_eq!(CommandId::from_name("nope"), None);
+    }
+
+    /// `every` is what others are checked against, so nothing may be missing from it.
+    #[test]
+    fn every_command_with_an_argument_is_listed() {
+        let forms: Vec<_> = CommandId::every("board:mark").collect();
+        assert_eq!(forms.len(), CommandId::all().count() + ARGUMENT_FORMS.len());
+        for c in &forms {
+            assert_eq!(CommandId::from_name(&c.name()).as_ref(), Some(c));
+        }
+        let board = |c: &CommandId| match c.reach() {
+            Reach::View(p) | Reach::Keys(p) | Reach::Action(p) => p.starts_with("board"),
+            Reach::Front => true,
+            Reach::Window | Reach::Text | Reach::TextBy(_) => false,
+        };
+        assert_eq!(forms.iter().filter(|c| board(c)).count(), 6);
     }
 
     const STUDIO_COMMANDS: [(CommandId, &str, &str); 8] = [

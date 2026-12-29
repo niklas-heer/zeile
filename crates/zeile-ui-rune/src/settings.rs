@@ -10,6 +10,7 @@
 use rune::tok::TextStyle;
 use rune::{Align, Color, El, ScrollSpec, Span, Transition, col, el, row, text};
 use zeile_core::{KeyInput, LogicalKey};
+use zeile_protocol::{Part, PartState};
 use zeile_protocol::{
     SETTINGS_CATALOG, SettingCategory, SettingControl, SettingDescriptor, SettingValue,
 };
@@ -20,14 +21,20 @@ use crate::host::{FontOption, SettingsCategoryTab, SettingsCmd, SettingsView, Ui
 use crate::icons;
 use crate::motion;
 use crate::state::UiState;
+use crate::style::Wear;
 use crate::theme::Theme;
 
 /// Height of the top bar.
 pub(crate) const TOP_H: f32 = 48.0;
 /// Width of the category rail.
 pub(crate) const RAIL_W: f32 = 186.0;
+const ICON_RAIL_W: f32 = 53.0;
 /// The studio canvas never runs wider than this.
 const CANVAS_MAX_W: f32 = 780.0;
+/// In a narrower window a wide control lies below what it is about and not beside it.
+const STACKED_WINDOW_W: f32 = 800.0;
+/// In a narrower window the rail only shows icons.
+const ICON_RAIL_WINDOW_W: f32 = 600.0;
 /// Width of the live `config.mr` column beside the canvas.
 const SOURCE_COL_W: f32 = 340.0;
 /// Windows at least this wide show the live `config.mr` beside the canvas.
@@ -372,8 +379,8 @@ pub(crate) fn settings_studio(s: &UiState, t: &Theme, v: &SettingsView, window_w
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(rail(t, v))
-        .child(canvas(s, t, v, split));
+        .child(rail(t, v, window_w < ICON_RAIL_WINDOW_W))
+        .child(canvas(s, t, v, split, window_w < STACKED_WINDOW_W));
     if split {
         body = body.child(source_column(t, v));
     }
@@ -385,13 +392,33 @@ pub(crate) fn settings_studio(s: &UiState, t: &Theme, v: &SettingsView, window_w
         .min_w(0.0)
         .fill(t.bg)
         .transition(Transition::opacity())
-        .child(top_bar(t, v))
+        .child(top_bar(t, v, window_w))
         .child(body)
 }
 
 // ----- Top bar -----------------------------------------------------------------------------
 
-fn top_bar(t: &Theme, v: &SettingsView) -> El {
+/// The built width of the buttons in the top bar, with their names and without.
+const ACTIONS_W: (f32, f32) = if cfg!(target_os = "macos") {
+    (446.0, 160.0)
+} else {
+    (340.0, 125.0)
+};
+/// The width of the search box, and the least it keeps.
+const SEARCH_W: (f32, f32) = (380.0, 200.0);
+/// The width of the sign and the name in front of the search box.
+const TITLE_W: f32 = 97.0;
+/// The padding of the top bar and its two gaps.
+const TOP_AROUND: f32 = 60.0;
+
+fn top_bar(t: &Theme, v: &SettingsView, window_w: f32) -> El {
+    let room = window_w - TOP_AROUND;
+    // The search box is in the middle while both sides have room beside it. Then it moves and
+    // shrinks, the buttons lose their names, and last the title does.
+    let centred = room >= SEARCH_W.0 + 2.0 * ACTIONS_W.0;
+    let icons_only = room < TITLE_W + SEARCH_W.1 + ACTIONS_W.0;
+    let named = room >= TITLE_W + SEARCH_W.1 + ACTIONS_W.1;
+    let pill = centred || room >= TITLE_W + 80.0 + SEARCH_W.0 + ACTIONS_W.0;
     let path = if v.config_path.is_empty() {
         "config.mr".to_owned()
     } else {
@@ -401,7 +428,11 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
         .key("settings-title")
         .grow(1.0)
         .w(0.0)
-        .min_w(0.0)
+        .min_w(match (centred, named) {
+            (true, _) => 0.0,
+            (false, true) => TITLE_W,
+            (false, false) => 26.0,
+        })
         .gap(9.0)
         .center_y()
         .child(
@@ -412,13 +443,13 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
                 .fill(t.accent_soft)
                 .child(icons::glyph("sliders", 14.0, t.accent)),
         )
-        .child(
+        .children(named.then(|| {
             text("Settings")
                 .font(TextStyle::new(15.0, 700.0))
                 .color(t.text)
-                .shrink_by(0.0),
-        )
-        .child(
+                .shrink_by(0.0)
+        }))
+        .children(pill.then(|| {
             row()
                 .key("settings-live-pill")
                 .h(22.0)
@@ -443,20 +474,25 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
                         .color(t.muted)
                         .min_w(0.0)
                         .truncate_head(),
-                ),
-        );
-    let right = row()
-        .key("settings-actions")
-        .grow(1.0)
-        .w(0.0)
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .justify_end();
+                )
+                .shrink_by(if centred { 0.0 } else { 1.0 })
+        }));
+    let right = row().key("settings-actions").grow(1.0);
+    let grown = t.look(Part::Button, None).wider(8, 12.0, 9.0, 1, 7.0) > 0.0;
+    let right = if grown {
+        // Wide buttons take the room of the name, then a line below.
+        right.min_w(0.0).shrink_by(1.0).flex_wrap()
+    } else if centred {
+        right.w(0.0).min_w(0.0)
+    } else {
+        right.grow(0.0).shrink_by(0.0)
+    };
+    let right = right.gap(6.0).center_y().justify_end();
     #[cfg(target_os = "macos")]
     let right = right.child(
         bar_button(
             t,
+            icons_only,
             "settings-updates",
             "refresh-cw",
             "Updates…",
@@ -469,6 +505,7 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
     let right = right
         .child(bar_button(
             t,
+            icons_only,
             "settings-edit-source",
             "code",
             "Edit config.mr",
@@ -478,6 +515,7 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
         ))
         .child(bar_button(
             t,
+            icons_only,
             "settings-reset",
             "rotate-ccw",
             "Reset",
@@ -487,6 +525,7 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
         ))
         .child(bar_button(
             t,
+            icons_only,
             "settings-close",
             "x",
             "Close",
@@ -494,18 +533,22 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
             false,
             settings(SettingsCmd::Close),
         ));
-    row()
+    let bar = row()
         .key("settings-top")
         .w_full()
-        .h(TOP_H)
+        // Tall buttons make the bar taller.
+        .min_h(TOP_H)
+        .py(4.0)
         .shrink_by(0.0)
         .px(16.0)
         .gap(14.0)
-        .center_y()
-        .fill(t.chrome)
+        .center_y();
+    let bar = if grown { bar.flex_wrap() } else { bar };
+    bar.fill(t.chrome)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .child(left)
-        .child(search_box(t, v))
+        // Without the title it gives way to the buttons.
+        .child(search_box(t, v).min_w(if named { SEARCH_W.1 } else { 70.0 }))
         .child(right)
 }
 
@@ -513,12 +556,13 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
 /// count, and a clear button.
 fn search_box(t: &Theme, v: &SettingsView) -> El {
     let focused = v.focused_setting_id.is_none() && v.editing_text_id.is_none();
+    let look = t.look(Part::Input, focused.then_some(PartState::Focused));
     let mut field = row()
         .key("settings-search")
-        .w(380.0)
-        .min_w(200.0)
+        .w(SEARCH_W.0)
+        .min_w(SEARCH_W.1)
         .shrink()
-        .h(30.0)
+        .tall(30.0, &look)
         .pl(10.0)
         .pr(6.0)
         .gap(8.0)
@@ -533,6 +577,7 @@ fn search_box(t: &Theme, v: &SettingsView) -> El {
                 t.hairline_strong
             },
         )
+        .wear(&look)
         .label("Search settings")
         .on_press(|s: &mut UiState| s.host.command(settings(SettingsCmd::FocusSetting(None))))
         .child(icons::glyph(
@@ -555,7 +600,7 @@ fn search_box(t: &Theme, v: &SettingsView) -> El {
         }
         field = field.child(
             text("Search settings, fonts, keys…")
-                .font(TextStyle::new(12.5, 450.0))
+                .font(look.font(TextStyle::new(12.5, 450.0)))
                 .color(t.dim)
                 .grow(1.0)
                 .min_w(0.0)
@@ -566,8 +611,9 @@ fn search_box(t: &Theme, v: &SettingsView) -> El {
             .child(
                 text(v.query.clone())
                     .key("settings-query")
-                    .font(TextStyle::new(12.5, 550.0))
+                    .font(look.font(TextStyle::new(12.5, 550.0)))
                     .color(t.text)
+                    .ink(&look)
                     .min_w(0.0)
                     .truncate_head(),
             )
@@ -599,8 +645,10 @@ fn search_box(t: &Theme, v: &SettingsView) -> El {
 }
 
 /// A top-bar button: icon, label, and an optional keycap.
+#[allow(clippy::too_many_arguments)]
 fn bar_button(
     t: &Theme,
+    icon_only: bool,
     key: &'static str,
     icon: &'static str,
     label: &'static str,
@@ -608,11 +656,16 @@ fn bar_button(
     primary: bool,
     cmd: UiCommand,
 ) -> El {
+    let look = t.look(Part::Button, None);
     let mut b = row()
         .key(key)
-        .h(28.0)
-        .pl(9.0)
-        .pr(if keys.is_some() { 5.0 } else { 10.0 })
+        .tall(28.0, &look)
+        .pl(if icon_only { 7.0 } else { 9.0 })
+        .pr(match keys {
+            _ if icon_only => 7.0,
+            Some(_) => 5.0,
+            None => 10.0,
+        })
         .gap(7.0)
         .radius(7.0)
         .center_y()
@@ -632,33 +685,34 @@ fn bar_button(
         )
         .hover_fill(if primary { t.accent_soft } else { t.raised })
         .press_scale(0.96)
+        .wear(&look)
         .label(label)
         .help(label)
         .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-        .child(icons::glyph(
-            icon,
-            13.0,
-            if primary { t.accent } else { t.muted },
-        ))
-        .child(
+        .child(icons::glyph(icon, 13.0, if primary { t.accent } else { t.muted }).ink(&look))
+        .children((!icon_only).then(|| {
             text(label)
-                .font(TextStyle::new(12.0, 600.0))
+                .font(look.font(TextStyle::new(12.0, 600.0)))
                 .color(if primary { t.accent } else { t.text })
-                .nowrap(),
-        );
+                .ink(&look)
+                .nowrap()
+        }));
     if let Some(k) = keys {
-        b = b.help_keys([k]).child(keycap(t, k));
+        b = b
+            .help_keys([k])
+            .children((!icon_only).then(|| keycap(t, k)));
     }
     motion::quick(b)
 }
 
 // ----- Rail --------------------------------------------------------------------------------
 
-fn rail(t: &Theme, v: &SettingsView) -> El {
+fn rail(t: &Theme, v: &SettingsView, icons: bool) -> El {
+    let width = if icons { ICON_RAIL_W } else { RAIL_W };
     let mut r = col()
         .key("settings-rail")
-        .w(RAIL_W)
-        .min_w(RAIL_W)
+        .w(width)
+        .min_w(width)
         .h_full()
         .shrink_by(0.0)
         .px(10.0)
@@ -670,7 +724,10 @@ fn rail(t: &Theme, v: &SettingsView) -> El {
         if tab == SettingsCategoryTab::MorrowSource {
             r = r.child(el().w_full().h(1.0).my(8.0).fill(t.hairline));
         }
-        r = r.child(rail_item(t, v, tab));
+        r = r.child(rail_item(t, v, tab, icons));
+    }
+    if icons {
+        return r;
     }
     r.child(el().grow(1.0)).child(
         text("Changes apply instantly and are written to config.mr.")
@@ -681,43 +738,47 @@ fn rail(t: &Theme, v: &SettingsView) -> El {
     )
 }
 
-fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab) -> El {
+fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab, icon_only: bool) -> El {
     let on = v.tab == tab && v.query.trim().is_empty();
     let (icon, label, count) = match tab {
         SettingsCategoryTab::All => ("sliders", "All settings", SETTINGS_CATALOG.len()),
         SettingsCategoryTab::Category(c) => (category_icon(c), c.label(), c.settings().count()),
         SettingsCategoryTab::MorrowSource => ("code", "Morrow Source", 0),
     };
+    let look = t.row_look(on);
     let mut item = row()
         .key(tab_key(tab))
         .w_full()
-        .h(30.0)
+        .tall(30.0, &look)
         .px(9.0)
         .gap(9.0)
         .radius(7.0)
         .center_y()
         .fill(if on { t.raised } else { Color::TRANSPARENT })
         .hover_fill(t.raised)
+        .wear(&look)
         .label(label)
         .on_press(move |s: &mut UiState| s.host.command(settings(SettingsCmd::SetTab(tab))))
-        .child(icons::glyph(
-            icon,
-            14.0,
-            if on { t.accent } else { t.muted },
-        ))
-        .child(
+        .child(icons::glyph(icon, 14.0, if on { t.accent } else { t.muted }).ink(&look));
+    if icon_only {
+        item = item.help(label);
+    } else {
+        item = item.child(
             text(label)
-                .font(TextStyle::new(12.5, if on { 650.0 } else { 500.0 }))
+                .font(look.font(TextStyle::new(12.5, if on { 650.0 } else { 500.0 })))
                 .color(if on { t.text } else { t.muted })
+                .ink(&look)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
         );
-    if tab != SettingsCategoryTab::MorrowSource {
+    }
+    if tab != SettingsCategoryTab::MorrowSource && !icon_only {
         item = item.child(
             text(count.to_string())
                 .font(TextStyle::new(10.5, 600.0))
                 .color(t.dim)
+                .ink(&look)
                 .shrink_by(0.0),
         );
     }
@@ -734,7 +795,7 @@ fn rail_item(t: &Theme, v: &SettingsView, tab: SettingsCategoryTab) -> El {
 
 // ----- Canvas ------------------------------------------------------------------------------
 
-fn canvas(s: &UiState, t: &Theme, v: &SettingsView, split: bool) -> El {
+fn canvas(s: &UiState, t: &Theme, v: &SettingsView, split: bool, stacked: bool) -> El {
     let mut inner = col()
         .key("settings-column")
         .w_full()
@@ -743,8 +804,8 @@ fn canvas(s: &UiState, t: &Theme, v: &SettingsView, split: bool) -> El {
         .pt(22.0)
         .pb(40.0)
         .gap(18.0);
-    if v.is_handwritten_source {
-        inner = inner.child(handwritten_banner(t));
+    if v.is_handwritten_source || v.was_handwritten {
+        inner = inner.child(handwritten_banner(t, v.is_handwritten_source));
     }
     let query = v.query.trim();
     if v.tab == SettingsCategoryTab::MorrowSource && query.is_empty() {
@@ -796,7 +857,7 @@ fn canvas(s: &UiState, t: &Theme, v: &SettingsView, split: bool) -> El {
                 .filter(|d| d.category == cat)
                 .collect();
             if !rows.is_empty() {
-                inner = inner.child(category_section(t, v, cat, &rows));
+                inner = inner.child(category_section(t, v, cat, &rows, stacked));
             }
         }
         if v.tab == SettingsCategoryTab::All && query.is_empty() && !split {
@@ -813,7 +874,14 @@ fn canvas(s: &UiState, t: &Theme, v: &SettingsView, split: bool) -> El {
         .child(row().w_full().justify_center().child(inner))
 }
 
-fn handwritten_banner(t: &Theme) -> El {
+fn handwritten_banner(t: &Theme, still: bool) -> El {
+    // Both take the same room, so the settings below stay where they are.
+    let says = if still {
+        "You wrote this config.mr by hand. Zeile backs it up before a change here rewrites it."
+    } else {
+        "You wrote config.mr by hand. Zeile backed it up beside it, and now writes it for you."
+    };
+    let tone = if still { t.warning } else { t.info };
     row()
         .key("settings-handwritten-banner")
         .w_full()
@@ -822,11 +890,15 @@ fn handwritten_banner(t: &Theme) -> El {
         .gap(10.0)
         .radius(10.0)
         .center_y()
-        .fill(t.warning.alpha(0.11))
-        .border(1.0, t.warning.alpha(0.35))
-        .child(icons::glyph("alert", 15.0, t.warning))
+        .fill(tone.alpha(0.11))
+        .border(1.0, tone.alpha(0.35))
+        .child(icons::glyph(
+            if still { "alert" } else { "info" },
+            15.0,
+            tone,
+        ))
         .child(
-            text("Hand-written config.mr detected; saving from the UI backs it up to config.mr.bak first.")
+            text(says)
                 .font(TextStyle::new(12.0, 500.0))
                 .color(t.text)
                 .grow(1.0)
@@ -841,6 +913,7 @@ fn category_section(
     v: &SettingsView,
     cat: SettingCategory,
     rows: &[&SettingDescriptor],
+    stacked: bool,
 ) -> El {
     let mut card = col()
         .key(format!(
@@ -856,7 +929,7 @@ fn category_section(
         if i > 0 {
             card = card.child(el().w_full().h(1.0).fill(t.hairline));
         }
-        card = card.child(setting_row(t, v, d));
+        card = card.child(setting_row(t, v, d, stacked));
     }
     col()
         .w_full()
@@ -885,65 +958,80 @@ fn category_section(
         .child(card)
 }
 
-fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
+fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor, stacked: bool) -> El {
+    // A switch has room at the side in any window.
+    let stacked = stacked && !matches!(d.control, SettingControl::Toggle);
     let focused = v.focused_setting_id.as_deref() == Some(d.id);
     let id = d.id.to_owned();
-    let mut r = row()
+    let look = t.row_look(focused);
+    let badge = t.look(Part::Badge, None);
+    let frame = if stacked { col() } else { row().center_y() };
+    let mut r = frame
         .key(setting_key(d.id))
         .w_full()
         .px(16.0)
         .py(12.0)
-        .gap(18.0)
-        .center_y()
+        .gap(if stacked { 10.0 } else { 18.0 })
         .fill(if focused {
             t.accent_soft
         } else {
             Color::TRANSPARENT
         })
+        .wear(&look)
         .label(d.title)
         .on_press(move |s: &mut UiState| {
             s.host
                 .command(settings(SettingsCmd::FocusSetting(Some(id.clone()))));
         })
         .child(
-            col()
-                .grow(1.0)
-                .w(0.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(d.title)
-                                .font(TextStyle::new(13.0, 600.0))
-                                .color(t.text)
-                                .shrink_by(0.0),
-                        )
-                        .child(
-                            el().px(5.0)
-                                .h(16.0)
-                                .radius(4.0)
-                                .center()
-                                .shrink_by(0.0)
-                                .fill(t.float)
-                                .border(1.0, t.hairline)
-                                .child(
-                                    text(d.mr_field)
-                                        .font(TextStyle::new(10.0, 500.0).mono())
-                                        .color(t.dim),
-                                ),
-                        ),
-                )
-                .child(
-                    text(d.description)
-                        .font(TextStyle::new(11.5, 400.0))
-                        .color(t.muted)
-                        .wrap(),
-                ),
+            if stacked {
+                col().w_full()
+            } else {
+                col().grow(1.0).w(0.0)
+            }
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                // The name in the file goes below the title where both have no room.
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(d.title)
+                            .font(look.font(TextStyle::new(13.0, 600.0)))
+                            .color(t.text)
+                            .ink(&look)
+                            .min_w(0.0)
+                            .wrap(),
+                    )
+                    .child(
+                        el().px(5.0)
+                            .tall(16.0, &badge)
+                            .radius(4.0)
+                            .center()
+                            .shrink_by(0.0)
+                            .fill(t.float)
+                            .border(1.0, t.hairline)
+                            .wear(&badge)
+                            .child(
+                                text(d.mr_field)
+                                    .font(badge.font(TextStyle::new(10.0, 500.0).mono()))
+                                    .color(t.dim)
+                                    .ink(&badge),
+                            ),
+                    ),
+            )
+            .child(
+                text(d.description)
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(t.muted)
+                    .ink(&look)
+                    .wrap(),
+            ),
         )
-        .child(control(t, v, d));
+        .child(control(t, v, d, stacked));
     if focused {
         r = r.child(
             el().key(format!("setting-indicator-{}", d.id))
@@ -957,13 +1045,24 @@ fn setting_row(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
 }
 
 /// The control of setting `d`.
-fn control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
+fn control(t: &Theme, v: &SettingsView, d: &SettingDescriptor, stacked: bool) -> El {
+    // In a column of its own a control may take all of the width, and more than one line.
+    let own_line = |e: El| if stacked { e.w_full().flex_wrap() } else { e };
     match d.control {
         SettingControl::Toggle => toggle_control(t, v, d),
-        SettingControl::Stepper { min, max, step, .. } => stepper(t, v, d, min, max, step),
-        SettingControl::Choice(options) => choice(t, v, d, options),
-        SettingControl::FontPicker => font_picker(t, v, d),
-        SettingControl::ThemePicker => theme_control(t, v),
+        SettingControl::Stepper { min, max, step, .. } => {
+            let stepper = stepper(t, v, d, min, max, step);
+            // Its frame keeps the size of what is in it.
+            if stacked {
+                row().child(stepper)
+            } else {
+                stepper
+            }
+        }
+        SettingControl::Choice(options) => own_line(choice(t, v, d, options)),
+        SettingControl::FontPicker => font_picker(t, v, d, stacked),
+        SettingControl::ThemePicker => own_line(theme_control(t, v)),
+        SettingControl::Text if stacked => text_control(t, v, d).w_full(),
         SettingControl::Text => text_control(t, v, d),
     }
 }
@@ -999,6 +1098,7 @@ fn stepper(
         Some(SettingValue::Int(n)) => n,
         _ => min,
     };
+    let look = t.look(Part::Button, None).square();
     let button =
         |key: String, icon: &'static str, label: &'static str, delta: i64, enabled: bool| {
             let id = d.id.to_owned();
@@ -1010,6 +1110,7 @@ fn stepper(
                     .fill(Color::TRANSPARENT)
                     .hover_fill(if enabled { t.float } else { Color::TRANSPARENT })
                     .press_scale(0.92)
+                    .wear(&look)
                     .label(label)
                     .on_press(move |s: &mut UiState| {
                         if enabled {
@@ -1019,16 +1120,15 @@ fn stepper(
                             }));
                         }
                     })
-                    .child(icons::glyph(
-                        icon,
-                        13.0,
-                        if enabled { t.text } else { t.dim.alpha(0.5) },
-                    )),
+                    .child(
+                        icons::glyph(icon, 13.0, if enabled { t.text } else { t.dim.alpha(0.5) })
+                            .ink(&look),
+                    ),
             )
         };
     row()
         .key(format!("setting-stepper-{}", d.id))
-        .h(30.0)
+        .min_h(30.0)
         .px(2.0)
         .gap(2.0)
         .radius(8.0)
@@ -1075,9 +1175,10 @@ fn choice(t: &Theme, v: &SettingsView, d: &SettingDescriptor, options: &[&str]) 
         let on = opt.eq_ignore_ascii_case(&current);
         let id = d.id.to_owned();
         let value = (*opt).to_owned();
+        let look = t.look_on(Part::Button, on);
         seg = seg.child(motion::quick(
             el().key(format!("setting-choice-{}-{opt}", d.id))
-                .h(24.0)
+                .tall(24.0, &look)
                 .px(10.0)
                 .radius(6.0)
                 .center()
@@ -1087,6 +1188,7 @@ fn choice(t: &Theme, v: &SettingsView, d: &SettingDescriptor, options: &[&str]) 
                     Color::TRANSPARENT
                 })
                 .hover_fill(if on { t.accent_soft } else { t.raised })
+                .wear(&look)
                 .label(*opt)
                 .on_press(move |s: &mut UiState| {
                     s.host.command(settings(SettingsCmd::SetString {
@@ -1096,8 +1198,9 @@ fn choice(t: &Theme, v: &SettingsView, d: &SettingDescriptor, options: &[&str]) 
                 })
                 .child(
                     text(title_case(opt))
-                        .font(TextStyle::new(11.5, if on { 650.0 } else { 500.0 }))
-                        .color(if on { t.accent } else { t.muted }),
+                        .font(look.font(TextStyle::new(11.5, if on { 650.0 } else { 500.0 })))
+                        .color(if on { t.accent } else { t.muted })
+                        .ink(&look),
                 ),
         ));
     }
@@ -1116,21 +1219,24 @@ fn title_case(s: &str) -> String {
 }
 
 /// A small `NF` / `Lig` badge.
-fn tiny_badge(label: &str, tone: Color) -> El {
+fn tiny_badge(t: &Theme, label: &str, tone: Color) -> El {
+    let look = t.look(Part::Badge, None);
     el().px(4.0)
-        .h(14.0)
+        .tall(14.0, &look)
         .radius(3.5)
         .center()
         .shrink_by(0.0)
         .fill(tone.alpha(0.15))
+        .wear(&look)
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(9.0, 750.0))
-                .color(tone),
+                .font(look.font(TextStyle::new(9.0, 750.0)))
+                .color(tone)
+                .ink(&look),
         )
 }
 
-fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
+fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor, stacked: bool) -> El {
     let current = current_str(v, d.id);
     let auto = current.trim().is_empty()
         || current
@@ -1144,9 +1250,10 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
     let mono = d.id != "ui_font_family";
     let chip = |key: String, label: String, value: String, on: bool, nf: bool, lig: bool| {
         let id = d.id.to_owned();
+        let look = t.look_on(Part::Button, on);
         let mut c = row()
             .key(key)
-            .h(26.0)
+            .tall(26.0, &look)
             .px(9.0)
             .gap(5.0)
             .radius(7.0)
@@ -1162,6 +1269,7 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             )
             .hover_border(t.accent.alpha(0.45))
             .press_scale(0.96)
+            .wear(&look)
             .label(label.clone())
             .on_press(move |s: &mut UiState| {
                 s.host.command(settings(SettingsCmd::SetString {
@@ -1171,16 +1279,17 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             })
             .child(
                 text(label)
-                    .font(TextStyle::new(11.5, if on { 650.0 } else { 500.0 }))
+                    .font(look.font(TextStyle::new(11.5, if on { 650.0 } else { 500.0 })))
                     .color(if on { t.accent } else { t.text })
+                    .ink(&look)
                     .max_w(200.0)
                     .truncate(),
             );
         if nf {
-            c = c.child(tiny_badge("NF", t.agent));
+            c = c.child(tiny_badge(t, "NF", t.agent));
         }
         if lig {
-            c = c.child(tiny_badge("Lig", t.success));
+            c = c.child(tiny_badge(t, "Lig", t.success));
         }
         motion::quick(c)
     };
@@ -1189,7 +1298,6 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
         .w_full()
         .gap(6.0)
         .flex_wrap()
-        .justify_end()
         .child(chip(
             format!("setting-font-{}-auto", d.id),
             if resolved.is_empty() {
@@ -1214,13 +1322,16 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             mono && f.supports_ligatures,
         ));
     }
-    let mut c = col()
+    let c = col()
         .key(format!("setting-fontpicker-{}", d.id))
-        .w(340.0)
         .shrink_by(0.0)
-        .gap(6.0)
-        .items_end()
-        .child(chips);
+        .gap(6.0);
+    let (mut c, chips) = if stacked {
+        (c.w_full(), chips)
+    } else {
+        (c.w(340.0).items_end(), chips.justify_end())
+    };
+    c = c.child(chips);
     if options.len() > MAX_FONT_CHIPS {
         c = c.child(
             text(format!(
@@ -1241,6 +1352,7 @@ fn font_picker(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
 }
 
 fn theme_control(t: &Theme, v: &SettingsView) -> El {
+    let look = t.look(Part::Button, None);
     let swatches = [t.accent, t.success, t.agent, t.warning, t.caret];
     let mut dots = row().gap(3.0).center_y().shrink_by(0.0);
     for c in swatches {
@@ -1273,7 +1385,7 @@ fn theme_control(t: &Theme, v: &SettingsView) -> El {
         .child(motion::quick(
             row()
                 .key("setting-theme-browse")
-                .h(28.0)
+                .tall(28.0, &look)
                 .px(10.0)
                 .gap(6.0)
                 .radius(7.0)
@@ -1281,15 +1393,17 @@ fn theme_control(t: &Theme, v: &SettingsView) -> El {
                 .fill(t.accent_soft)
                 .border(1.0, t.accent.alpha(0.4))
                 .press_scale(0.96)
+                .wear(&look)
                 .label("Browse themes")
                 .on_press(|s: &mut UiState| {
                     s.host.command(settings(SettingsCmd::OpenThemePicker));
                 })
-                .child(icons::glyph("palette", 13.0, t.accent))
+                .child(icons::glyph("palette", 13.0, t.accent).ink(&look))
                 .child(
                     text("Browse themes")
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(t.accent),
+                        .font(look.font(TextStyle::new(12.0, 600.0)))
+                        .color(t.accent)
+                        .ink(&look),
                 ),
         ))
 }
@@ -1297,6 +1411,8 @@ fn theme_control(t: &Theme, v: &SettingsView) -> El {
 fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
     let editing = v.editing_text_id.as_deref() == Some(d.id);
     let id = d.id.to_owned();
+    let look = t.look(Part::Input, editing.then_some(PartState::Focused));
+    let press = t.look(Part::Button, None).square();
     if editing {
         let caret = el()
             .w(1.5)
@@ -1312,19 +1428,22 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             .center_y()
             .child(
                 row()
+                    .key(format!("setting-field-{}", d.id))
                     .grow(1.0)
                     .min_w(0.0)
-                    .h(30.0)
+                    .tall(30.0, &look)
                     .px(10.0)
                     .radius(7.0)
                     .center_y()
                     .fill(t.bg)
                     .border(1.5, t.accent.alpha(0.7))
+                    .wear(&look)
                     .child(
                         text(v.text_draft.clone())
                             .key(format!("setting-draft-{}", d.id))
-                            .font(TextStyle::new(12.0, 500.0).mono())
+                            .font(look.font(TextStyle::new(12.0, 500.0).mono()))
                             .color(t.text)
+                            .ink(&look)
                             .min_w(0.0)
                             .truncate_head(),
                     )
@@ -1336,11 +1455,12 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                     .radius(6.0)
                     .center()
                     .fill(t.accent_soft)
+                    .wear(&press)
                     .label("Save")
                     .on_press(|s: &mut UiState| {
                         s.host.command(settings(SettingsCmd::CommitTextEdit))
                     })
-                    .child(icons::glyph("check", 13.0, t.accent)),
+                    .child(icons::glyph("check", 13.0, t.accent).ink(&press)),
             ))
             .child(motion::quick(
                 el().key(format!("setting-text-cancel-{}", d.id))
@@ -1348,11 +1468,12 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
                     .radius(6.0)
                     .center()
                     .hover_fill(t.raised)
+                    .wear(&press)
                     .label("Cancel")
                     .on_press(|s: &mut UiState| {
                         s.host.command(settings(SettingsCmd::CancelTextEdit))
                     })
-                    .child(icons::glyph("x", 13.0, t.muted)),
+                    .child(icons::glyph("x", 13.0, t.muted).ink(&press)),
             ));
     }
     let value = v.config.get_setting_display(d.id);
@@ -1361,7 +1482,7 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
         row()
             .key(format!("setting-text-{}", d.id))
             .w(300.0)
-            .h(30.0)
+            .tall(30.0, &look)
             .px(10.0)
             .gap(8.0)
             .radius(7.0)
@@ -1370,6 +1491,7 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             .fill(t.bg)
             .border(1.0, t.hairline_strong)
             .hover_border(t.accent.alpha(0.45))
+            .wear(&look)
             .label(format!("Edit {}", d.title))
             .on_press(move |s: &mut UiState| {
                 s.host
@@ -1377,8 +1499,9 @@ fn text_control(t: &Theme, v: &SettingsView, d: &SettingDescriptor) -> El {
             })
             .child(
                 text(if unset { "Not set".to_owned() } else { value })
-                    .font(TextStyle::new(12.0, 500.0).mono())
+                    .font(look.font(TextStyle::new(12.0, 500.0).mono()))
                     .color(if unset { t.dim } else { t.text })
+                    .ink(&look)
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate(),
@@ -1448,6 +1571,8 @@ fn typography_preview(t: &Theme, v: &SettingsView) -> El {
     let badge = {
         let mut b = row()
             .key("settings-font-badge")
+            .shrink_by(1.0)
+            .clip_x()
             .h(22.0)
             .px(8.0)
             .gap(6.0)
@@ -1465,7 +1590,7 @@ fn typography_preview(t: &Theme, v: &SettingsView) -> El {
                     .truncate(),
             );
         if nerd {
-            b = b.child(tiny_badge("NF", t.agent));
+            b = b.child(tiny_badge(t, "NF", t.agent));
         }
         b.child(
             text(if c.ligatures {
@@ -1479,21 +1604,12 @@ fn typography_preview(t: &Theme, v: &SettingsView) -> El {
             .shrink_by(0.0),
         )
     };
-    let header = row()
-        .w_full()
-        .h(42.0)
-        .px(16.0)
+    // The font and its size stay together, on a line of their own where they have no room.
+    let font = row()
+        .min_w(0.0)
+        .shrink_by(1.0)
         .gap(8.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-        .child(icons::glyph("typeface", 14.0, t.accent))
-        .child(
-            text("Live preview")
-                .font(TextStyle::new(12.5, 650.0))
-                .color(t.text)
-                .shrink_by(0.0),
-        )
-        .child(el().grow(1.0))
         .child(badge)
         .child(
             text(format!(
@@ -1506,6 +1622,24 @@ fn typography_preview(t: &Theme, v: &SettingsView) -> El {
             .color(t.muted)
             .shrink_by(0.0),
         );
+    let header = row()
+        .w_full()
+        .min_h(42.0)
+        .px(16.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+        .child(icons::glyph("typeface", 14.0, t.accent))
+        .child(
+            text("Live preview")
+                .font(TextStyle::new(12.5, 650.0))
+                .color(t.text)
+                .shrink_by(0.0),
+        )
+        .child(el().grow(1.0))
+        .child(font);
     let sample = crate::metrics::apply_code_ligatures(
         text(TYPE_SAMPLE)
             .key("settings-sample-code")
@@ -1518,7 +1652,12 @@ fn typography_preview(t: &Theme, v: &SettingsView) -> El {
     .nowrap();
     let glyphs: El = if nerd {
         let tones = [t.warning, t.accent, t.info, t.success, t.agent];
-        let mut strip = row().key("settings-nerd-glyphs").gap(16.0).center_y();
+        let mut strip = row()
+            .key("settings-nerd-glyphs")
+            .w_full()
+            .flex_wrap()
+            .gap(16.0)
+            .center_y();
         for (i, (glyph, label)) in NERD_GLYPHS.iter().enumerate() {
             strip = strip.child(
                 row()
@@ -1697,6 +1836,7 @@ fn source_block(t: &Theme, source: &str, key: &str, max_lines: usize) -> El {
 fn open_source_button(t: &Theme, key: &'static str) -> El {
     bar_button(
         t,
+        false,
         key,
         "arrow-up-right",
         "Open in Editor",
@@ -1760,10 +1900,12 @@ fn source_card(s: &UiState, t: &Theme, v: &SettingsView) -> El {
     let header = row()
         .key("settings-source-card-header")
         .w_full()
-        .h(40.0)
+        .min_h(40.0)
+        .py(4.0)
         .px(14.0)
         .gap(8.0)
         .center_y()
+        .wrap_for(&t.look(Part::Button, None))
         .label(if open {
             "Hide config.mr"
         } else {
@@ -1826,10 +1968,12 @@ fn source_column(t: &Theme, v: &SettingsView) -> El {
         .child(
             row()
                 .w_full()
-                .h(40.0)
+                .min_h(40.0)
+                .py(4.0)
                 .px(14.0)
                 .gap(8.0)
                 .center_y()
+                .wrap_for(&t.look(Part::Button, None))
                 .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
                 .child(icons::glyph("code", 13.0, t.accent))
                 .child(

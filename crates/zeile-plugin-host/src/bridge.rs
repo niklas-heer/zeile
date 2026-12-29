@@ -922,6 +922,8 @@ pub enum QueuedWrite {
         id: String,
         url: String,
     },
+    /// Run the built-in command this advice stands in for (`editor.call_original`).
+    CallOriginal,
 }
 
 /// Actions `editor.agent_control` accepts.
@@ -963,6 +965,7 @@ impl QueuedWrite {
             Self::EmitSignal { .. } => "editor.emit_signal",
             Self::ReadWorkspaceFile { .. } => "editor.read_workspace_file",
             Self::FetchHttps { .. } => "editor.fetch_https",
+            Self::CallOriginal => "editor.call_original",
         }
     }
 
@@ -1162,6 +1165,10 @@ pub enum PolicyViolation {
         extern_name: String,
         reason: String,
     },
+    /// `editor.call_original` was called outside an `instead` advice run.
+    CallOriginalNotAllowed,
+    /// `editor.call_original` was called more than once in one advice run.
+    DuplicateCallOriginal,
 }
 
 impl fmt::Display for PolicyViolation {
@@ -1285,6 +1292,18 @@ impl fmt::Display for PolicyViolation {
                 extern_name,
                 reason,
             } => write!(f, "{extern_name}: {reason}"),
+            Self::CallOriginalNotAllowed => {
+                write!(
+                    f,
+                    "editor.call_original is only allowed in an `instead` advice run"
+                )
+            }
+            Self::DuplicateCallOriginal => {
+                write!(
+                    f,
+                    "editor.call_original may only be called once per advice run"
+                )
+            }
         }
     }
 }
@@ -2036,6 +2055,14 @@ impl PluginBrokerPolicy {
                 }
             }
             QueuedWrite::StorageRemove { key } => Self::check_storage_key(name, key)?,
+            QueuedWrite::CallOriginal => {
+                if queued
+                    .iter()
+                    .any(|w| matches!(w, QueuedWrite::CallOriginal))
+                {
+                    return Err(PolicyViolation::DuplicateCallOriginal);
+                }
+            }
             QueuedWrite::EmitSignal {
                 topic,
                 payload_json,
@@ -2108,6 +2135,8 @@ pub(crate) struct Broker<'a> {
     snap: &'a dyn HostDataProvider,
     policy: &'a PluginBrokerPolicy,
     access: WriteAccess,
+    /// Whether `editor.call_original` is allowed in this run (`instead` advice only).
+    allow_original: bool,
     pub(crate) writes: Vec<QueuedWrite>,
     /// Toasts from `editor.notify`, in call order. Transactional like `writes`.
     pub(crate) toasts: Vec<UiToast>,
@@ -2143,12 +2172,18 @@ impl<'a> Broker<'a> {
             snap,
             policy,
             access,
+            allow_original: false,
             writes: Vec::new(),
             toasts: Vec::new(),
             rejected: Vec::new(),
             dir_listings: 0,
             syntax_queries: 0,
         }
+    }
+
+    pub(crate) const fn allow_original(mut self, allow: bool) -> Self {
+        self.allow_original = allow;
+        self
     }
 
     /// Answer the extern `name`. Reads return data, writes return `Bool`, and unknown
@@ -2380,6 +2415,9 @@ impl<'a> Broker<'a> {
                 extern_name: name.to_owned(),
             }));
         }
+        if matches!(decoded, QueuedWrite::CallOriginal) && !self.allow_original {
+            return Ok(self.reject(PolicyViolation::CallOriginalNotAllowed));
+        }
         match self.policy.admit(decoded, &self.writes, self.snap) {
             Ok(admitted) => {
                 self.writes.push(admitted);
@@ -2501,6 +2539,7 @@ fn decode_write(
             id: string(0)?,
             url: string(1)?,
         },
+        "editor.call_original" => QueuedWrite::CallOriginal,
         other => return Err(HostError::new(format!("unknown host call `{other}`"))),
     };
     Ok(Ok(write))

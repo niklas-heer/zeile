@@ -121,13 +121,15 @@ use morrow::{
     Analysis, CompileOptions, Diagnostic, FuzzOptions, Program, Severity, SourceSet, Span, Trap,
     compile_with_sources,
 };
+use zeile_core::Keymap;
 use zeile_protocol::{
-    CapabilitySummary, CompiledModule, HostCodec, ModuleProvider, NoModules, PLUGIN_EXPORTS,
-    PluginEvent, PluginView, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, StateEnvelope, UiToast,
-    WorkReply, WorkRequest, decode_view, resolve_shared,
+    CapabilitySummary, CompiledModule, Extensions, HostCodec, ModuleProvider, NoModules,
+    PLUGIN_EXPORTS, PluginEvent, PluginView, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, StateEnvelope,
+    UiToast, WorkReply, WorkRequest, decode_view, resolve_shared,
 };
 
 use crate::bridge::{HostDataProvider, HostSnapshot, PluginBrokerPolicy, QueuedWrite, WriteAccess};
+use crate::overrides::{KeyReview, advised_command, review_keys};
 use crate::runner::{ExecutionSession, PluginLimits, RunOutput};
 
 /// Largest source [`check_source`] compiles, in bytes.
@@ -241,10 +243,32 @@ pub fn check_source_with_modules(
     run_tests: bool,
     modules: &dyn ModuleProvider,
 ) -> AuthoringReport {
+    check_source_over(source, run_tests, modules, KeysOver::Anyone)
+}
+
+/// Which keymap the `keys` of a plugin are tried on.
+#[derive(Clone, Copy, Debug)]
+pub enum KeysOver<'a> {
+    /// The plugin is for whoever installs it. Keys that no keymap takes are an error, and
+    /// those that only some take a warning.
+    Anyone,
+    /// The same, and keys that the keymap of this person does not take are an error.
+    Person(&'a Keymap),
+    /// Not here: the editor lays them on what is there when the module runs, and says so.
+    Running,
+}
+
+/// [`check_source_with_modules`] with a say in what the `keys` of the plugin are tried on.
+pub fn check_source_over(
+    source: &str,
+    run_tests: bool,
+    modules: &dyn ModuleProvider,
+    keys: KeysOver<'_>,
+) -> AuthoringReport {
     // A compiler bug must not take the editor down while the user is mid-edit.
-    catch_unwind(AssertUnwindSafe(|| check(source, run_tests, modules))).unwrap_or_else(|_| {
-        failure("internal error: the Morrow toolchain panicked while checking this source")
-    })
+    catch_unwind(AssertUnwindSafe(|| check(source, run_tests, modules, keys))).unwrap_or_else(
+        |_| failure("internal error: the Morrow toolchain panicked while checking this source"),
+    )
 }
 
 fn failure(text: &str) -> AuthoringReport {
@@ -272,8 +296,13 @@ fn note(text: impl Into<String>, error: bool) -> AuthoringMessage {
     }
 }
 
-fn check(source: &str, run_tests: bool, modules: &dyn ModuleProvider) -> AuthoringReport {
-    check_and_compile(source, run_tests, modules).0
+fn check(
+    source: &str,
+    run_tests: bool,
+    modules: &dyn ModuleProvider,
+    keys: KeysOver<'_>,
+) -> AuthoringReport {
+    check_and_compile(source, run_tests, modules, keys).0
 }
 
 /// [`check_source_with_modules`], also handing back the compiled program, `test` blocks
@@ -282,6 +311,7 @@ pub(crate) fn check_and_compile(
     source: &str,
     run_tests: bool,
     modules: &dyn ModuleProvider,
+    keys: KeysOver<'_>,
 ) -> (AuthoringReport, Option<(Arc<Program>, SourceSet)>) {
     if source.len() > MAX_AUTHORING_SOURCE_BYTES {
         let report = failure(&format!(
@@ -358,9 +388,16 @@ pub(crate) fn check_and_compile(
         && !has_errors(&report)
     {
         report.toggles = draft_toggles(&analysis, source);
-        let summary = contract_messages(program, &mut report.messages);
-        if let Err(error) = zeile_protocol::sources::plugin_extensions(program) {
-            report.messages.push(note(error.to_string(), true));
+        let extensions = match zeile_protocol::sources::plugin_extensions(program) {
+            Ok(extensions) => Some(extensions),
+            Err(error) => {
+                report.messages.push(note(error.to_string(), true));
+                None
+            }
+        };
+        let summary = contract_messages(program, extensions.as_ref(), &mut report.messages);
+        if let Some(extensions) = &extensions {
+            check_overrides(extensions, keys, &mut report.messages);
         }
         if run_tests && !has_errors(&report) {
             tests_skipped = run_inline_tests(program, &analysis, source, &mut report);
@@ -449,7 +486,11 @@ fn diagnostic_message(
 }
 
 /// Check the plugin contract of a compiled program and describe its capabilities.
-fn contract_messages(program: &Program, messages: &mut Vec<AuthoringMessage>) -> CapabilitySummary {
+fn contract_messages(
+    program: &Program,
+    extensions: Option<&Extensions>,
+    messages: &mut Vec<AuthoringMessage>,
+) -> CapabilitySummary {
     for export in REQUIRED_PLUGIN_EXPORTS {
         if program.find_export(export).is_none() {
             messages.push(note(
@@ -458,7 +499,14 @@ fn contract_messages(program: &Program, messages: &mut Vec<AuthoringMessage>) ->
             ));
         }
     }
-    let summary = CapabilitySummary::for_exports(program, PLUGIN_EXPORTS);
+    if let Err(message) = crate::popup::check_export(program) {
+        // It only matters to someone who wants to draw a popup with it.
+        messages.push(note(message, false));
+    }
+    let summary = match extensions {
+        Some(ext) => CapabilitySummary::for_plugin(program, PLUGIN_EXPORTS, ext),
+        None => CapabilitySummary::for_exports(program, PLUGIN_EXPORTS),
+    };
     for name in &summary.unknown {
         messages.push(note(
             format!(
@@ -475,6 +523,39 @@ fn contract_messages(program: &Program, messages: &mut Vec<AuthoringMessage>) ->
         messages.push(note(format!("capability: {line}"), false));
     }
     summary
+}
+
+/// Report keys and advice that the editor would not put in force.
+fn check_overrides(
+    extensions: &Extensions,
+    keys: KeysOver<'_>,
+    messages: &mut Vec<AuthoringMessage>,
+) {
+    let keys = match keys {
+        KeysOver::Anyone => review_keys(extensions, None),
+        KeysOver::Person(keymap) => review_keys(extensions, Some(keymap)),
+        KeysOver::Running => KeyReview::default(),
+    };
+    for why in keys.refused {
+        messages.push(note(
+            format!("Zeile would use none of the `keys`, because of {why}"),
+            true,
+        ));
+    }
+    for why in keys.elsewhere {
+        messages.push(AuthoringMessage {
+            kind: MessageKind::Warning,
+            ..note(
+                format!("warning keys: Zeile would use none of them in these keymaps: {why}"),
+                false,
+            )
+        });
+    }
+    for advice in &extensions.advice {
+        if let Err(why) = advised_command(advice) {
+            messages.push(note(format!("advice: {why}"), true));
+        }
+    }
 }
 
 /// Run the `test` blocks of `program`; returns how many were skipped over the cap.
@@ -724,7 +805,7 @@ impl PreviewSession {
         let module = resolve_shared(source, modules)
             .and_then(|resolved| resolved.compile_plugin(false))
             .map_err(|error| error.to_string())?;
-        let capabilities = CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS);
+        let capabilities = CapabilitySummary::for_module(&module, PLUGIN_EXPORTS);
         if !capabilities.unknown.is_empty() {
             let names: Vec<&str> = capabilities.unknown.iter().map(String::as_str).collect();
             return Err(format!(

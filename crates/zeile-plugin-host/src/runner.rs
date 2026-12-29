@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use morrow::{
     HostCtx, HostError, HostReply, HostValue, Limits, Program, RenderOptions, Session, Step, Trap,
@@ -27,6 +27,42 @@ use zeile_protocol::{
 use crate::bridge::{
     Broker, HostDataProvider, PluginBrokerPolicy, PolicyViolation, QueuedWrite, WriteAccess,
 };
+
+/// Default fuel budget for one advice run.
+pub const ADVICE_FUEL: u64 = 50_000;
+/// Default wall-clock budget for one advice run.
+pub const ADVICE_WALL: Duration = Duration::from_millis(2);
+/// Fuel per slice during advice runs, small enough to check the wall clock frequently
+/// without adding yield overhead to short advice runs.
+pub const ADVICE_SLICE_FUEL: u64 = 1_000;
+
+/// Budget and rules for one command advice run ([`crate::PluginSupervisor::dispatch_advice`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdviceLimits {
+    /// Whole-run fuel limit.
+    pub fuel: u64,
+    /// Wall-clock limit checked between fuel slices and host calls.
+    pub wall: Duration,
+    /// Whether `editor.call_original` is allowed (`true` for `instead` advice only).
+    pub allow_original: bool,
+}
+
+impl Default for AdviceLimits {
+    fn default() -> Self {
+        Self {
+            fuel: ADVICE_FUEL,
+            wall: ADVICE_WALL,
+            allow_original: false,
+        }
+    }
+}
+
+/// Extra per-run rules enforced by [`ExecutionSession::run_controlled`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RunControl {
+    pub(crate) wall_limit: Option<Duration>,
+    pub(crate) allow_original: bool,
+}
 
 /// Execution budget for one plugin run.
 ///
@@ -97,6 +133,8 @@ pub enum RunErrorKind {
     Trap(TrapKind),
     /// The run used `max_slices` fuel slices and was cancelled.
     SliceBudgetExhausted,
+    /// The run exceeded its wall-clock budget and was cancelled.
+    WallTimeout,
     /// The export does not exist or the run could not start.
     Call,
 }
@@ -238,10 +276,36 @@ impl ExecutionSession {
         access: WriteAccess,
         capture: morrow::TranscriptCapture,
     ) -> RunOutput {
+        self.run_controlled(
+            module,
+            export,
+            args,
+            snap,
+            policy,
+            limits,
+            access,
+            capture,
+            RunControl::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_controlled(
+        &mut self,
+        module: &CompiledModule,
+        export: &str,
+        args: &[HostValue],
+        snap: &dyn HostDataProvider,
+        policy: &PluginBrokerPolicy,
+        limits: &PluginLimits,
+        access: WriteAccess,
+        capture: morrow::TranscriptCapture,
+        control: RunControl,
+    ) -> RunOutput {
         let started = Instant::now();
         let program: &Program = &module.program;
         let render = |trap: &Trap| trap.render(Some(&module.sources), RenderOptions::plain());
-        let mut broker = Broker::new(snap, policy, access);
+        let mut broker = Broker::new(snap, policy, access).allow_original(control.allow_original);
         let mut telemetry = RunTelemetry {
             slices: 1,
             ..RunTelemetry::default()
@@ -278,8 +342,29 @@ impl ExecutionSession {
             kind: RunErrorKind::Trap(trap.kind),
             rendered: render(&trap),
         };
+        let late = || {
+            let wall = control.wall_limit?;
+            let took = started.elapsed();
+            (took >= wall).then(|| RunError {
+                kind: RunErrorKind::WallTimeout,
+                rendered: format!(
+                    "error: `{export}` cancelled after {took:?} (wall limit {wall:?}); \
+                     queued writes were discarded"
+                ),
+            })
+        };
         let result = loop {
-            match run.resume(&mut DeferAll, limits.slice_fuel) {
+            if let Some(error) = late() {
+                break Err(error);
+            }
+            let step = run.resume(&mut DeferAll, limits.slice_fuel);
+            // The last slice may begin in time and end too late.
+            if step.is_ok()
+                && let Some(error) = late()
+            {
+                break Err(error);
+            }
+            match step {
                 Ok(Step::Done(outcome)) => break Ok(outcome.value),
                 Ok(Step::Yielded) => {
                     if telemetry.slices >= limits.max_slices {
@@ -372,12 +457,42 @@ impl ExecutionSession {
         access: WriteAccess,
         record_success: bool,
     ) -> (RunOutput, LoggedRun) {
+        self.run_logged_controlled(
+            plugin,
+            module,
+            export,
+            args,
+            snap,
+            policy,
+            limits,
+            access,
+            record_success,
+            RunControl::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_logged_controlled(
+        &mut self,
+        plugin: &str,
+        module: &CompiledModule,
+        export: &str,
+        args: &[HostValue],
+        snap: &dyn HostDataProvider,
+        policy: &PluginBrokerPolicy,
+        limits: &PluginLimits,
+        access: WriteAccess,
+        record_success: bool,
+        control: RunControl,
+    ) -> (RunOutput, LoggedRun) {
         let capture = if record_success {
             morrow::TranscriptCapture::Always
         } else {
             morrow::TranscriptCapture::OnFailure
         };
-        let out = self.run(module, export, args, snap, policy, limits, access, capture);
+        let out = self.run_controlled(
+            module, export, args, snap, policy, limits, access, capture, control,
+        );
         let keep = record_success || out.result.is_err();
         let transcript = out.transcript_json.clone().filter(|_| keep);
         let logged = LoggedRun {
@@ -616,5 +731,57 @@ impl ReplayRing {
     pub fn clear(&mut self, plugin: &str) {
         self.entries.remove(plugin);
         self.runs.retain(|r| r.plugin != plugin);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeile_protocol::compile_module;
+
+    use super::*;
+    use crate::bridge::HostSnapshot;
+
+    #[test]
+    fn a_run_that_finishes_after_its_deadline_timed_out() {
+        // One slice does all of it, so no pause between slices can end the run early.
+        let source = r#"import editor
+pub fn count(to: Int) -> Int {
+    let _ = editor.set_status("counted")
+    let mut i = 0
+    while i < to { i = i + 1 }
+    i
+}"#;
+        let module = compile_module(source, false).unwrap();
+        let limits = PluginLimits {
+            slice_fuel: u64::MAX,
+            total_limits: Limits {
+                fuel: u64::MAX,
+                ..PluginLimits::default().total_limits
+            },
+            max_slices: 1,
+        };
+        let run = |to, wall| {
+            ExecutionSession::default().run_controlled(
+                &module,
+                "count",
+                &[HostValue::Int(to)],
+                &HostSnapshot::default(),
+                &PluginBrokerPolicy::default(),
+                &limits,
+                WriteAccess::Transactional,
+                morrow::TranscriptCapture::OnFailure,
+                RunControl {
+                    wall_limit: Some(wall),
+                    allow_original: false,
+                },
+            )
+        };
+        // Two million rounds take longer than this on any machine.
+        let late = run(2_000_000, Duration::from_millis(1));
+        assert_eq!(late.result.unwrap_err().kind, RunErrorKind::WallTimeout);
+        assert!(late.writes.is_empty());
+        let early = run(3, Duration::from_secs(3600));
+        assert_eq!(early.result, Ok(HostValue::Int(3)));
+        assert_eq!(early.writes.len(), 1);
     }
 }

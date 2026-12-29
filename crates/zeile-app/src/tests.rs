@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use zeile_core::{BufferKind, ByteOffset, CommandId, KeyInput, LogicalKey, Mode, Revision};
-use zeile_core::{KeymapPreset, Severity, SplitAxis, SplitNode};
+use zeile_core::{KeymapPreset, Reach, Severity, SplitAxis, SplitNode};
 use zeile_protocol::{Action, PanelLayout, UiToast};
 use zeile_protocol::{NodeKind, UiDocument};
 use zeile_services::ServiceReply;
@@ -541,6 +541,36 @@ fn a_rapid_approve_key_is_ignored() {
     assert_eq!(plugin_sha(&c), zeile_plugin_host::source_sha256(PLUGIN_V2));
 }
 
+/// What a plugin may do is in sight before `a` allows it, also when the window is low.
+#[test]
+fn the_approve_key_reads_on_in_a_long_permission() {
+    let (mut c, path) = pending_update();
+    std::fs::write(&path, PLUGIN_V3).unwrap();
+    c.reload_plugins();
+    arm_prompt(&mut c);
+    let v3 = zeile_plugin_host::source_sha256(PLUGIN_V3);
+    let mut rt = zeile_ui_rune::build_app(Box::new(c), Default::default())
+        .headless_runtime((420.0, 230.0), rune::Env::new(true, 1.0));
+    let settle = |rt: &mut rune::Runtime<zeile_ui_rune::UiState>| {
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+    };
+    settle(&mut rt);
+    let mut pages = 0;
+    while plugin_sha(rt.state.host_as::<Controller>().unwrap()) != v3 {
+        assert!(pages < 9, "the last page allows it");
+        std::thread::sleep(Duration::from_millis(550));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("a".into()),
+            mods: rune::Mods::default(),
+        });
+        settle(&mut rt);
+        pages += 1;
+    }
+    assert!(pages > 1, "all of it was never in sight at once");
+}
+
 #[test]
 fn whoever_types_on_never_approves_an_installed_plugin() {
     let (mut c, _) = pending_update();
@@ -593,6 +623,66 @@ fn approving_a_stale_capability_prompt_shows_the_new_request() {
         "nothing granted"
     );
     assert_eq!(plugin_sha(&c), zeile_plugin_host::source_sha256(PLUGIN_V1));
+}
+
+/// Behind the question nobody sees what a key does, so only an answer or a way to save works.
+#[test]
+fn the_quit_question_takes_no_text_and_no_held_key() {
+    let (dir, file) = workspace();
+    let ask = || {
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        c.open_path(&file).unwrap();
+        keys(&mut c, "ix");
+        c.handle_key(KeyInput::parse("esc").unwrap());
+        c.studio.drawer.visible = true;
+        c.studio.drawer.focused = true;
+        assert!(!c.on_close_request());
+        zeile_ui_rune::build_app(Box::new(c), Default::default())
+            .headless_runtime((900.0, 600.0), rune::Env::new(true, 1.0))
+    };
+    // The key was on its way when the question came up.
+    let mut rt = ask();
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("q".into()),
+        mods: rune::Mods::default(),
+    });
+    for _ in 0..40 {
+        rt.frame(0.02);
+    }
+    assert!(!rt.state.host_as::<Controller>().unwrap().quit_requested());
+    let ask = || {
+        let mut rt = ask();
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        rt
+    };
+    let press = |rt: &mut rune::Runtime<zeile_ui_rune::UiState>, text: &str| {
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text(text.into()),
+            mods: rune::Mods::default(),
+        });
+        // An answer waits one frame to see that the question is really in sight.
+        rt.frame(0.02);
+        rt.frame(0.02);
+    };
+    for text in ["qu", "d", "x"] {
+        let mut rt = ask();
+        let text_of = |c: &Controller| c.ws.active_text().map(ToString::to_string);
+        let before = text_of(rt.state.host_as::<Controller>().unwrap());
+        press(&mut rt, text);
+        let c = rt.state.host_as::<Controller>().unwrap();
+        assert!(!c.quit_requested() && c.quit_confirm().is_some(), "{text}");
+        assert_eq!(text_of(c), before);
+        assert_eq!(c.studio.drawer.input, "");
+    }
+    let mut rt = ask();
+    press(&mut rt, ":");
+    let c = rt.state.host_as::<Controller>().unwrap();
+    assert!(c.quit_confirm().is_none() && c.ws.command_line().is_some());
+    let mut rt = ask();
+    press(&mut rt, "q");
+    assert!(rt.state.host_as::<Controller>().unwrap().quit_requested());
 }
 
 #[test]
@@ -2842,7 +2932,7 @@ fn tabs_follow_open_buffers_and_close_without_losing_work() {
     let toast = c.toasts().last().cloned().expect("a toast");
     assert_eq!(toast.severity, "warning");
     assert_eq!(toast.action_cmd, "close_buffer_force");
-    c.command(UiCommand::ToastAction(toast.action_cmd));
+    press_last_toast(&mut c);
     assert_eq!(c.tabs(pane).len(), 1);
     assert!(c.toasts().is_empty());
 
@@ -2851,6 +2941,214 @@ fn tabs_follow_open_buffers_and_close_without_losing_work() {
     let plugin_tabs = c.tabs(c.ws.active_pane_id());
     assert_eq!(plugin_tabs.len(), 1);
     assert!(plugin_tabs[0].active && plugin_tabs[0].path.is_empty());
+}
+
+/// A notice is about the tab it was made for, whatever is in front when its button is pressed.
+#[test]
+fn a_notice_discards_the_tab_it_was_made_for_and_no_other() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("shell-discard")));
+    c.apply_scene("code");
+    let pane = c.ws.active_pane_id();
+    let [first, second] = [0, 1].map(|i| c.tabs(pane)[i].buffer);
+    for buffer in [first, second] {
+        c.command(UiCommand::SwitchBuffer { pane, buffer });
+        keys(&mut c, "ix\u{1b}");
+    }
+    c.command(UiCommand::CloseBuffer(first));
+    assert_eq!(c.ws.active_buffer_id(), first);
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: second,
+    });
+    press_last_toast(&mut c);
+    assert!(c.ws.buffer(first).is_none(), "the one it named is closed");
+    assert!(c.ws.is_buffer_modified(second), "the other keeps its edits");
+    assert_eq!(c.ws.active_buffer_id(), second);
+}
+
+/// Two files with one name have two notices, and each says which file it is about.
+#[test]
+fn notices_about_files_with_one_name_stay_apart() {
+    let dir = test_dir("shell-twins");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let ids = ["a", "b"].map(|sub| {
+        let path = dir.join(sub).join("mod.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "one\n").unwrap();
+        c.open_path(&path).unwrap();
+        keys(&mut c, "ix\u{1b}");
+        c.ws.active_buffer_id()
+    });
+    for id in ids {
+        c.command(UiCommand::CloseBuffer(id));
+    }
+    assert_eq!(c.toasts().len(), 2, "{:?}", c.toasts());
+    let about = [0, 1].map(|i| c.toast_button(i).about);
+    assert_eq!(about, ["a/mod.rs", "b/mod.rs"]);
+    c.command(UiCommand::ToastAction(c.toast_button(0).id));
+    assert!(c.ws.buffer(ids[0]).is_none() && c.ws.is_buffer_modified(ids[1]));
+
+    // The file went away meanwhile, so the button has nothing to discard.
+    let late = c.toast_button(0).id;
+    c.run_command(CommandId::CloseBufferForce);
+    assert!(c.ws.buffer(ids[1]).is_none());
+    keys(&mut c, "ix\u{1b}");
+    let other = c.ws.active_buffer_id();
+    c.command(UiCommand::ToastAction(late));
+    assert!(c.ws.is_buffer_modified(other), "it belongs to nobody else");
+}
+
+/// On a Mac the temporary folder is reached through a link, as projects can be anywhere.
+#[cfg(unix)]
+#[test]
+fn a_notice_names_a_file_the_same_way_through_a_link() {
+    let real = test_dir("shell-linked");
+    let link = real.with_extension("link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&link));
+    let ids = ["a", "b"].map(|sub| {
+        let path = link.join(sub).join("mod.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "one\n").unwrap();
+        c.open_path(&path).unwrap();
+        keys(&mut c, "ix\u{1b}");
+        c.ws.active_buffer_id()
+    });
+    c.command(UiCommand::CloseBuffer(ids[0]));
+    assert_eq!(c.toast_button(0).about, "a/mod.rs");
+    std::fs::remove_file(&link).unwrap();
+}
+
+/// A command that works on a text goes to the text the notice was about.
+#[test]
+fn a_notice_of_a_plugin_goes_back_to_its_text() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("shell-back")));
+    c.apply_scene("code");
+    let pane = c.ws.active_pane_id();
+    let [first, second] = [0, 1].map(|i| c.tabs(pane)[i].buffer);
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: first,
+    });
+    c.push_toast(UiToast {
+        title: "One line too many".to_owned(),
+        action_cmd: "delete_line".to_owned(),
+        ..UiToast::default()
+    });
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: second,
+    });
+    press_last_toast(&mut c);
+    assert!(c.ws.is_buffer_modified(first) && !c.ws.is_buffer_modified(second));
+}
+
+/// A plugin with the command `go`, which runs `body`.
+fn commanding(body: &str) -> String {
+    format!(
+        r#"
+import editor
+pub pure fn extensions() -> editor.Extensions {{ editor.Extensions(commands: ["go": "Go"]) }}
+pub fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{
+    match ev {{
+        editor.Event::Action(a) => {{
+            {body}
+            state
+        }},
+        _ => state,
+    }}
+}}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {{ editor.PluginView(title: "board") }}
+"#
+    )
+}
+
+/// The same for the action of a plugin, however the notice writes it. An action that cannot
+/// touch a text, or that opens a view, works from anywhere.
+#[test]
+fn a_notice_runs_an_action_of_a_plugin_on_the_text_it_was_made_for() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("shell-action")));
+    let edit = r#"let _ = editor.propose_edit(editor.buffer_id(), 0, 0, "!")"#;
+    let say = r#"let _ = editor.set_status("said")"#;
+    for (name, body) in [("board", edit), ("quiet", say)] {
+        c.plugins.load_from_source(name, &commanding(body)).unwrap();
+        c.plugins.approve_plugin(name).unwrap();
+    }
+    c.poll_extensions();
+    let notice = |c: &mut Controller, cmd: &str| {
+        c.push_toast(UiToast {
+            title: cmd.to_owned(),
+            action_cmd: cmd.to_owned(),
+            ..UiToast::default()
+        });
+    };
+    let plain = zeile_core::LanguageId::Plain;
+    let other = c.open_scratch("other.txt", "other", plain);
+    let mut marks = String::new();
+    let note = c.open_scratch("note.txt", "note", plain);
+    for cmd in [
+        "plugin_command:board:go",
+        ":plugin_command:board:go",
+        "run board:go",
+    ] {
+        c.show_text_buffer(note);
+        notice(&mut c, cmd);
+        c.show_text_buffer(other);
+        c.run_command(CommandId::OpenSettings);
+        press_last_toast(&mut c);
+        marks.push('!');
+        assert_eq!(text_of(&c, note), format!("{marks}note"), "{cmd}");
+        assert_eq!(text_of(&c, other), "other", "{cmd}");
+        assert_eq!(c.ws.active_buffer_id(), note, "{cmd}: it is in front");
+        assert!(c.settings_view().is_none(), "{cmd}: and nothing covers it");
+    }
+
+    // A notice that comes while a view of a plugin is in front is about the text before it.
+    c.open_plugin_buffer("board");
+    assert_ne!(c.ws.active_buffer_id(), note);
+    notice(&mut c, "plugin_command:board:go");
+    c.show_text_buffer(other);
+    press_last_toast(&mut c);
+    assert_eq!(text_of(&c, note), format!("{marks}!note"));
+
+    // Once the text is gone, nothing happens to another one, and the person hears why.
+    let works = CommandId::every("board:go")
+        .filter(|cmd| !matches!(cmd.reach(), Reach::Window | Reach::View(_)))
+        .map(|cmd| cmd.name());
+    for cmd in works.chain(["run board:go", "rename x", "plugin-mode board"].map(String::from)) {
+        let gone = c.open_scratch("gone.txt", "gone", plain);
+        notice(&mut c, &cmd);
+        c.ws.close_buffer(gone);
+        c.show_text_buffer(other);
+        press_last_toast(&mut c);
+        assert_eq!(text_of(&c, other), "other", "{cmd}");
+        assert_eq!(c.toasts().last().unwrap().title, "Nothing changed", "{cmd}");
+    }
+
+    let gone = c.open_scratch("gone.txt", "gone", plain);
+    let views = [
+        "plugin_command:quiet:go",
+        "plugin.board",
+        "open_plugin_buffer:board",
+        "open_settings",
+    ];
+    for cmd in views {
+        notice(&mut c, cmd);
+    }
+    let ids: Vec<_> = (0..views.len()).map(|i| c.toast_button(i).id).collect();
+    c.ws.close_buffer(gone);
+    c.show_text_buffer(other);
+    c.command(UiCommand::ToastAction(ids[0]));
+    assert_eq!(c.ws.status().unwrap().text, "said");
+    for id in [ids[1], ids[2]] {
+        c.show_text_buffer(other);
+        c.command(UiCommand::ToastAction(id));
+        assert!(c.ws.active_document().is_none(), "the view is in front");
+    }
+    c.command(UiCommand::ToastAction(ids[3]));
+    assert!(c.settings_view().is_some());
 }
 
 #[test]
@@ -2902,6 +3200,12 @@ fn the_overview_ruler_marks_problems_changes_hits_agent_edits_and_the_caret() {
     c.apply_scene("agent");
     let marks = c.ruler_marks(c.ws.active_pane_id(), 400);
     assert!(marks.iter().any(|m| m.kind == Kind::AgentEdit), "{marks:?}");
+}
+
+/// Presses the button of the newest notice.
+pub(crate) fn press_last_toast(c: &mut Controller) {
+    let last = c.toasts().len().checked_sub(1).expect("a toast");
+    c.command(UiCommand::ToastAction(c.toast_button(last).id));
 }
 
 #[test]
@@ -2962,10 +3266,16 @@ fn toasts_queue_plugin_notifications_and_host_confirmations() {
         detail: String::new(),
         action_cmd: "open_start_page".to_owned(),
     });
-    c.command(UiCommand::ToastAction("open_start_page".to_owned()));
+    press_last_toast(&mut c);
     assert!(c.start_page().is_some());
     assert!(c.toasts().is_empty());
-    c.command(UiCommand::ToastAction("no_such_command".to_owned()));
+    c.command(UiCommand::ToastAction(99));
+    assert!(c.toasts().is_empty(), "one that is gone does nothing");
+    c.push_toast(UiToast {
+        action_cmd: "no_such_command".to_owned(),
+        ..UiToast::default()
+    });
+    press_last_toast(&mut c);
     let toast = c.toasts().last().unwrap();
     assert_eq!(
         (toast.title.as_str(), toast.detail.as_str()),
@@ -3776,7 +4086,7 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        43,
+        44,
         "all headless scenes including the programmable editor examples"
     );
 
@@ -4212,6 +4522,42 @@ mod wave6c {
         wait_for(&mut c, "the refresh", |c| wb(c).busy.is_none());
         git_cmd(&mut c, GitWorkbenchCmd::Close);
         assert!(c.git_workbench().is_none());
+    }
+
+    /// What another program writes shows without a key press, and a burst is read once.
+    #[test]
+    fn an_open_git_workbench_follows_the_files() {
+        if !git_available() {
+            return;
+        }
+        let (mut c, dir) = workbench_repo("wb-follow");
+        assert_eq!(c.next_git_refresh(), None);
+        for i in 0..5 {
+            let path = dir.join(format!("new{i}.md"));
+            std::fs::write(&path, "new\n").unwrap();
+            c.on_file_changed(&path, zeile_services::WatchEventKind::Created);
+        }
+        assert!(c.next_git_refresh().is_some(), "a window at rest wakes");
+        wait_for(&mut c, "the new files", |c| wb(c).status_items.len() == 7);
+        assert_eq!(c.next_git_refresh(), None, "once is enough");
+
+        // The same files with other text: the diff on screen follows.
+        let body = std::fs::read_to_string(dir.join(MAIN_TXT)).unwrap();
+        let body = body.replace("line 15\n", "line 15 changed\n");
+        std::fs::write(dir.join(MAIN_TXT), body).unwrap();
+        c.on_file_changed(
+            &dir.join(MAIN_TXT),
+            zeile_services::WatchEventKind::Modified,
+        );
+        wait_for(&mut c, "the third hunk", |c| wb(c).diff_hunks.len() == 3);
+
+        host(&mut c, CommandId::OpenGitWorkbench);
+        c.close_git_workbench();
+        c.on_file_changed(
+            &dir.join(MAIN_TXT),
+            zeile_services::WatchEventKind::Modified,
+        );
+        assert_eq!(c.next_git_refresh(), None, "nobody looks");
     }
 
     #[test]
@@ -4738,6 +5084,18 @@ mod wave6c {
             original,
             "the first backup stays"
         );
+        assert!(!dir.join("config.mr.bak2").exists(), "it is the same text");
+        assert!(studio(&c).was_handwritten, "the words about it stay");
+
+        // Another text of the user's is not lost either.
+        let other = original.replace("15", "17");
+        std::fs::write(&config, &other).unwrap();
+        c.reload_config();
+        set(&mut c, SettingsCmd::Toggle("indent_guides".into()));
+        assert!(has_toast(&c, "info", BACKUP_TOAST));
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read("config.mr.bak"), original);
+        assert_eq!(read("config.mr.bak2"), other);
         assert!(is_rendered_config_mr(
             &std::fs::read_to_string(&config).unwrap()
         ));
@@ -4837,6 +5195,12 @@ mod wave6c {
         );
     }
 
+    /// Looks at the watched files without the pause between two looks.
+    fn look_at_files(c: &mut Controller) {
+        c.check_hot_reload();
+        c.poll(0.0);
+    }
+
     #[test]
     fn the_watcher_stays_quiet_about_zeiles_own_write_and_applies_a_foreign_one() {
         let (mut c, config, _file) = with_config_path("watcher");
@@ -4849,7 +5213,7 @@ mod wave6c {
         let generation = c.config.generation();
 
         // The hot-reload check sees a file it already knows.
-        c.poll(100.0);
+        look_at_files(&mut c);
         assert_eq!(c.config.generation(), generation, "no second reload");
         assert!(c.toasts().is_empty(), "{:?}", c.toasts());
         assert_eq!(status_text(&c), "");
@@ -4870,7 +5234,7 @@ mod wave6c {
             .unwrap()
             .set_modified(later)
             .unwrap();
-        c.poll(200.0);
+        look_at_files(&mut c);
         assert!(c.toasts().is_empty(), "{:?}", c.toasts());
         assert_eq!(status_text(&c), "");
         assert_eq!(c.theme_id, "tokyo-night");
@@ -4888,7 +5252,7 @@ mod wave6c {
             .unwrap()
             .set_modified(later + Duration::from_secs(5))
             .unwrap();
-        c.poll(300.0);
+        look_at_files(&mut c);
         assert_eq!(c.theme_id, "zeile-light");
         assert!((c.view_prefs().font_size - 20.0).abs() < f32::EPSILON);
         assert_eq!(studio(&c).config.font_size, 20);
@@ -5164,6 +5528,10 @@ mod wave6c {
             .iter()
             .position(|r| r.detail == "relative_numbers")
             .expect("the setting row");
+        // The window tells rows with the same words apart by what they run.
+        let runs = c.row_action(at);
+        assert!(runs.contains("relative_numbers"), "{runs}");
+        assert_ne!(runs, c.row_action(at + 1));
         c.command(UiCommand::OverlayPick(at));
         assert!(c.view_prefs().relative_numbers);
         assert!(config_on_disk(&config).relative_numbers);
@@ -7866,6 +8234,53 @@ fn cli_plugin_checks_and_test_failures_have_machine_readable_locations() {
         .find(|m| m["error"] == true)
         .unwrap();
     assert!(failure["line"].as_u64().unwrap() > 0 && failure["column"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn cli_plugin_check_tries_the_keys_on_the_keymap_of_the_person() {
+    let dir = test_dir("cli-plugin-keys");
+    let env = cli_env(&dir);
+    let check = |keys: &str| {
+        let source = format!(
+            "import editor\npub pure fn extensions() -> editor.Extensions {{ \
+             editor.Extensions(keys: [{keys}]) }}\n\
+             pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}\n\
+             pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{ state }}\n\
+             pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{ editor.PluginView() }}\n"
+        );
+        std::fs::write(dir.join("keys.mr"), source).unwrap();
+        cli(&env, &["plugin", "check", "keys.mr"])
+    };
+    let configure = |fields: &str| {
+        let config = env.config_path.as_ref().unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let text = format!(
+            "import editor\npub pure fn config() -> editor.EditorConfig {{ editor.EditorConfig({fields}) }}\n"
+        );
+        std::fs::write(config, text).unwrap();
+    };
+    let saves = r#""insert:C-s": "move_down""#;
+    let (code, out, _) = check(saves);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("warning keys: ") && out.contains("VS Code"),
+        "{out}"
+    );
+    configure(r#"keymap: "vscode""#);
+    let (code, out, _) = check(saves);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("Choose another key."), "{out}");
+    // A key the person gave to a sealed command is sealed too.
+    let free = r#""g x": "move_down""#;
+    configure("");
+    assert_eq!(check(free).0, 0);
+    configure(r#"keybindings: ["g x": "save"]"#);
+    let (code, out, _) = check(free);
+    assert!(code == 1 && out.contains("runs `save`"), "{out}");
+    // Also where every config starts with that binding and this home has another one.
+    configure(r#"keymap: "doom", keybindings: ["space p": "command_palette"]"#);
+    let (code, out, _) = check(r#""space p": "move_down""#);
+    assert_eq!(code, 1, "{out}");
 }
 
 #[test]

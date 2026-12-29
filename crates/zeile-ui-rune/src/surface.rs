@@ -9,14 +9,18 @@
 use std::collections::HashSet;
 
 use rune::tok::TextStyle;
-use rune::{Color, El, PointerPress, Tx, col, el, row, text};
+use rune::{Color, El, PointerPress, ScrollSpec, Tx, col, el, row, text};
 use zeile_core::{BufferKind, PaneId};
-use zeile_protocol::{Face, UiNode};
+use zeile_protocol::{Action, Face, Part, PartState, PopupItem, UiNode};
 
+use crate::asked;
 use crate::host::{SurfaceItem, UiCommand};
 use crate::icons;
 use crate::motion;
+use crate::parts::PartTag as _;
+use crate::popup::{Ink, NAME_H, Popup, Side, arriving, document, drawn, page};
 use crate::state::UiState;
+use crate::style::{Dress, Wear};
 use crate::theme::Theme;
 
 /// Most items drawn in the status line.
@@ -152,24 +156,32 @@ fn interactive(e: El, item: &SurfaceItem, t: &Theme) -> El {
                 node: node.clone(),
             });
         });
-    match item.node.action.clone() {
-        Some(action) => {
-            let plugin = item.plugin.clone();
+    match item.node.action {
+        Some(_) => {
+            let run = press(item);
             e.role("button")
                 .focusable(true)
                 .keyboard_focus_only()
                 .press_on_return()
                 .focus_ring(1.5, 0., t.accent)
-                .on_press(move |s: &mut UiState| {
-                    s.surface_menu = None;
-                    s.host.command(UiCommand::PluginAction {
-                        plugin: plugin.clone(),
-                        action: action.clone(),
-                    });
-                })
+                .on_press(move |s: &mut UiState| run(s))
         }
         // Presses on a passive item stop here rather than reaching the pane under it.
         None => e.on_background_press(|_: &mut UiState| {}),
+    }
+}
+
+/// What a press on `item` does: closes the menu and runs the item's action.
+fn press(item: &SurfaceItem) -> impl Fn(&mut UiState) + 'static {
+    let (plugin, action) = (item.plugin.clone(), item.node.action.clone());
+    move |s| {
+        s.surface_menu = None;
+        if let Some(action) = action.clone() {
+            s.host.command(UiCommand::PluginAction {
+                plugin: plugin.clone(),
+                action,
+            });
+        }
     }
 }
 
@@ -177,9 +189,19 @@ fn interactive(e: El, item: &SurfaceItem, t: &Theme) -> El {
 fn chip(t: &Theme, slot: &str, item: &SurfaceItem, size: f32, h: f32) -> El {
     let n = &item.node;
     let color = tone(t, n.face, t.muted);
+    let look = match slot {
+        SurfaceItem::STATUS => crate::status::item_look(t, n.active),
+        SurfaceItem::TOOLBAR => t
+            .look_on(Part::Button, n.active)
+            .within(t.part(Part::Toolbar)),
+        SurfaceItem::TAB => t.look_on(Part::Button, n.active).within(t.part(Part::Tabs)),
+        _ => t
+            .look_on(Part::Button, n.active)
+            .within(t.part(Part::Breadcrumb)),
+    };
     let mut r = row()
         .key(item_key(slot, item))
-        .h(h)
+        .tall(h, &look)
         .px(5.0)
         .gap(4.0)
         .radius(5.0)
@@ -189,16 +211,18 @@ fn chip(t: &Theme, slot: &str, item: &SurfaceItem, size: f32, h: f32) -> El {
     if n.action.is_some() {
         r = r.hover_fill(t.raised);
     }
+    r = r.wear(&look);
     r = r.children(crate::live::mark(t, &item.plugin, size - 2.0));
     if icons::lookup(&n.icon).is_some() {
-        r = r.child(icons::glyph(&n.icon, size + 1.0, color));
+        r = r.child(icons::glyph(&n.icon, size + 1.0, color).ink_face(&look, n.face));
     }
     let label = bounded(&n.text);
     if !label.is_empty() {
         r = r.child(
             text(label)
-                .font(TextStyle::new(size, if n.active { 600.0 } else { 500.0 }))
+                .font(look.font(TextStyle::new(size, if n.active { 600.0 } else { 500.0 })))
                 .color(if n.active { t.text } else { color })
+                .ink_face(&look, if n.active { Face::Default } else { n.face })
                 .max_w(CHIP_TEXT_W)
                 .min_w(0.0)
                 .truncate(),
@@ -543,16 +567,60 @@ pub(crate) fn keyboard_menu(s: &mut UiState, tx: &mut Tx) -> bool {
     true
 }
 
-/// Height of a menu with `rows` rows.
-fn menu_h(rows: usize) -> f32 {
-    rows as f32 * MENU_ROW_H + MENU_PAD * 2.0
+/// Runs row `i` of the open context menu, as a press on it does.
+pub(crate) fn pick_menu(s: &mut UiState, i: usize) {
+    let items = slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT);
+    let row = items.get(i).filter(|item| item.node.action.is_some());
+    if let Some(run) = row
+        .map(|item| press(item))
+        .filter(|_| s.surface_menu.is_some())
+    {
+        run(s);
+    }
 }
 
-/// The top-left corner of a menu `rows` tall opened at `(x, y)`, kept inside the window.
-pub(crate) fn menu_origin(x: f32, y: f32, rows: usize, window: (f32, f32)) -> (f32, f32) {
-    let (w, h) = window;
-    let mh = menu_h(rows);
-    let x = x.min(w - MENU_W - 6.0).max(6.0);
+/// Whose action row `i` of the context menu runs, and which one.
+pub(crate) fn menu_action(s: &UiState, i: usize) -> Option<(String, Action)> {
+    let items = slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT);
+    let item = items.get(i)?;
+    Some((item.plugin.clone(), item.node.action.clone()?))
+}
+
+/// What row `i` of the context menu really is: whose, and what its owner calls it. `None` for
+/// a row that does nothing.
+pub(crate) fn menu_name(s: &UiState, i: usize) -> Option<String> {
+    let items = slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT);
+    let item = items.get(i).filter(|item| item.node.action.is_some())?;
+    // Its end may be what matters. A name too long for the window cannot be agreed to.
+    let plain = |text: &str| crate::live::plain(text, usize::MAX);
+    Some(format!(
+        "{}: {}",
+        plain(&item.plugin),
+        plain(&item.node.text)
+    ))
+}
+
+/// Width and height of a menu with `rows` rows, as styled.
+fn menu_size(t: &Theme, rows: usize) -> (f32, f32) {
+    let (card, line) = (t.part(Part::ContextMenu), t.part(Part::ContextMenuRow));
+    let or = |set: Option<u16>, built: f32| set.map_or(built, f32::from);
+    let gaps = rows.saturating_sub(1) as f32 * or(card.gap, 0.0);
+    let text = t.look(Part::ContextMenuRow, None).fit(0.0) + 2.0 * or(line.border_width, 0.0);
+    let tall = or(line.height, MENU_ROW_H).max(text);
+    // One row at a time grows under the pointer.
+    let hover = t.part_in(Part::ContextMenuRow, PartState::Hover);
+    let grown = (or(hover.height, tall) - tall).max(0.0);
+    let lines = rows as f32 * tall + grown;
+    (
+        or(card.width, MENU_W),
+        lines + gaps + or(card.pad_y, MENU_PAD) * 2.0,
+    )
+}
+
+/// The top-left corner of a menu of `size` opened at `(x, y)`, kept inside the window.
+fn menu_origin(x: f32, y: f32, size: (f32, f32), window: (f32, f32)) -> (f32, f32) {
+    let ((mw, mh), (w, h)) = (size, window);
+    let x = x.min(w - mw - 6.0).max(6.0);
     // Flip above the pointer when it would run off the bottom.
     let y = if y + mh + 6.0 > h { y - mh } else { y };
     (x, y.min(h - mh - 6.0).max(6.0))
@@ -568,10 +636,26 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
     if items.is_empty() {
         return None;
     }
-    let (x, y) = menu_origin(menu.x, menu.y, items.len(), window);
+    let size = menu_size(t, items.len());
+    let (x, y) = menu_origin(menu.x, menu.y, size, window);
+    let doc = drawn(s, "context_menu", || {
+        page(0..items.len(), items.len(), usize::MAX, |i| {
+            let n = &items[i].node;
+            PopupItem {
+                label: bounded(&n.text),
+                detail: bounded(&n.detail),
+                kind: if n.action.is_some() {
+                    "command"
+                } else {
+                    "note"
+                }
+                .into(),
+                ..PopupItem::default()
+            }
+        })
+    });
     let mut card = col()
         .key("surface-context-menu")
-        .absolute(x, y)
         .w(MENU_W)
         .padding(MENU_PAD)
         .radius(8.0)
@@ -579,32 +663,70 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
         .backdrop_blur(18.0)
         .border(1.0, t.hairline_strong)
         .shadow(12.0, 30.0, t.shadow)
-        .on_background_press(|_: &mut UiState| {});
-    for item in items {
+        .on_background_press(|_: &mut UiState| {})
+        .dress(t.part(Part::ContextMenu));
+    s.menu_drawn.set(doc.is_some());
+    let styled = t.styles.touches(Part::ContextMenu) || t.styles.touches(Part::ContextMenuRow);
+    card = if doc.is_some() || styled {
+        // How tall a plugin's rows and restyled ones are is known after layout only, so the
+        // menu hangs from the pointer on the side with room and scrolls there. A plugin's one
+        // leaves room for the real name of a row.
+        let hangs = if doc.is_some() {
+            drawn_side(menu, size.1, window)
+        } else {
+            side(menu, size.1, window, 0.0)
+        };
+        let (card, room) = match hangs {
+            Side::Below(y) => (card.absolute(x, y), window.1 - y - 6.0),
+            Side::Above(y) => (card.pin(Some(x), None, None, Some(window.1 - y)), y - 6.0),
+        };
+        match &doc {
+            Some(doc) => {
+                let room = room - 2.0 * MENU_PAD;
+                card.child(document(s, t, "context_menu", 0, doc, room))
+            }
+            None => card.max_h(room).scroll(ScrollSpec::default()),
+        }
+    } else {
+        card.absolute(x, y)
+    };
+    for item in items.into_iter().filter(|_| doc.is_none()) {
         let n = &item.node;
+        let ink = Ink::row(t, Part::ContextMenu, Part::ContextMenuRow, false, 12.0);
         let color = tone(t, n.face, t.text);
         let enabled = n.action.is_some();
         let mut r = row()
             .key(item_key(SurfaceItem::CONTEXT, item))
             .w_full()
-            .h(MENU_ROW_H)
+            .tall(MENU_ROW_H, &t.look(Part::ContextMenuRow, None))
+            .shrink_by(0.0)
             .px(7.0)
             .gap(7.0)
             .radius(5.0)
             .center_y()
             .min_w(0.0);
         if enabled {
-            r = r.hover_fill(t.raised);
+            r = r
+                .hover_fill(t.raised)
+                .row_look(t, Part::ContextMenuRow, false);
+        } else {
+            r = r
+                .part_tag(Part::ContextMenuRow, None)
+                .least(t.part(Part::ContextMenuRow));
         }
-        r = r.child(icons::glyph(
-            &n.icon,
-            13.0,
-            if enabled { color } else { t.dim },
-        ));
+        // An entry that cannot run stays grey, whatever the style.
+        let label = |e: El| {
+            let font = TextStyle::new(12.0, 500.0);
+            if enabled {
+                ink.label(e, font, color)
+            } else {
+                e.font(font).color(t.dim)
+            }
+        };
+        let icon = icons::glyph(&n.icon, 13.0, if enabled { color } else { t.dim });
+        r = r.child(if enabled { ink.icon(icon, color) } else { icon });
         r = r.child(
-            text(bounded(&n.text))
-                .font(TextStyle::new(12.0, 500.0))
-                .color(if enabled { color } else { t.dim })
+            label(text(bounded(&n.text)))
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
@@ -612,10 +734,8 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
         let detail = bounded(&n.detail);
         if !detail.is_empty() {
             r = r.child(
-                text(detail)
-                    .font(TextStyle::new(11.0, 450.0))
-                    .color(t.dim)
-                    .max_w(MENU_W * 0.4)
+                ink.detail(t, detail, TextStyle::new(11.0, 450.0), t.dim, false)
+                    .max_w(size.0 * 0.4)
                     .min_w(0.0)
                     .truncate(),
             );
@@ -630,8 +750,48 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
             .on_secondary_press(|s: &mut UiState, _: PointerPress, _: &mut Tx| {
                 s.surface_menu = None;
             })
-            .child(motion::quick(card)),
+            .child(arriving(
+                motion::quick(card),
+                t.part(Part::ContextMenu),
+                motion::QUICK,
+            )),
     )
+}
+
+/// Where a menu `tall` points high hangs that a plugin draws. The other side of the pointer
+/// has room for the real name of a row.
+fn drawn_side(menu: SurfaceMenu, tall: f32, window: (f32, f32)) -> Side {
+    side(menu, tall, window, NAME_H + 10.0)
+}
+
+/// The side of the pointer with room for a menu `tall` points high, with `keep` points free on
+/// the other one.
+fn side(menu: SurfaceMenu, tall: f32, window: (f32, f32), keep: f32) -> Side {
+    let (below, above) = (window.1 - menu.y - 6.0, menu.y - 6.0);
+    if tall <= below || below >= above {
+        Side::Below(menu.y.max(keep))
+    } else {
+        Side::Above(menu.y.min(window.1 - keep))
+    }
+}
+
+/// The row of the open menu, drawn by a plugin, that the person clicked once, and where its
+/// real name goes.
+pub(crate) fn asked_entry(
+    s: &UiState,
+    t: &Theme,
+    window: (f32, f32),
+) -> Option<(usize, asked::Deed, f32, Side)> {
+    let menu = s.surface_menu.filter(|_| s.menu_drawn.get())?;
+    let rows = slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT).len();
+    let (index, deed) = (0..rows)
+        .filter_map(|i| Some((i, asked::deed(s, asked::MENU, i)?)))
+        .find(|(_, deed)| asked::is_asked(s, deed))?;
+    let side = match drawn_side(menu, menu_size(t, rows).1, window) {
+        Side::Below(y) => Side::Above(y - 4.0),
+        Side::Above(y) => Side::Below(y + 4.0),
+    };
+    Some((index, deed, menu.x, side))
 }
 
 #[cfg(test)]
@@ -683,10 +843,16 @@ mod tests {
     #[test]
     fn menu_stays_inside_the_window() {
         let win = (800.0, 600.0);
-        assert_eq!(menu_origin(100.0, 100.0, 3, win), (100.0, 100.0));
-        let (x, y) = menu_origin(790.0, 590.0, 3, win);
-        assert!(x + MENU_W <= 800.0 && y + menu_h(3) <= 600.0, "{x} {y}");
-        let (x, y) = menu_origin(10.0, 10.0, 40, (300.0, 200.0));
+        let size = |rows| {
+            menu_size(
+                &Theme::from_palette(&crate::theme::ThemePalette::dark()),
+                rows,
+            )
+        };
+        assert_eq!(menu_origin(100.0, 100.0, size(3), win), (100.0, 100.0));
+        let (x, y) = menu_origin(790.0, 590.0, size(3), win);
+        assert!(x + MENU_W <= 800.0 && y + size(3).1 <= 600.0, "{x} {y}");
+        let (x, y) = menu_origin(10.0, 10.0, size(40), (300.0, 200.0));
         assert!(x >= 6.0 && y >= 6.0, "{x} {y}");
     }
 }

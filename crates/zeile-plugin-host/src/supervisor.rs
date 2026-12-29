@@ -4,19 +4,19 @@
 //! The supervisor never applies writes itself. Every dispatch returns the
 //! [`QueuedWrite`]s of a run that finished cleanly; the app applies them in order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use morrow::{
-    HostValue, ProfileReport, ReplayError, Transcript, program_sha256, replay_transcript,
+    HostValue, Limits, ProfileReport, ReplayError, Transcript, program_sha256, replay_transcript,
 };
 use zeile_protocol::live::LiveError;
 use zeile_protocol::{
-    Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, HostCodec, NoModules, PluginEvent,
-    PluginView, ResolvedSource, SharedModuleDir, StateEnvelope, UiToast, WorkReply, WorkRequest,
-    decode_view, is_valid_plugin_name, resolve_shared,
+    Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, Extensions, HostCodec, NoModules,
+    PluginEvent, PluginView, ResolvedSource, SharedModuleDir, StateEnvelope, UiToast, WorkReply,
+    WorkRequest, decode_view, is_valid_plugin_name, resolve_shared,
 };
 
 use crate::bridge::{
@@ -34,8 +34,9 @@ use crate::prepare::{
 use crate::profiling::{PluginProfileSummary, profile_recorded_run};
 use crate::regression::{RegressionSummary, regression_check};
 use crate::runner::{
-    ExecutionSession, LoggedRun, PluginLimits, REPLAY_RING_CAPACITY, ReplayEntry,
-    ReplayEntrySummary, ReplayRing, RunOutput, RunTelemetry, TranscriptCapture, run_export_with,
+    ADVICE_SLICE_FUEL, AdviceLimits, ExecutionSession, LoggedRun, PluginLimits,
+    REPLAY_RING_CAPACITY, ReplayEntry, ReplayEntrySummary, ReplayRing, RunControl, RunOutput,
+    RunTelemetry, TranscriptCapture, run_export_with,
 };
 use crate::sealed_state::{SealKey, SealStatus, open_state, seal_state};
 
@@ -87,6 +88,11 @@ impl PluginVersion {
 
     pub const fn generation(self) -> u64 {
         self.generation
+    }
+
+    /// Grows with every plugin that is loaded. A reload keeps it.
+    pub const fn loaded(self) -> u64 {
+        self.instance
     }
 }
 
@@ -140,6 +146,14 @@ pub struct LoadedPlugin {
     pub(crate) suspended: bool,
     /// Live sessions that know the text of the running version.
     pub(crate) read_by: BTreeSet<String>,
+    /// Slow work (background view render, reload, compute) is under way for this plugin.
+    /// Advice skips immediately while this is set so key presses never wait.
+    pub(crate) busy: bool,
+    /// Timestamps of recent advice failures, counted apart from other plugin faults.
+    advice_faults: VecDeque<Instant>,
+    /// Switched on after [`ADVICE_FAULT_LIMIT`] advice faults within
+    /// [`ADVICE_FAULT_WINDOW`]; cleared when the plugin's source changes.
+    advice_disabled: bool,
 }
 
 impl LoadedPlugin {
@@ -181,6 +195,9 @@ impl LoadedPlugin {
             denied_sha256: None,
             suspended: false,
             read_by: BTreeSet::new(),
+            busy: false,
+            advice_faults: VecDeque::new(),
+            advice_disabled: false,
         }
     }
 
@@ -222,6 +239,7 @@ impl LoadedPlugin {
         state: StateEnvelope,
         view: Option<PluginView>,
     ) {
+        let source_changed = next.sha256 != self.sha256;
         self.session = session;
         self.set_compiled(next);
         self.set_state(state);
@@ -235,6 +253,10 @@ impl LoadedPlugin {
         self.pending = None;
         self.denied_sha256 = None;
         self.read_by.clear();
+        if source_changed {
+            self.advice_faults.clear();
+            self.advice_disabled = false;
+        }
         self.basis.edits += 1;
     }
 
@@ -258,10 +280,37 @@ impl LoadedPlugin {
     pub(crate) fn take_compiled(&mut self) -> Option<Compiled> {
         Some(Compiled {
             module: self.module.take()?,
-            sha256: std::mem::take(&mut self.sha256),
+            sha256: self.sha256.clone(),
             capabilities: std::mem::take(&mut self.capabilities),
             shared_modules: std::mem::take(&mut self.shared_modules),
         })
+    }
+
+    /// Count one advice fault at `now`. Returns `true` on the fault that trips the breaker
+    /// and switches advice off for this plugin until its source changes.
+    pub(crate) fn record_advice_fault(&mut self, now: Instant) -> bool {
+        if self.advice_disabled {
+            return false;
+        }
+        self.advice_faults
+            .retain(|at| now.saturating_duration_since(*at) < ADVICE_FAULT_WINDOW);
+        self.advice_faults.push_back(now);
+        if self.advice_faults.len() >= ADVICE_FAULT_LIMIT {
+            self.advice_disabled = true;
+            self.advice_faults.clear();
+            return true;
+        }
+        false
+    }
+
+    /// Whether slow work is marked in flight for this plugin.
+    pub const fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Whether command advice was switched off after repeated faults.
+    pub const fn advice_disabled(&self) -> bool {
+        self.advice_disabled
     }
 
     /// Continue from the running state, or start fresh when nothing approved runs.
@@ -435,7 +484,14 @@ pub enum ReloadCommit {
     Again(Box<PrepareJob>),
 }
 
-/// Result of one dispatch. `writes` and `toasts` are empty whenever `error` is set.
+/// This many advice faults within [`ADVICE_FAULT_WINDOW`] switch off a plugin's advice
+/// until its source changes.
+pub const ADVICE_FAULT_LIMIT: usize = 3;
+/// Sliding window for counting advice faults.
+pub const ADVICE_FAULT_WINDOW: Duration = Duration::from_secs(5);
+
+/// Result of one dispatch. `writes` is empty whenever `error` is set; `toasts` is also
+/// empty on error except for a host notice when an advice fault trips the breaker.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DispatchResult {
     pub writes: Vec<QueuedWrite>,
@@ -447,6 +503,22 @@ pub struct DispatchResult {
     pub view_dirty: bool,
     pub telemetry: Option<RunTelemetry>,
     pub error: Option<String>,
+}
+
+/// Result of [`PluginSupervisor::dispatch_advice`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdviceRun {
+    /// Writes (with `QueuedWrite::CallOriginal` removed), toasts, telemetry, and any error.
+    pub result: DispatchResult,
+    /// For `instead` advice (`allow_original: true`): whether the host should run the
+    /// built-in command. Set when the advice called `editor.call_original()`, when the run
+    /// failed (trap, fuel, wall clock, decode), or when it was skipped (busy, held,
+    /// unapproved, or disabled). Always `false` when `allow_original` is `false`.
+    pub call_original: bool,
+    /// The state before a run that succeeded and changed it, for [`PluginSupervisor::advice_refused`].
+    pub before: Option<StateEnvelope>,
+    /// Wall-clock time spent inside `dispatch_advice`.
+    pub took: Duration,
 }
 
 impl DispatchResult {
@@ -520,6 +592,9 @@ pub struct PluginSupervisor {
     pub(crate) live_changes: u64,
     /// Source hashes the person denied, by live session.
     pub(crate) live_denied: BTreeMap<String, BTreeSet<String>>,
+    /// Key reaches (such as `"keys:g x"`) that currently have no binding in the editor and
+    /// therefore need no prompt when a live module claims them.
+    pub(crate) live_free_keys: BTreeSet<String>,
     /// The latest deterministic profile of each plugin, the baseline for the next one.
     profiles: BTreeMap<String, ProfileReport>,
 }
@@ -541,7 +616,38 @@ pub(crate) fn run_recorded(
     access: WriteAccess,
     record_success: bool,
 ) -> (RunOutput, u64) {
-    let (out, logged) = session.run_logged(
+    run_recorded_controlled(
+        session,
+        replay,
+        policy,
+        limits,
+        plugin,
+        module,
+        export,
+        args,
+        snap,
+        access,
+        record_success,
+        RunControl::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_recorded_controlled(
+    session: &mut ExecutionSession,
+    replay: &mut ReplayRing,
+    policy: &PluginBrokerPolicy,
+    limits: &PluginLimits,
+    plugin: &str,
+    module: &CompiledModule,
+    export: &str,
+    args: &[HostValue],
+    snap: &dyn HostDataProvider,
+    access: WriteAccess,
+    record_success: bool,
+    control: RunControl,
+) -> (RunOutput, u64) {
+    let (out, logged) = session.run_logged_controlled(
         plugin,
         module,
         export,
@@ -551,6 +657,7 @@ pub(crate) fn run_recorded(
         limits,
         access,
         record_success,
+        control,
     );
     (out, replay.log(logged))
 }
@@ -615,6 +722,7 @@ impl PluginSupervisor {
             last_instance: 0,
             live_changes: 0,
             live_denied: BTreeMap::new(),
+            live_free_keys: BTreeSet::new(),
             profiles: BTreeMap::new(),
         }
     }
@@ -985,6 +1093,16 @@ impl PluginSupervisor {
         plugin.status = PluginStatus::Active;
         plugin.last_error = None;
         plugin.basis.edits += 1;
+    }
+
+    /// What the version of `name` declares that waits for approval, or else the running one.
+    pub fn asked_extensions(&self, name: &str) -> Option<&Extensions> {
+        let plugin = self.plugins.get(name)?;
+        let module = match &plugin.pending {
+            Some(pending) => Some(&pending.compiled.module),
+            None => plugin.module.as_ref(),
+        };
+        Some(&module?.extensions)
     }
 
     /// The approval `name` waits for, computed against the current lockfile.
@@ -1445,6 +1563,197 @@ impl PluginSupervisor {
             plugin.last_error = Some(msg.clone());
         }
         msg
+    }
+
+    /// Mark `name` as busy (or idle) while slow work such as a background view render or
+    /// reload runs for it. While busy, [`Self::dispatch_advice`] skips immediately without
+    /// waiting.
+    pub fn set_busy(&mut self, name: &str, busy: bool) {
+        if let Some(plugin) = self.plugins.get_mut(name) {
+            plugin.busy = busy;
+        }
+    }
+
+    /// Whether slow work is currently marked in flight for `name`.
+    pub fn is_busy(&self, name: &str) -> bool {
+        self.plugins.get(name).is_some_and(LoadedPlugin::is_busy)
+    }
+
+    /// Whether command advice from `plugin` is currently enabled: the plugin is runnable
+    /// and has not been switched off by repeated advice faults.
+    pub fn advice_enabled(&self, plugin: &str) -> bool {
+        self.plugins
+            .get(plugin)
+            .is_some_and(|p| p.is_runnable() && !p.advice_disabled)
+    }
+
+    /// Run a command-advice action transactionally with tight fuel and wall-clock limits.
+    ///
+    /// Never waits for background work: reloads and live builds run off-thread on cloned
+    /// jobs and check [`Basis::state_rev`] on commit, so an advice state update simply
+    /// causes an in-flight reload to re-migrate without blocking the key press. If the
+    /// plugin is marked busy (`set_busy`), held, suspended, unapproved, missing, or has
+    /// advice switched off after repeated faults, this skips immediately and returns
+    /// `call_original: limits.allow_original` with no error.
+    ///
+    /// On success, `QueuedWrite::CallOriginal` is removed from `result.writes` and reported
+    /// in `call_original`. On failure (trap, fuel end, wall-clock timeout, or decode error),
+    /// state and all queued writes are left as before, `call_original` is
+    /// `limits.allow_original`, and an advice fault is counted separately from other faults.
+    /// Three advice faults within [`ADVICE_FAULT_WINDOW`] switch off advice for `plugin`
+    /// until its source changes and emit one warning toast in `result.toasts`.
+    pub fn dispatch_advice(
+        &mut self,
+        plugin: &str,
+        action: &Action,
+        snapshot: &dyn HostDataProvider,
+        limits: AdviceLimits,
+    ) -> AdviceRun {
+        let started = Instant::now();
+        let skip = || AdviceRun {
+            result: DispatchResult::default(),
+            call_original: limits.allow_original,
+            before: None,
+            took: started.elapsed(),
+        };
+        let Self {
+            plugins,
+            replay,
+            policy,
+            limits: host_limits,
+            record_all_runs,
+            ..
+        } = self;
+        let Some(loaded) = plugins.get_mut(plugin) else {
+            return skip();
+        };
+        if !loaded.is_runnable() || loaded.busy || loaded.advice_disabled {
+            return skip();
+        }
+        let Some(module) = loaded.module.as_ref() else {
+            return skip();
+        };
+        let slice_fuel = ADVICE_SLICE_FUEL.min(limits.fuel.max(1));
+        let max_slices = usize::try_from(limits.fuel.div_ceil(slice_fuel))
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let run_limits = PluginLimits {
+            slice_fuel,
+            total_limits: Limits {
+                fuel: limits.fuel,
+                memory_bytes: host_limits.total_limits.memory_bytes,
+                call_depth: host_limits.total_limits.call_depth,
+            },
+            max_slices,
+        };
+        let args = [
+            loaded.state.to_host_value(),
+            PluginEvent::Action(action.clone()).to_host_value(),
+        ];
+        let (mut out, id) = run_recorded_controlled(
+            &mut loaded.session,
+            replay,
+            policy,
+            &run_limits,
+            plugin,
+            module,
+            "update",
+            &args,
+            snapshot,
+            WriteAccess::Transactional,
+            *record_all_runs,
+            RunControl {
+                wall_limit: Some(limits.wall),
+                allow_original: limits.allow_original,
+            },
+        );
+        note_run(loaded, "update", &out, id);
+        let decoded = out.result.map_err(|e| e.rendered).and_then(|value| {
+            StateEnvelope::from_host_value(&value).map_err(|e| format!("update: {e}"))
+        });
+        match decoded {
+            Ok(state) => {
+                let mut call_original = false;
+                out.writes.retain(|write| {
+                    if matches!(write, QueuedWrite::CallOriginal) {
+                        call_original = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let before = (loaded.state != state).then(|| loaded.state.clone());
+                loaded.set_state(state);
+                loaded.view_dirty = true;
+                loaded.last_error = None;
+                AdviceRun {
+                    result: DispatchResult {
+                        writes: out.writes,
+                        toasts: out.toasts,
+                        rejected: out.rejected,
+                        view_dirty: true,
+                        telemetry: Some(out.telemetry),
+                        error: None,
+                    },
+                    call_original,
+                    before,
+                    took: started.elapsed(),
+                }
+            }
+            Err(msg) => {
+                loaded.failed_runs += 1;
+                replay.mark_failed(id, &msg);
+                AdviceRun {
+                    result: DispatchResult {
+                        writes: Vec::new(),
+                        toasts: self.advice_failed(plugin, &msg),
+                        rejected: out.rejected,
+                        view_dirty: false,
+                        telemetry: Some(out.telemetry),
+                        error: Some(msg),
+                    },
+                    call_original: limits.allow_original,
+                    before: None,
+                    took: started.elapsed(),
+                }
+            }
+        }
+    }
+
+    /// The app cannot apply what a run of [`Self::dispatch_advice`] wants to write, so it counts
+    /// as failed and `plugin` goes back to the state `before`.
+    pub fn advice_refused(
+        &mut self,
+        plugin: &str,
+        before: Option<StateEnvelope>,
+        why: &str,
+    ) -> Vec<UiToast> {
+        if let Some((loaded, before)) = self.plugins.get_mut(plugin).zip(before) {
+            loaded.set_state(before);
+        }
+        self.advice_failed(plugin, why)
+    }
+
+    /// Count a failed advice run of `plugin`. The third within [`ADVICE_FAULT_WINDOW`]
+    /// switches advice off and answers with the notice about it.
+    fn advice_failed(&mut self, plugin: &str, why: &str) -> Vec<UiToast> {
+        let Some(loaded) = self.plugins.get_mut(plugin) else {
+            return Vec::new();
+        };
+        loaded.last_error = Some(why.to_owned());
+        if !loaded.record_advice_fault(Instant::now()) {
+            return Vec::new();
+        }
+        vec![UiToast {
+            severity: "warning".to_owned(),
+            title: format!("Switched off advice for {plugin}"),
+            detail: format!(
+                "Command advice from `{plugin}` failed {ADVICE_FAULT_LIMIT} times in \
+                 {} seconds. Built-in commands run normally until the plugin changes.",
+                ADVICE_FAULT_WINDOW.as_secs()
+            ),
+            action_cmd: String::new(),
+        }]
     }
 
     /// Run `update(state, event)`. On success the new state is kept and the run's writes
@@ -2167,4 +2476,28 @@ fn group_digits(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advice_fault_window_only_trips_on_three_faults_within_five_seconds() {
+        let mut plugin = LoadedPlugin::new("adv", PluginOrigin::Installed, false, None, 1);
+        let start = Instant::now();
+        // One fault every 2.5 s never puts 3 inside the 5 s window.
+        for n in 0..8 {
+            let at = start + ADVICE_FAULT_WINDOW / 2 * n;
+            assert!(!plugin.record_advice_fault(at), "fault {n}");
+            assert!(!plugin.advice_disabled());
+        }
+        // Faults 6 (15.0s) and 7 (17.5s) are still inside the 5s window at 18.5s, so
+        // one more fault at 18.5s makes three within 3.5s and trips the breaker once.
+        let base = start + ADVICE_FAULT_WINDOW / 2 * 7;
+        assert!(plugin.record_advice_fault(base + Duration::from_secs(1)));
+        assert!(plugin.advice_disabled());
+        // Already disabled: further faults do not re-trigger the notice.
+        assert!(!plugin.record_advice_fault(base + Duration::from_secs(2)));
+    }
 }

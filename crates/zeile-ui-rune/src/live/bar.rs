@@ -197,10 +197,10 @@ fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> E
         fit.status_w += 110.0;
     }
     // With modules to keep, the look has its own button on its change.
-    let modules = live.changes.iter().any(keepable);
+    let keep = live.to_keep();
     let now = Slots {
         undo: !live.changes.is_empty() && !live.paused,
-        keep: (modules || live.changes.iter().any(is_look)) && !live.paused,
+        keep: keep.is_some() && !live.paused,
     };
     let held = s.live.still.hold(cx, width, now);
     let slots = held.map_or(now, |h| h.slots);
@@ -322,17 +322,20 @@ fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> E
             t,
             &fit,
             Button {
-                help: if modules {
-                    "Install what was built, so it stays"
-                } else {
-                    "Write the look to config.mr, so it stays"
+                help: match &keep {
+                    Some(LiveCmd::Keep { module: None }) => "Install what was built, so it stays",
+                    Some(LiveCmd::Keep { module: Some(what) }) if what.is_empty() => {
+                        "Write the look to config.mr, so it stays"
+                    }
+                    _ => "Write the keys to config.mr, so they stay",
                 },
                 on: now.keep,
                 ..Button::new("keep", "check", "Keep")
             },
             move |s, _| {
-                let module = (!modules).then(String::new);
-                send(s, LiveCmd::Keep { module });
+                if let Some(keep) = &keep {
+                    send(s, keep.clone());
+                }
             },
         ));
     }
@@ -341,7 +344,12 @@ fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> E
 
 /// A module that could be installed.
 fn keepable(c: &LiveChangeView) -> bool {
-    !c.module.is_empty() && c.state == LiveChangeState::Applied
+    c.of_module().is_some() && c.state == LiveChangeState::Applied
+}
+
+/// A change of keys, which is kept in the config too.
+fn is_bound(c: &LiveChangeView) -> bool {
+    c.is_keys() && c.state == LiveChangeState::Applied
 }
 
 /// A change to the look, which is kept in the config.
@@ -601,10 +609,10 @@ fn title(c: &LiveChangeView) -> String {
     if !note.is_empty() {
         return note;
     }
-    if c.module.is_empty() {
-        "Style change".to_owned()
-    } else {
-        mark::module_name(&c.module)
+    match c.of_module() {
+        Some(module) => mark::module_name(module),
+        None if c.is_keys() => "Changed keys".to_owned(),
+        None => "Style change".to_owned(),
     }
 }
 
@@ -735,6 +743,9 @@ fn button(t: &Theme, fit: &Fit, b: Button, press: impl Fn(&mut UiState, &mut Tx)
 fn end_button(s: &UiState, t: &Theme, live: &LiveUi, fit: &Fit) -> El {
     let n = live.changes.len();
     let sure = s.live.end_until.is_some() && n > 0;
+    // The question whether to lose them is Zeile's own, so no style can hide it.
+    let plain = s.plain_theme();
+    let t = if sure { &*plain } else { t };
     let label = match (sure, n) {
         (false, _) => "End".to_owned(),
         (true, 1) => "Discard 1 change?".to_owned(),
@@ -786,7 +797,14 @@ fn end_button(s: &UiState, t: &Theme, live: &LiveUi, fit: &Fit) -> El {
                 .nowrap(),
         );
     }
-    motion::quick(e)
+    let e = motion::quick(e);
+    if s.host.style().layers.is_empty() {
+        return e;
+    }
+    // Always there, so the button keeps the keyboard when it starts to ask.
+    let ground = el().shrink_by(0.0).radius(12.0);
+    let ground = if sure { ground.fill(t.bg) } else { ground };
+    ground.child(e)
 }
 
 /// The changes, newest first, with the open one spelled out.
@@ -877,7 +895,7 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
             .wrap()
     };
     let mut meta = vec![module_label(c)];
-    if !c.module.is_empty() {
+    if c.of_module().is_some() {
         meta.push(format!("version {}", c.generation));
     }
     let by = if c.yours {
@@ -891,7 +909,12 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
     let state = match &c.state {
         LiveChangeState::Applied => None,
         LiveChangeState::Waiting => Some(quiet(
-            "Waits for your approval of what it may do.".to_owned(),
+            if c.is_keys() {
+                "Waits for you, because some of these keys do something already."
+            } else {
+                "Waits for your approval of what it may do."
+            }
+            .to_owned(),
             t.warning,
         )),
         LiveChangeState::RolledBack(why) => Some(quiet(
@@ -930,7 +953,7 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
         }
     };
     let mut actions = row().w_full().gap(6.0).pt(3.0).child(undo);
-    if !c.module.is_empty() && !matches!(c.state, LiveChangeState::RolledBack(_)) {
+    if c.of_module().is_some() && !matches!(c.state, LiveChangeState::RolledBack(_)) {
         let module = c.module.clone();
         actions = actions.child(small(
             t,
@@ -949,10 +972,12 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
             },
         ));
     }
-    if keepable(c) || is_look(c) {
+    if keepable(c) || is_look(c) || is_bound(c) {
         let module = c.module.clone();
         let (keep, what) = if is_look(c) {
             ("Keep the look", String::new())
+        } else if is_bound(c) {
+            ("Keep the keys", String::new())
         } else {
             ("Keep", format!(" {}", mark::module_name(&c.module)))
         };
@@ -991,10 +1016,10 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
 }
 
 fn module_label(c: &LiveChangeView) -> String {
-    if c.module.is_empty() {
-        "appearance".to_owned()
-    } else {
-        mark::module_name(&c.module)
+    match c.of_module() {
+        Some(module) => mark::module_name(module),
+        None if c.is_keys() => "keys".to_owned(),
+        None => "appearance".to_owned(),
     }
 }
 

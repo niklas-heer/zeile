@@ -145,6 +145,31 @@ fn keys_wait_for_a_slow_clipboard() {
 }
 
 #[test]
+fn an_answer_that_comes_after_the_next_paste_began_is_only_text() {
+    let mut rt = runtime(KeymapPreset::Helix, "ab\n");
+    typed(&mut rt, "p");
+    // The first one takes so long that the keys stop waiting for it. Asking the host directly
+    // is the same without the two seconds.
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    host.handle_key(zeile_core::KeyInput::char('p'));
+    frames(&mut rt);
+    typed(&mut rt, "u");
+    let reads = rt.take_clipboard_read_requests();
+    assert_eq!(reads.len(), 2);
+    let answer = |rt: &mut Runtime<UiState>, id, with: &str| {
+        assert!(rt.complete_clipboard_read(id, rune::ClipboardContent::new(with)));
+        frames(rt);
+    };
+    answer(&mut rt, reads[0].id, "1");
+    assert_eq!(text(&rt), "a1b\n", "`u` waits for the second one");
+    answer(&mut rt, reads[1].id, "2");
+    assert_eq!(text(&rt), "a1b\n", "and takes that back");
+    let host = rt.state.host_as::<SimpleHost>().unwrap();
+    let answers: Vec<_> = host.pasted().iter().map(|r| (r.id, r.overtaken)).collect();
+    assert_eq!(answers, [(1, true), (2, false)]);
+}
+
+#[test]
 fn the_command_line_takes_a_paste() {
     let (mut rt, clipboard) = with_clipboard(KeymapPreset::Helix, "ab\n");
     clipboard.set_text("write\nnotes.md\n");

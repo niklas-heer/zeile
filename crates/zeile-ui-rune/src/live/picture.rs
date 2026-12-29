@@ -5,6 +5,7 @@
 //! cannot be in it.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::tok::TextStyle;
@@ -12,11 +13,11 @@ use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Runtime, ScrollSpec, col, el,
 use serde::{Deserialize, Serialize};
 use zeile_core::Workspace;
 use zeile_protocol::live::{LivePicture, LivePlace};
-use zeile_protocol::{EditorLayout, PanelLayout, SidebarSide, UiDocument};
+use zeile_protocol::{EditorLayout, PanelLayout, SidebarSide, StyleSheet, UiDocument};
 
 use super::{LiveChangeView, LiveUi};
-use crate::host::{SidebarPanel, SurfaceItem, ViewPrefs};
-use crate::metrics::{FOLD_W, STATUS_H, strip_h};
+use crate::host::{SidebarPanel, StyleLayer, StyleOwner, SurfaceItem, ViewPrefs};
+use crate::metrics::{Bars, FOLD_W};
 use crate::simple::SimpleHost;
 use crate::state::UiState;
 use crate::theme::{Theme, ThemePalette};
@@ -51,6 +52,10 @@ const MAX_LINES: usize = 4;
 pub struct PictureLook {
     pub palette: ThemePalette,
     pub prefs: ViewPrefs,
+    /// The style sheets that count in the window, weakest first.
+    pub styles: Vec<StyleSheet>,
+    /// The size of the window, which limits the sizes a style may set.
+    pub window: Option<[f32; 2]>,
 }
 
 /// A drawn module.
@@ -284,6 +289,11 @@ impl Scene {
         let mut host = SimpleHost::new(Workspace::new());
         host.set_theme(look.palette, "");
         host.set_view_prefs(look.prefs.clone());
+        let layers = look.styles.iter().map(|sheet| StyleLayer {
+            owner: StyleOwner::Config,
+            sheet: Arc::new(sheet.clone()),
+        });
+        host.set_style(layers.collect());
         host.set_surface_items(self.items.clone());
         // The line above the panel says who made it.
         host.set_live(Some(LiveUi {
@@ -312,6 +322,9 @@ impl Scene {
             host.set_sidebar(panel.collect());
         }
         let mut state = UiState::new(Box::new(host));
+        if let Some([w, h]) = look.window {
+            state.window.set((w, h));
+        }
         state.live.picture = self.replaced;
         state.live.picture_width = self.size[0];
         dock::sync_docks(&mut state);
@@ -458,14 +471,14 @@ fn strip(s: &UiState, t: &Theme) -> Option<El> {
                 "Status line",
                 11.0,
                 18.0,
-                STATUS_H,
+                Bars::of(t, false).status,
             ))
             .children(bar(
                 SurfaceItem::TOOLBAR,
                 "Toolbar",
                 12.0,
                 26.0,
-                strip_h(false),
+                Bars::of(t, false).strip,
             ))
             .children(bar(SurfaceItem::TAB, "Tabs", 11.0, 20.0, 30.0))
             .children(bar(SurfaceItem::BREADCRUMB, "Breadcrumb", 11.0, 18.0, 24.0))

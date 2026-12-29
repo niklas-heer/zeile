@@ -1077,7 +1077,7 @@ fn limits_names_and_places_are_checked() {
     );
 
     let prepared = prepare(job(&sup, A, "c", &plain("x"), None).unwrap()).unwrap();
-    let nowhere = Some(LivePlace::Replace("prompt".into()));
+    let nowhere = Some(LivePlace::Replace("permission".into()));
     let error = sup
         .commit_live(prepared, nowhere, String::new())
         .unwrap_err();

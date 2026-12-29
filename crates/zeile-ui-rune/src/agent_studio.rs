@@ -11,6 +11,7 @@
 use rune::tok::TextStyle;
 use rune::{Color, El, ScrollSpec, Transition, col, el, row, text};
 use zeile_core::{KeyInput, LogicalKey};
+use zeile_protocol::{Part, PartState};
 
 use crate::host::UiCommand;
 use crate::icons;
@@ -18,6 +19,7 @@ use crate::metrics::STRIP_H;
 use crate::motion;
 use crate::option_key;
 use crate::state::UiState;
+use crate::style::{Look, Wear};
 use crate::theme::Theme;
 
 /// Width of the projects and threads rail.
@@ -932,8 +934,13 @@ fn pending(v: &AgentStudioView) -> bool {
 mod input;
 mod live;
 mod markdown;
+mod question;
 pub(crate) use input::pasted;
 pub use live::AgentLive;
+pub(crate) use question::{
+    approve, poll as poll_question, sheet as question_sheet, wake as wake_question,
+    watch as watch_question,
+};
 
 #[derive(Default)]
 pub(crate) struct StudioUi {
@@ -951,6 +958,7 @@ pub(crate) struct StudioUi {
     replies: std::cell::RefCell<Replies>,
     /// The height the live bar takes above the composer.
     pub(crate) bar_room: std::cell::Cell<f32>,
+    question: std::cell::RefCell<question::Question>,
 }
 
 /// The parsed messages of the thread on screen, by turn.
@@ -977,7 +985,7 @@ impl Replies {
         }
         let groups = self.turns.entry(i).or_default().groups(source);
         let key = format!("agent-turn-{i}-text");
-        let (t, id) = (*t, key.clone());
+        let (t, id) = (t.clone(), key.clone());
         let rows: std::rc::Rc<[(usize, f32)]> = groups.into();
         let (names, heights) = (rows.clone(), rows.clone());
         col()
@@ -1010,7 +1018,14 @@ fn offer_copy(s: &mut UiState, source: &str) {
     }
 }
 
-pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView, ui: &StudioUi, size: (f32, f32)) -> El {
+/// `plain` is the theme without any rule, for questions of permission.
+pub(crate) fn agent_studio(
+    t: &Theme,
+    plain: &Theme,
+    v: &AgentStudioView,
+    ui: &StudioUi,
+    size: (f32, f32),
+) -> El {
     let rail_visible = ui
         .show_rail
         .unwrap_or(size.0 >= if ui.stats { 1020. } else { 800. })
@@ -1021,7 +1036,7 @@ pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView, ui: &StudioUi, size: 
     } else if let Some(c) = &v.compare {
         compare_canvas(t, c)
     } else {
-        conversation(t, v, ui, size.1)
+        conversation(t, plain, v, ui, size.1)
     };
     col()
         .key("agent-studio")
@@ -1051,6 +1066,7 @@ pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView, ui: &StudioUi, size: 
 fn studio_input(t: &Theme, v: &AgentStudioView) -> El {
     use AgentStudioCmd::*;
     let mut bar = col().w_full().shrink_by(0.0).fill(t.chrome);
+    let input = t.look(Part::Input, Some(PartState::Focused));
     if let Some(field) = &v.field {
         let (hint, submit) = match field {
             AgentField::Attachment => ("Full path to an image, document or media file", "Attach"),
@@ -1080,16 +1096,17 @@ fn studio_input(t: &Theme, v: &AgentStudioView) -> El {
                         .role("textbox")
                         .min_w(0.0)
                         .grow(1.0)
-                        .h(30.0)
+                        .tall(30.0, &input)
                         .px(10.0)
                         .center_y()
                         .radius(6.0)
                         .border(1.0, t.accent)
                         .fill(t.bg)
+                        .wear(&input)
                         .child(if v.input.is_empty() {
                             small(hint, t.muted).truncate()
                         } else {
-                            mono(format!("{}▏", v.input), t.text).truncate()
+                            mono(format!("{}▏", v.input), t.text).truncate().ink(&input)
                         }),
                 )
                 .child(button_pill(
@@ -1147,9 +1164,22 @@ fn mono(label: impl Into<String>, color: Color) -> El {
 
 /// A quiet bordered pill with an optional icon.
 fn pill(t: &Theme, key: String, icon: Option<&str>, label: String, tone: Color) -> El {
+    let look = t.look(Part::Badge, None);
+    pill_in(t, key, icon, label, tone, &look).wear(&look)
+}
+
+/// The box and the words of a pill, before it wears `look`.
+fn pill_in(
+    t: &Theme,
+    key: String,
+    icon: Option<&str>,
+    label: String,
+    tone: Color,
+    look: &Look,
+) -> El {
     let mut r = row()
         .key(key)
-        .h(22.0)
+        .tall(22.0, look)
         .px(8.0)
         .gap(5.0)
         .radius(6.0)
@@ -1158,12 +1188,13 @@ fn pill(t: &Theme, key: String, icon: Option<&str>, label: String, tone: Color) 
         .fill(t.raised)
         .border(1.0, t.hairline);
     if let Some(i) = icon {
-        r = r.child(icons::glyph(i, 12.0, tone));
+        r = r.child(icons::glyph(i, 12.0, tone).ink(look));
     }
     r.child(
         text(label)
-            .font(TextStyle::new(11.0, 600.0))
+            .font(look.font(TextStyle::new(11.0, 600.0)))
             .color(tone)
+            .ink(look)
             .max_w(220.0)
             .truncate(),
     )
@@ -1179,18 +1210,21 @@ fn button_pill(
     on: bool,
     cmd: AgentStudioCmd,
 ) -> El {
+    let look = t.look_on(Part::Button, on);
     motion::quick(
-        pill(
+        pill_in(
             t,
             key.to_owned(),
             icon,
             label,
             if on { t.accent } else { t.muted },
+            &look,
         )
         .fill(if on { t.accent_soft } else { t.raised })
         .border(1.0, if on { t.accent } else { t.hairline })
         .hover_border(t.hairline_strong)
         .press_scale(0.97)
+        .wear(&look)
         .label(help.to_owned())
         .help(help.to_owned())
         .on_press(move |s: &mut UiState| s.host.command(UiCommand::Agent(cmd.clone()))),
@@ -1206,21 +1240,24 @@ fn compliance_badge(t: &Theme, key: &str, lane: &str) -> El {
         "Local" => t.keyword,
         _ => t.muted,
     };
+    let look = t.look(Part::Badge, None);
     row()
         .key(key.to_owned())
-        .h(20.0)
+        .tall(20.0, &look)
         .px(7.0)
         .gap(4.0)
         .radius(5.0)
         .center_y()
         .shrink_by(0.0)
         .border(1.0, tone.alpha(0.55))
+        .wear(&look)
         .help("Runs through the provider's own terms-of-service-safe channel")
-        .child(icons::glyph("check", 11.0, tone))
+        .child(icons::glyph("check", 11.0, tone).ink(&look))
         .child(
             text(lane.to_owned())
-                .font(TextStyle::new(10.5, 650.0))
+                .font(look.font(TextStyle::new(10.5, 650.0)))
                 .color(tone)
+                .ink(&look)
                 .nowrap(),
         )
 }
@@ -1308,6 +1345,7 @@ fn top_strip(t: &Theme, v: &AgentStudioView, rail_visible: bool) -> El {
         .fill(t.raised)
         .child(tab(t, "agent-tab-threads", "Threads", !v.show_providers))
         .child(tab(t, "agent-tab-providers", "Providers", v.show_providers));
+    let close = t.look(Part::Button, None).square();
     let right = row()
         .key("agent-actions")
         .grow(1.0)
@@ -1323,18 +1361,21 @@ fn top_strip(t: &Theme, v: &AgentStudioView, rail_visible: bool) -> El {
                 .radius(6.0)
                 .center()
                 .hover_fill(t.raised)
+                .wear(&close)
                 .label("Close Agent Studio")
                 .help("Back to code")
                 .help_keys(vec!["esc".to_owned()])
                 .on_press(|s: &mut UiState| {
                     s.host.command(UiCommand::Agent(AgentStudioCmd::Close));
                 })
-                .child(icons::glyph("x", 14.0, t.muted)),
+                .child(icons::glyph("x", 14.0, t.muted).ink(&close)),
         ));
     row()
         .key("agent-top")
         .w_full()
-        .h(STRIP_H)
+        // Large buttons make the strip taller.
+        .min_h(STRIP_H)
+        .py(3.0)
         .shrink_by(0.0)
         .px(14.0)
         .gap(12.0)
@@ -1347,14 +1388,16 @@ fn top_strip(t: &Theme, v: &AgentStudioView, rail_visible: bool) -> El {
 }
 
 fn tab(t: &Theme, key: &'static str, label: &'static str, on: bool) -> El {
+    let look = t.look_on(Part::Button, on);
     motion::quick(
         el().key(key)
-            .h(22.0)
+            .tall(22.0, &look)
             .px(10.0)
             .radius(6.0)
             .center()
             .fill(if on { t.float } else { Color::TRANSPARENT })
             .hover_fill(t.float)
+            .wear(&look)
             .label(label)
             .on_press(move |s: &mut UiState| {
                 let showing = s.host.agent_studio().is_some_and(|v| v.show_providers);
@@ -1365,17 +1408,19 @@ fn tab(t: &Theme, key: &'static str, label: &'static str, on: bool) -> El {
             })
             .child(
                 text(label)
-                    .font(TextStyle::new(11.5, if on { 650.0 } else { 500.0 }))
-                    .color(if on { t.text } else { t.muted }),
+                    .font(look.font(TextStyle::new(11.5, if on { 650.0 } else { 500.0 })))
+                    .color(if on { t.text } else { t.muted })
+                    .ink(&look),
             ),
     )
 }
 
 fn follow_toggle(t: &Theme, on: bool) -> El {
+    let look = t.look_on(Part::Button, on);
     motion::quick(
         row()
             .key("agent-follow")
-            .h(24.0)
+            .tall(24.0, &look)
             .px(9.0)
             .gap(6.0)
             .radius(6.0)
@@ -1384,6 +1429,7 @@ fn follow_toggle(t: &Theme, on: bool) -> El {
             .fill(if on { t.agent.alpha(0.16) } else { t.raised })
             .border(1.0, if on { t.agent } else { t.hairline })
             .hover_border(t.hairline_strong)
+            .wear(&look)
             .label("Follow Agent")
             .help(if on {
                 "The editor follows the agent's edits"
@@ -1399,7 +1445,11 @@ fn follow_toggle(t: &Theme, on: bool) -> El {
                     .radius(3.0)
                     .fill(if on { t.agent } else { t.dim }),
             )
-            .child(small("Follow Agent", if on { t.text } else { t.muted })),
+            .child(
+                small("Follow Agent", if on { t.text } else { t.muted })
+                    .font(look.font(TextStyle::new(11.0, 500.0)))
+                    .ink(&look),
+            ),
     )
 }
 
@@ -1407,11 +1457,12 @@ fn follow_toggle(t: &Theme, on: bool) -> El {
 
 fn rail(t: &Theme, v: &AgentStudioView) -> El {
     let mut list = col().w_full().min_w(0.0).gap(2.0).px(8.0).py(8.0);
+    let press = t.look(Part::Button, None);
     let new_thread = motion::quick(
         row()
             .key("agent-new-thread")
             .w_full()
-            .h(30.0)
+            .tall(30.0, &press)
             .px(10.0)
             .gap(8.0)
             .radius(7.0)
@@ -1420,20 +1471,22 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
             .border(1.0, t.hairline)
             .hover_border(t.hairline_strong)
             .press_scale(0.98)
+            .wear(&press)
             .label("New Thread")
             .help("New thread in this project")
             .help_keys(option_key::alt_keys("n"))
             .on_press(|s: &mut UiState| {
                 s.host.command(UiCommand::Agent(AgentStudioCmd::NewThread));
             })
-            .child(icons::glyph("plus", 13.0, t.caret))
+            .child(icons::glyph("plus", 13.0, t.caret).ink(&press))
             .child(
                 text("New Thread")
-                    .font(TextStyle::new(12.0, 600.0))
-                    .color(t.text),
+                    .font(press.font(TextStyle::new(12.0, 600.0)))
+                    .color(t.text)
+                    .ink(&press),
             )
             .child(el().grow(1.))
-            .child(small(option_key::alt("N").replace('+', " "), t.dim)),
+            .child(small(option_key::alt("N").replace('+', " "), t.dim).ink(&press)),
     );
     if v.projects.is_empty() {
         list = list.child(
@@ -1474,6 +1527,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
         .child(
             row()
                 .gap(5.0)
+                .wrap_for(&press)
                 .child(button_pill(
                     t,
                     "agent-group-projects",
@@ -1505,6 +1559,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
         .child(
             row()
                 .gap(5.0)
+                .wrap_for(&press)
                 .child(button_pill(
                     t,
                     "agent-active",
@@ -1542,15 +1597,19 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
                 )),
         );
     if v.compare.is_none() && !v.query.is_empty() {
-        let mut search = row().gap(4.0).center_y().child(button_pill(
-            t,
-            "agent-search-query",
-            Some("search"),
-            v.query.chars().take(17).collect(),
-            &format!("Search all projects and threads ({})", option_key::alt("/")),
-            v.field == Some(AgentField::Search),
-            BeginField(AgentField::Search),
-        ));
+        let mut search = row()
+            .gap(4.0)
+            .center_y()
+            .wrap_for(&press)
+            .child(button_pill(
+                t,
+                "agent-search-query",
+                Some("search"),
+                v.query.chars().take(17).collect(),
+                &format!("Search all projects and threads ({})", option_key::alt("/")),
+                v.field == Some(AgentField::Search),
+                BeginField(AgentField::Search),
+            ));
         search = search.child(button_pill(
             t,
             "agent-search-clear",
@@ -1664,6 +1723,8 @@ fn thread_row(
         Some(_) => Some(AgentStudioCmd::CompareWith(id)),
         None => Some(AgentStudioCmd::SelectThread(id)),
     };
+    let look = t.row_look(r.selected);
+    let t = &*t.inside(look.now());
     let mut meta = row().gap(5.0).center_y().min_w(0.0);
     if !base && (r.state == AgentThreadState::Approval || unread) {
         let (label, tone) = if r.state == AgentThreadState::Approval {
@@ -1741,7 +1802,7 @@ fn thread_row(
         );
     }
     if !unread && r.state != AgentThreadState::Approval && !r.when.is_empty() {
-        meta = meta.child(small(r.when.clone(), t.dim));
+        meta = meta.child(small(r.when.clone(), t.dim).ink(&look));
     }
     motion::quick(
         row()
@@ -1759,6 +1820,7 @@ fn thread_row(
                 Color::TRANSPARENT
             })
             .hover_fill(if r.selected { t.accent_soft } else { t.raised })
+            .wear(&look)
             .label(format!("Thread {} ({})", r.title, r.state.label()))
             .on_press(move |s: &mut UiState| {
                 if let Some(cmd) = &cmd {
@@ -1776,8 +1838,14 @@ fn thread_row(
                     .gap(4.0)
                     .child(
                         text(r.title.clone())
-                            .font(TextStyle::new(12.0, if r.selected { 650.0 } else { 500.0 }))
+                            .font(
+                                look.font(TextStyle::new(
+                                    12.0,
+                                    if r.selected { 650.0 } else { 500.0 },
+                                )),
+                            )
                             .color(if r.selected { t.text } else { t.muted })
+                            .ink(&look)
                             .min_w(0.0)
                             .truncate(),
                     )
@@ -1788,7 +1856,7 @@ fn thread_row(
 
 // ----- conversation ----------------------------------------------------------------------
 
-fn conversation(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
+fn conversation(t: &Theme, plain: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
     let mut main = col()
         .key("agent-main")
         .grow(1.0)
@@ -1833,10 +1901,10 @@ fn conversation(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> E
                 );
             }
             if let Some(a) = &th.pending_approval {
-                main = main.child(approval_card(t, a));
+                main = main.child(question::card(plain, a, ui));
             }
         }
-        None => main = main.child(empty_state(t, v)),
+        None => main = main.child(empty_state(t, v, height)),
     }
     if !v.settled {
         if v.thread.is_none() {
@@ -1992,7 +2060,7 @@ fn thread_header(t: &Theme, th: &AgentThreadDetail, settled: bool) -> El {
         )
 }
 
-fn empty_state(t: &Theme, v: &AgentStudioView) -> El {
+fn empty_state(t: &Theme, v: &AgentStudioView, height: f32) -> El {
     use AgentStudioCmd::*;
     let (heading, copy, button, action) = if v.settled {
         (
@@ -2016,15 +2084,16 @@ fn empty_state(t: &Theme, v: &AgentStudioView) -> El {
             BeginField(AgentField::Search),
         )
     };
-    col()
-        .key("agent-empty")
+    // In a low window the heading and the button stay, and what still has no room scrolls.
+    let low = height < 520.0;
+    let says = col()
         .w_full()
         .grow(1.0)
-        .min_h(0.0)
-        .gap(10.0)
+        .shrink_by(0.0)
+        .gap(if low { 6.0 } else { 10.0 })
         .center()
         .px(16.0)
-        .child(icons::glyph("bot", 28.0, t.dim))
+        .children((!low).then(|| icons::glyph("bot", 28.0, t.dim)))
         .child(
             text(heading)
                 .font(TextStyle::new(16.0, 650.0))
@@ -2045,7 +2114,14 @@ fn empty_state(t: &Theme, v: &AgentStudioView) -> El {
             button,
             true,
             action,
-        ))
+        ));
+    col()
+        .key("agent-empty")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(says)
 }
 
 fn shown_turn<'a>(
@@ -2074,7 +2150,7 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, bar_room: f32) -> El {
         .pt(18.0)
         .pb(18.0 + bar_room);
     // Only the turns near the viewport are built, so a long history costs a frame nothing.
-    let t = *t;
+    let row_theme = t.clone();
     let shown = th.id.clone();
     let estimated = th.id.clone();
     stream = stream.child(
@@ -2091,7 +2167,8 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, bar_room: f32) -> El {
                 move |s: &UiState, i| match shown_turn(s, &shown, i) {
                     Some((th, turn)) => {
                         let waiting = th.pending_approval.is_some();
-                        turn_card(&t, i, turn, &th.id, &s.studio_ui, waiting).arrives_whole()
+                        turn_card(&row_theme, i, turn, &th.id, &s.studio_ui, waiting)
+                            .arrives_whole()
                     }
                     None => el(),
                 },
@@ -2114,7 +2191,7 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, bar_room: f32) -> El {
             .gaps(6.0, 6.0)
             .child(small("Changed", t.dim));
         for (k, f) in th.files.iter().enumerate() {
-            files = files.child(file_pill(&t, k, f));
+            files = files.child(file_pill(t, k, f));
         }
         stream = stream.child(files);
     }
@@ -2441,10 +2518,11 @@ pub(crate) fn duration(ms: u64) -> String {
 
 fn file_pill(t: &Theme, k: usize, f: &AgentFilePill) -> El {
     let path = f.path.clone();
+    let look = t.look(Part::Button, None);
     motion::quick(
         row()
             .key(format!("agent-file-{k}"))
-            .h(22.0)
+            .tall(22.0, &look)
             .px(8.0)
             .gap(5.0)
             .radius(6.0)
@@ -2453,17 +2531,19 @@ fn file_pill(t: &Theme, k: usize, f: &AgentFilePill) -> El {
             .border(1.0, t.hairline)
             .hover_border(t.accent)
             .press_scale(0.97)
+            .wear(&look)
             .label(format!("Open {}", f.path))
             .help("Open in the editor")
             .on_press(move |s: &mut UiState| {
                 s.host
                     .command(UiCommand::Agent(AgentStudioCmd::OpenFile(path.clone())));
             })
-            .child(icons::glyph(icons::file_icon(&f.path), 11.0, t.accent))
+            .child(icons::glyph(icons::file_icon(&f.path), 11.0, t.accent).ink(&look))
             .child(
                 text(f.path.clone())
-                    .font(TextStyle::new(11.0, 550.0).mono())
+                    .font(look.font(TextStyle::new(11.0, 550.0).mono()))
                     .color(t.text)
+                    .ink(&look)
                     .max_w(260.0)
                     .truncate_head(),
             )
@@ -2472,90 +2552,15 @@ fn file_pill(t: &Theme, k: usize, f: &AgentFilePill) -> El {
     )
 }
 
-fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
-    let button = |key: &'static str, label: &'static str, primary: bool, cmd: AgentStudioCmd| {
-        motion::quick(
-            el().key(key)
-                .h(26.0)
-                .px(12.0)
-                .radius(6.0)
-                .center()
-                .fill(if primary { t.caret } else { t.raised })
-                .border(1.0, if primary { t.caret } else { t.hairline_strong })
-                .press_scale(0.97)
-                .label(label)
-                .on_press(move |s: &mut UiState| s.host.command(UiCommand::Agent(cmd.clone())))
-                .child(
-                    text(label)
-                        .font(TextStyle::new(12.0, 650.0))
-                        .color(if primary { t.on_caret } else { t.text }),
-                ),
-        )
-    };
-    row()
-        .key("agent-approval")
-        .w_full()
-        .justify_center()
-        .shrink_by(0.0)
-        .px(24.0)
-        .py(8.0)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(14.0)
-                .py(10.0)
-                .gap(12.0)
-                .radius(9.0)
-                .center_y()
-                .max_w(860.)
-                .fill(t.warning.alpha(0.08))
-                .border(1.0, t.warning)
-                .child(icons::glyph("alert", 15.0, t.warning))
-                .child(
-                    col()
-                        .key(format!("agent-approval-text-{}", a.id))
-                        .grow(1.0)
-                        .w(0.)
-                        .min_w(0.0)
-                        .max_h(94.)
-                        .scroll(ScrollSpec::default())
-                        .gap(3.0)
-                        .child(
-                            text(a.summary.clone())
-                                .key("agent-approval-summary")
-                                .font(TextStyle::new(12.5, 650.0))
-                                .color(t.text)
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(
-                            text(a.command_or_path.clone())
-                                .key("agent-approval-command")
-                                .font(TextStyle::new(11.5, 550.0).mono())
-                                .color(t.muted)
-                                .min_w(0.0)
-                                .w_full()
-                                .wrap()
-                                .help(a.command_or_path.clone()),
-                        ),
-                )
-                .child(button("agent-deny", "Deny", false, AgentStudioCmd::Deny))
-                .child(button(
-                    "agent-approve",
-                    "Approve",
-                    true,
-                    AgentStudioCmd::Approve,
-                )),
-        )
-}
-
+/// What the agent asks to do. It is a question of permission, so `t` is the theme without any
+/// rule ([`UiState::plain_theme`]) and nothing can hide or disguise it.
 fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
     let c = &v.composer;
     let working = v.working();
     let provider = v.provider(&c.provider_id);
     let provider_label = provider.map_or_else(|| c.provider_id.clone(), |p| p.name.clone());
     let input = input::field(t, v, ui);
+    let press = t.look(Part::Button, None);
     let mut send = row().gap(6.).center_y();
     if working {
         if !pending(v)
@@ -2588,7 +2593,7 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
         send = send.child(motion::quick(
             row()
                 .key("agent-stop")
-                .h(28.0)
+                .tall(28.0, &press)
                 .px(12.0)
                 .gap(6.0)
                 .radius(7.0)
@@ -2596,13 +2601,18 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                 .fill(t.raised)
                 .border(1.0, t.error)
                 .press_scale(0.97)
+                .wear(&press)
                 .label("Stop")
                 .help_keys(option_key::alt_keys("s"))
                 .on_press(|s: &mut UiState| {
                     s.host.command(UiCommand::Agent(AgentStudioCmd::StopThread));
                 })
-                .child(icons::glyph("pause", 12.0, t.error))
-                .child(small("Stop", t.error)),
+                .child(icons::glyph("pause", 12.0, t.error).ink(&press))
+                .child(
+                    small("Stop", t.error)
+                        .font(press.font(TextStyle::new(11.0, 500.0)))
+                        .ink(&press),
+                ),
         ));
     }
     if !working || v.queued.is_none() {
@@ -2611,7 +2621,7 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
         send = send.child(motion::quick(
             row()
                 .key(if working { "agent-queue" } else { "agent-send" })
-                .h(28.0)
+                .tall(28.0, &press)
                 .px(12.0)
                 .gap(6.0)
                 .radius(7.0)
@@ -2619,6 +2629,7 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                 .fill(if ready { t.caret } else { t.raised })
                 .border(1.0, if ready { t.caret } else { t.hairline })
                 .press_scale(0.97)
+                .wear(&press)
                 .label(action)
                 .help(if working {
                     "Send after this turn succeeds"
@@ -2629,15 +2640,19 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                 .on_press(|s: &mut UiState| {
                     s.host.command(UiCommand::Agent(AgentStudioCmd::SendPrompt));
                 })
-                .child(icons::glyph(
-                    "arrow-up-right",
-                    12.0,
-                    if ready { t.on_caret } else { t.dim },
-                ))
+                .child(
+                    icons::glyph(
+                        "arrow-up-right",
+                        12.0,
+                        if ready { t.on_caret } else { t.dim },
+                    )
+                    .ink(&press),
+                )
                 .child(
                     text(action)
-                        .font(TextStyle::new(12.0, 650.0))
-                        .color(if ready { t.on_caret } else { t.dim }),
+                        .font(press.font(TextStyle::new(12.0, 650.0)))
+                        .color(if ready { t.on_caret } else { t.dim })
+                        .ink(&press),
                 ),
         ));
     }
@@ -2737,7 +2752,11 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
         .radius(10.0)
         .fill(t.raised)
         .border(1.0, t.hairline_strong)
-        .focus_within_ring(1.5, 1., t.caret);
+        .focus_within_ring(1.5, 1., t.caret)
+        .wear(&t.look(
+            Part::Input,
+            ui.edit.borrow().1.focused.then_some(PartState::Focused),
+        ));
     if !v.model_menu
         && let Some((summary, paused)) = &v.queued
     {
@@ -2816,11 +2835,13 @@ fn menu_item(
     enabled: bool,
     cmd: AgentStudioCmd,
 ) -> El {
+    let look = t.row_look(on);
+    let t = &*t.inside(look.now());
     let mut r = row()
         .key(key)
         .w_full()
         .min_w(0.0)
-        .h(28.0)
+        .tall(28.0, &look)
         .px(10.0)
         .gap(8.0)
         .radius(6.0)
@@ -2837,8 +2858,9 @@ fn menu_item(
         ))
         .child(
             text(label)
-                .font(TextStyle::new(12.0, 600.0))
+                .font(look.font(TextStyle::new(12.0, 600.0)))
                 .color(if enabled { t.text } else { t.dim })
+                .ink(&look)
                 .min_w(0.)
                 .truncate(),
         )
@@ -2846,6 +2868,7 @@ fn menu_item(
             text(detail)
                 .font(TextStyle::new(11.0, 450.0))
                 .color(t.dim)
+                .ink(&look)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
@@ -2855,7 +2878,7 @@ fn menu_item(
             .hover_fill(t.float)
             .on_press(move |s: &mut UiState| s.host.command(UiCommand::Agent(cmd.clone())));
     }
-    r
+    r.wear(&look)
 }
 
 fn provider_menu(t: &Theme, v: &AgentStudioView) -> El {

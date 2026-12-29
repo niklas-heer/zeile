@@ -8,10 +8,13 @@
 //! can drive it with `App::headless_runtime`.
 
 mod agent_studio;
+mod asked;
 mod chrome;
 mod clipboard;
 mod compose;
+mod consent;
 mod dock;
+mod fit;
 mod git_workbench;
 mod graph;
 mod host;
@@ -25,16 +28,21 @@ mod option_key;
 mod overlay;
 mod pane;
 mod panel;
+mod parts;
 mod pointer;
+mod popup;
 mod reader;
 mod ruler;
 mod settings;
 mod shortcuts;
+mod sight;
 mod simple;
 mod start;
 mod state;
 mod status;
+mod style;
 mod surface;
+mod swell;
 mod terminal;
 mod theme;
 mod toast;
@@ -59,21 +67,22 @@ pub use host::{
     GitReviewDetailView, GitReviewFilter, GitReviewSummaryView, GitSectionKind, GitStashView,
     GitStatusItem, GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchFocus, GitWorkbenchTab,
     GitWorkbenchView, HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, OpenDialog,
-    PalettePreview, PickerKind, PickerOverlay, PickerRow, PreviewLine, PromptOverlay, QuitConfirm,
-    RecentProject, SearchOverlay, SearchRow, SettingsCategoryTab, SettingsCmd, SettingsView,
-    SidebarPanel, StartPage, SurfaceItem, ThemeFilter, ThemePickerOverlay, ThemeRow, UiCommand,
-    UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
+    PalettePreview, PasteRequest, PickerKind, PickerOverlay, PickerRow, PreviewLine, PromptOverlay,
+    QuitConfirm, RecentProject, SearchOverlay, SearchRow, SettingsCategoryTab, SettingsCmd,
+    SettingsView, SidebarPanel, StartPage, StyleLayer, StyleOwner, StyleStack, SurfaceItem,
+    ThemeFilter, ThemePickerOverlay, ThemeRow, ToastButton, UiCommand, UiOverlay, UiWaker,
+    ViewPrefs, VmTelemetry,
 };
 pub use icons::{icon_exists, icon_names};
 pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use live::{
-    LIVE_ASK_KEYS, LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd,
+    LIVE_ASK_KEYS, LIVE_KEYS, LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd,
     LiveEvalView, LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNeed, LiveNews,
-    LivePermission, LivePulse, LivePulseTarget, LiveUi, Painter, Picture, PictureLook,
+    LivePermission, LivePulse, LivePulseTarget, LiveUi, Painter, Picture, PictureLook, StyleEdit,
 };
 pub use metrics::code_font_features;
 pub use settings::{settings_key, settings_text, visible_settings};
-pub use simple::SimpleHost;
+pub use simple::{PopupFn, SimpleHost};
 use state::Restored;
 pub use state::UiState;
 pub use terminal::{
@@ -108,7 +117,7 @@ scene_slots!(
     25 => scene_25, 26 => scene_26, 27 => scene_27, 28 => scene_28,
     29 => scene_29, 30 => scene_30, 31 => scene_31, 32 => scene_32, 33 => scene_33,
     34 => scene_34, 35 => scene_35, 36 => scene_36, 37 => scene_37, 38 => scene_38,
-    39 => scene_39, 40 => scene_40, 41 => scene_41, 42 => scene_42,
+    39 => scene_39, 40 => scene_40, 41 => scene_41, 42 => scene_42, 43 => scene_43,
 );
 
 fn apply_scene_slot(s: &mut UiState, idx: usize) {
@@ -337,15 +346,27 @@ fn top_row(offset: f32, line_h: f32, row_count: usize) -> usize {
     row.min(row_count.saturating_sub(1))
 }
 
+/// The timers of [`poll`]. A new deadline takes the place of the one before.
+const HOST: rune::WakeKey = rune::WakeKey::new(1);
+const HINTS: rune::WakeKey = rune::WakeKey::new(2);
+const BLINK: rune::WakeKey = rune::WakeKey::new(3);
+
 fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     let switched = s.sync_workspace_epoch();
     for (pane, lines) in s.take_visible() {
         s.host.visible_lines(pane, lines);
     }
-    let mut changed = s.host.poll(now) || switched;
+    // About the frame the person saw, so before anything changes.
+    agent_studio::poll_question(s, tx);
+    consent::poll(s, tx);
+    let looked = asked::poll(s, tx);
+    let mut changed = s.host.poll(now) || switched || looked;
+    agent_studio::wake_question(s, tx);
+    consent::wake(s, tx);
     changed |= shortcuts::poll(s, tx);
     changed |= pointer::tick(s, now, tx);
     changed |= live::poll(s, now, tx);
+    changed |= inspect::poll(s, tx);
     if s.host.agent_studio().is_some_and(|v| {
         v.working()
             && v.thread
@@ -358,7 +379,8 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(250));
     }
     if let Some(deadline) = s.host.next_plugin_tick() {
-        tx.wake_after(deadline.saturating_duration_since(std::time::Instant::now()));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        tx.wake_after_key(HOST, left);
     }
     changed |= s.sync_workspace_epoch();
     changed |= dock::sync_windows(s, changed);
@@ -381,21 +403,30 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     // The focused terminal caret and the following agent's dot blink: repaint on each flip.
     let blinking = s.host.terminal_drawer().is_some_and(|d| d.focused)
         || s.host.agent_follow().is_some_and(|a| a.active);
-    if blinking && state::blink_phase(now) != state::blink_phase(s.now.get()) {
-        changed = true;
+    if blinking {
+        changed |= state::blink_phase(now) != state::blink_phase(s.now.get());
+        // Nothing else may move meanwhile, and a window at rest is not polled.
+        let left = 0.5 - now.rem_euclid(0.5);
+        tx.wake_after_key(BLINK, std::time::Duration::from_secs_f64(left));
     }
     // The which-key sheet waits a beat after a chord starts: repaint once that beat is over.
-    if let Some(since) = s.pending_since.get() {
+    if s.host.workspace().keymap().is_pending() {
         let delay = f64::from(s.host.view_prefs().whichkey_delay_ms) / 1000.0;
-        let due = |t: f64| t - since >= delay;
-        if s.host.workspace().keymap().is_pending() && due(now) && !due(s.now.get()) {
-            changed = true;
+        // The view that follows this poll starts the wait.
+        let since = s.pending_since.get().unwrap_or(now);
+        let left = since + delay - now;
+        if left > 0.0 {
+            tx.wake_after_key(HINTS, std::time::Duration::from_secs_f64(left));
+        } else {
+            changed |= s.now.get() - since < delay;
         }
     }
     s.now.set(now);
     clipboard::sync(s, tx);
     show_open_dialog(s, tx);
     changed |= reader::poll(s, tx);
+    popup::follow_row(s, tx);
+    overlay::follow_choice(s, tx);
     follow_caret(s, tx);
     sync_pane_scroll(s, tx);
     follow_canvas_selection(s, tx);
@@ -409,10 +440,14 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
 /// scrolled into view as the keyboard moves them.
 fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
     if let Some(g) = s.host.git_workbench() {
+        // Another style may give the rows another height.
         let key = (g.tab, g.selected_index, g.selected_hunk);
+        let look = s.host.style().rev;
         let prev = s.followed_git.get();
+        let prev = prev.filter(|(.., style)| *style == look);
+        let prev = prev.map(|(tab, row, hunk, _)| (tab, row, hunk));
         if prev != Some(key) {
-            s.followed_git.set(Some(key));
+            s.followed_git.set(Some((key.0, key.1, key.2, look)));
             let len = g.list_len();
             if len > 0 && prev.is_none_or(|(tab, row, _)| tab != g.tab || row != g.selected_index) {
                 tx.scroll_into_view_in(
@@ -445,6 +480,10 @@ fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
 }
 
 fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Before anything can hold the key back or take it.
+    if live::way_out(s, ev, tx) {
+        return true;
+    }
     if clipboard::hold_key(s, ev) {
         return true;
     }
@@ -461,7 +500,7 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(used) = live::on_key(s, ev, tx) {
         return used;
     }
-    if s.host.capability_prompt().is_some() {
+    if s.asked() {
         // A key still held from the document answers nothing.
         if tx.key_repeat() {
             return true;
@@ -471,6 +510,9 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             && text.chars().nth(1).is_some()
         {
             s.host.ime_commit(text);
+            return true;
+        }
+        if scroll_prompt(s, ev, tx) {
             return true;
         }
     }
@@ -488,6 +530,28 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if keys.is_empty() {
         return false;
     }
+    // A question that has the keyboard gets every key, whatever is open or focused behind it.
+    if s.asked() {
+        if plugin_has_focus(s, tx) {
+            tx.blur();
+        }
+        for k in keys {
+            if let Some(kind) = consent::is_yes(s, k) {
+                consent::yes(s, tx, kind, move |s, tx| {
+                    s.host.handle_key(k);
+                    if s.host.quit_requested() {
+                        tx.quit();
+                    }
+                });
+            } else {
+                s.host.handle_key(k);
+            }
+        }
+        if s.host.quit_requested() {
+            tx.quit();
+        }
+        return true;
+    }
     if clipboard::paste_into_field(s, &keys, tx) {
         return true;
     }
@@ -496,8 +560,8 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if shortcuts::key(s, keys[0], tx) {
         return true;
     }
-    if inspect::on_keys(s, &keys) {
-        return true;
+    if let Some(used) = inspect::on_keys(s, &keys, tx) {
+        return used;
     }
     if s.surface_menu.is_some() {
         if ev.key == rune::Key::Escape {
@@ -591,6 +655,7 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         s.host.command(cmd);
                         tx.focus("agent-composer-text", true);
                     }
+                    Some(UiCommand::Agent(AgentStudioCmd::Approve)) => agent_studio::approve(s, tx),
                     Some(cmd) => s.host.command(cmd),
                     // Unclaimed Ctrl or Super chords reach the editor, which runs only its
                     // global commands (the palette, pickers, quit) while the studio is open.
@@ -606,10 +671,14 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.host.git_workbench().is_some() {
+            // A held key and a letter that belongs to composed text answer no question.
+            let composed =
+                matches!(&ev.key, rune::Key::Text(text) if text.chars().nth(1).is_some());
+            let meant = !composed && !tx.key_repeat();
             for k in keys {
                 let routed = s.host.git_workbench().and_then(|g| git_key(g, k));
                 match routed {
-                    Some(cmd) => s.host.command(cmd),
+                    Some(cmd) => git_workbench::run(s, tx, cmd, meant),
                     // Unclaimed chords with Ctrl or Super (the palette, quit) still reach
                     // the editor; plain keys stop here.
                     None if k.ctrl || k.super_key => {
@@ -664,6 +733,24 @@ fn route_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.quit();
     }
     used
+}
+
+/// Page Up and Page Down read on in a long question. One that opened on its own
+/// leaves the keyboard to the editor.
+fn scroll_prompt(s: &UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let ask = s.host.capability_prompt().and_then(|p| p.ask.as_ref());
+    if ask.is_some_and(CapabilityAsk::is_uninvited) || ev.mods != rune::Mods::default() {
+        return false;
+    }
+    let by = match ev.key {
+        rune::Key::PageUp => -1,
+        rune::Key::PageDown => 1,
+        _ => return false,
+    };
+    let quit = s.host.capability_prompt().is_none();
+    let place = [overlay::PROMPT_LINES, overlay::QUIT_LINES][usize::from(quit)];
+    tx.scroll_page(place, by);
+    true
 }
 
 /// What a key with Option means on a Mac: a character or an `Alt` shortcut, depending on what
@@ -830,6 +917,11 @@ fn sidebar_has_control(s: &UiState, key: &str) -> bool {
     })
 }
 
+/// Whether a control has the keyboard that a plugin drew, or that stands between them.
+fn plugin_has_focus(s: &UiState, tx: &Tx) -> bool {
+    plugin_focus(tx) || s.focus_zones.borrow().iter().any(|z| tx.focus_within(z))
+}
+
 fn plugin_focus(tx: &Tx) -> bool {
     tx.focus_within("sidebar")
         || tx.focus_within("canvas")
@@ -849,17 +941,17 @@ fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
         return used;
     }
     // A question that has the keyboard takes no text, and nothing behind it may.
-    if s.host.capability_prompt().is_some() && !live::uninvited(s) {
-        if let Ime::Commit(text) = ev {
+    if s.asked() {
+        if s.host.quit_confirm().is_none()
+            && let Ime::Commit(text) = ev
+        {
             s.host.ime_commit(text);
         }
         return matches!(ev, Ime::Commit(_) | Ime::Preedit(..));
     }
     // Compositions on a sidebar button or grip must not edit a document
     // left in Insert mode. A focused text field handles its own input.
-    if (plugin_focus(tx) || s.focus_zones.borrow().iter().any(|z| tx.focus_within(z)))
-        && s.host.overlay().is_none()
-    {
+    if plugin_has_focus(s, tx) && s.host.overlay().is_none() {
         return !tx.text_focused();
     }
     if s.guide.open {
@@ -870,9 +962,9 @@ fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    // Text typed while inspecting goes nowhere.
-    if s.inspect.active() && matches!(ev, Ime::Commit(_)) {
-        return true;
+    // Text typed while inspecting goes nowhere but into the field of the style card.
+    if s.inspect.active() && (tx.text_focused() || matches!(ev, Ime::Commit(_))) {
+        return !tx.text_focused();
     }
     // The full canvases own text input too: committed text goes to their open field and
     // never into the buffer underneath; preedit stays with the input method.

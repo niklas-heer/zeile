@@ -308,6 +308,10 @@ impl Reads {
     /// What one extern lets a plugin read. An extern this table does not know reads
     /// everything: a plugin may refresh too often, but never misses a change.
     pub(crate) fn of_extern(name: &str) -> Self {
+        // What a plugin declares, such as `keys:g x` or `advice:instead:save`, is no call.
+        if name.contains(':') {
+            return Self::NONE;
+        }
         let parts: &[Part] = match name.strip_prefix("editor.").unwrap_or(name) {
             "buffer_id" | "buffer_kind" | "buffer_path" => &[Part::Source],
             "line_count" | "line_text" | "line_ending" | "line_start_byte" | "buffer_revision" => {
@@ -361,7 +365,8 @@ impl Reads {
             | "storage_remove"
             | "emit_signal"
             | "read_workspace_file"
-            | "fetch_https" => &[],
+            | "fetch_https"
+            | "call_original" => &[],
             _ => return Self::ALL,
         };
         Self::of(parts)
@@ -1196,12 +1201,31 @@ impl Controller {
         // lines would only repeat it below.
         let rich_panel = !view.panel.nodes.is_empty();
         let with_lines = !rich_panel && !self.plugin_pane_shown(name);
+        let mut document = sidebar_document(name, view, with_lines);
+        // A canvas covers the text and takes the keyboard.
+        if document.panel_layout() == zeile_protocol::PanelLayout::Canvas
+            && self.takes_no_keys(name)
+        {
+            document.layout = "sidebar".into();
+        }
         self.sidebar = vec![SidebarPanel {
             plugin: name.to_owned(),
             title: view.title.clone(),
-            document: sidebar_document(name, view, with_lines),
+            document,
         }];
         self.sidebar_plugin = Some(name.to_owned());
+    }
+
+    /// Puts the open panel where it belongs after plugins were switched off or on: a canvas
+    /// stands beside the text while they are off.
+    pub(crate) fn show_panel_again(&mut self) {
+        let shown = self.sidebar.first().map(|p| p.plugin.clone());
+        if let Some(name) = shown
+            && let Some(view) = self.plugins.view(&name).cloned()
+            && view.panel.panel_layout() == zeile_protocol::PanelLayout::Canvas
+        {
+            self.set_sidebar_panel(&name, &view);
+        }
     }
 
     /// Shows a plugin's panel in the sidebar.
@@ -1516,7 +1540,11 @@ impl Controller {
                 toast.title = format!("{plugin}: {}", toast.title);
                 toast.action_cmd.clear();
             }
-            self.push_toast(toast);
+            // The run was about this text, whatever is in front.
+            match snap_rev {
+                Some((text, _)) => self.push_toast_about(toast, text),
+                None => self.push_toast(toast),
+            }
         }
         let mut batches: Vec<(BufferId, Vec<Edit>)> = Vec::new();
         let mut storage = Vec::new();
@@ -1715,6 +1743,8 @@ impl Controller {
                 topic,
                 payload_json,
             } => self.queue_signal(plugin, topic, payload_json),
+            // Only advice gives it a meaning, and takes it out before this.
+            QueuedWrite::CallOriginal => {}
             // Background reads checked against `data-access.toml` (`plugins/data.rs`).
             write @ (QueuedWrite::ReadWorkspaceFile { .. } | QueuedWrite::FetchHttps { .. }) => {
                 self.queue_data(plugin, write);
@@ -1724,7 +1754,7 @@ impl Controller {
 }
 
 /// Whether a path names a Markdown or Org note.
-fn is_note_target(path: &str) -> bool {
+pub(crate) fn is_note_target(path: &str) -> bool {
     Path::new(path.trim()).extension().is_some_and(|e| {
         let e = e.to_string_lossy().to_ascii_lowercase();
         matches!(e.as_str(), "md" | "markdown" | "org")

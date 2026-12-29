@@ -2,8 +2,8 @@
 //!
 //! Everything here floats. The bar, the Ask field, and the outlines take no room from a
 //! pane, and none of them takes focus on its own: a key typed into the document stays in
-//! the document. [`on_key`] runs before every other key handler, so the way out
-//! (`Ctrl+Alt+Escape`) and the connection prompt come before any plugin or keymap.
+//! the document. [`way_out`] (`Ctrl+Alt+Escape`) runs before every other key handler, and
+//! [`on_key`] right after it, so neither a plugin nor a keymap can take their keys.
 
 mod ask;
 mod bar;
@@ -25,10 +25,11 @@ pub(crate) use bar::pressable;
 pub(crate) use grant::SHIELD;
 pub(crate) use mark::{attributed, byline, mark, origin, panel_name};
 pub use model::{
-    LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView,
+    LIVE_KEYS, LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView,
     LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNeed, LiveNews, LivePermission,
-    LivePulse, LivePulseTarget, LiveUi,
+    LivePulse, LivePulseTarget, LiveUi, StyleEdit,
 };
+pub(crate) use place::question_room;
 
 pub use picture::{Painter, Picture, PictureLook};
 
@@ -94,6 +95,11 @@ impl LiveState {
         self.picture_width > 0.0
     }
 
+    /// The field that asks an agent for a change is open.
+    pub(crate) fn is_asking(&self) -> bool {
+        self.ask.open
+    }
+
     /// The connection prompt is up.
     pub(crate) fn asks_to_connect(&self) -> bool {
         self.grant.shown.is_some()
@@ -131,8 +137,7 @@ fn send(s: &mut UiState, cmd: LiveCmd) {
     s.host.command(UiCommand::Live(cmd));
 }
 
-/// Stops and hides live changes. Never turns them back on, so pressing it twice in a hurry
-/// is safe.
+/// The Pause button of the bar: stops and hides live changes, and leaves plugins alone.
 fn pause(s: &mut UiState) {
     s.live.card = None;
     grant::refuse(s);
@@ -147,13 +152,25 @@ pub(crate) fn is_way_out(ev: &KeyEvent) -> bool {
     ev.key == Key::Escape && ev.mods.ctrl && ev.mods.alt
 }
 
-/// The way out for windows that have no other use for live keys.
-pub(crate) fn way_out(s: &mut UiState, ev: &KeyEvent) -> bool {
-    let out = is_way_out(ev) && s.host.live().is_some();
-    if out {
-        pause(s);
+/// The way out. It comes before every other key handler of every window, whatever is open
+/// and whether or not there are live sessions. The second press brings everything back, so a
+/// key that is held counts once.
+pub(crate) fn way_out(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !is_way_out(ev) {
+        return false;
     }
-    out
+    if !tx.key_repeat() {
+        s.live.card = None;
+        grant::refuse(s);
+        ask::stop_pointing(s);
+        // The next key is for the editor, also when a field of a plugin had the keyboard.
+        s.surface_menu = None;
+        if crate::plugin_has_focus(s, tx) {
+            tx.blur();
+        }
+        s.host.command(UiCommand::PauseOverrides);
+    }
+    true
 }
 
 /// `Ctrl+Alt+Space`. AltGr also arrives as `Ctrl+Alt`, and there it types a space.
@@ -200,9 +217,6 @@ fn step_back(s: &mut UiState) {
 /// Live keys, before anything else sees them. `Some(used)` ends the key's route.
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     s.host.live()?;
-    if way_out(s, ev) {
-        return Some(true);
-    }
     if uninvited(s) {
         let m = Mods {
             shift: false,
@@ -340,6 +354,11 @@ pub(crate) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Whether inspect mode was started to say what a wish is about.
+pub(crate) fn pointing(s: &UiState) -> bool {
+    ask::pointing(s)
+}
+
 /// Inspect mode is about to report an element. `true` when the Ask field wanted it instead.
 pub(crate) fn pointed_at(s: &mut UiState, target: &str, node: &str) -> bool {
     ask::pointed_at(s, target, node)
@@ -406,11 +425,13 @@ pub(crate) fn question(s: &UiState, cx: &Cx<UiState>, scrim: Option<El>) -> Opti
 }
 
 /// Which keys answer a question, or how to get to it with one.
-pub(crate) fn question_hint(t: &Theme, entered: bool) -> El {
+/// `chosen` names the answer that Enter gives, for a card where it may scroll out of view.
+pub(crate) fn question_hint(t: &Theme, entered: bool, chosen: Option<&str>) -> El {
+    let answer = chosen.map_or_else(|| "to answer,".to_owned(), |c| format!("for “{c}”,"));
     let steps: &[(&str, &str)] = if entered {
         &[
             ("tab", "to choose,"),
-            ("enter", "to answer,"),
+            ("enter", &answer),
             ("esc", "to decide later."),
         ]
     } else {

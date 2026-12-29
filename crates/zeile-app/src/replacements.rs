@@ -12,6 +12,8 @@
 //! approvals, the quit confirmation, the command palette, the plugin manager, and every
 //! privileged action keep their own paths, and `Escape`, the toggle that opened a
 //! replacement, or hiding the sidebar closes it again.
+//!
+//! Popups, such as the completion list, are drawn by a plugin in [`crate::popup`].
 
 use zeile_core::{CommandId, KeyInput, LogicalKey, Severity};
 use zeile_plugin_host::PluginStatus;
@@ -437,6 +439,9 @@ impl Controller {
         let Some(plugin) = self.replacement_for(surface) else {
             return false;
         };
+        if self.takes_no_keys(&plugin) {
+            return false;
+        }
         // Trusted prompts stay in charge, and agent approvals stay where they are answered.
         if self.prompt.is_some() || self.quit_confirm.is_some() {
             return false;
@@ -510,13 +515,22 @@ impl Controller {
     /// Hides `surface`'s replacement when it is shown, otherwise shows it. Returns false
     /// when the caller should toggle the built-in surface instead.
     pub(crate) fn toggle_replacement(&mut self, surface: Surface) -> bool {
-        self.close_replacement(surface) || self.open_replacement(surface)
+        !self.replacement_rests(surface)
+            && (self.close_replacement(surface) || self.open_replacement(surface))
+    }
+
+    /// Whether the person switched off the plugin that stands in for `surface`, so that the
+    /// built-in one opens.
+    fn replacement_rests(&self, surface: Surface) -> bool {
+        self.replacement_for(surface)
+            .is_some_and(|plugin| self.takes_no_keys(&plugin))
     }
 
     /// Generated buffers and the sidebar share a user-selected entry point.
     pub(crate) fn show_replacement_for_plugin(&mut self, name: &str) -> bool {
-        Surface::for_plugin(name)
-            .is_some_and(|s| self.replacement_shown(s) || self.open_replacement(s))
+        Surface::for_plugin(name).is_some_and(|s| {
+            !self.replacement_rests(s) && (self.replacement_shown(s) || self.open_replacement(s))
+        })
     }
 
     /// Entry check of `show_sidebar`: the panel of a replaced built-in plugin toggles its

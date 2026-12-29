@@ -3,6 +3,7 @@
 //! smallest correct host.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, CommandId, CommandOutcome, ImePreedit, KeyInput, LineIdx,
@@ -10,21 +11,24 @@ use zeile_core::{
 };
 use zeile_display::BufferDecorations;
 use zeile_protocol::{
-    EditorConfig, EditorLayout, FONT_FAMILY_AUTO, SettingValue, UiDocument, UiToast,
-    render_config_mr,
+    EditorConfig, EditorLayout, FONT_FAMILY_AUTO, PopupData, SettingValue, StyleSheet, UiDocument,
+    UiToast, render_config_mr,
 };
 
 use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
 use crate::host::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, GitCommitComposer,
     GitCreateReviewComposer, GitPromptKind, GitPromptState, GitSectionKind,
-    GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView, QuitConfirm,
-    SettingsCmd, SettingsView, SidebarPanel, StartPage, SurfaceItem, UiCommand, UiOverlay, UiWaker,
-    ViewPrefs,
+    GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView, PasteRequest,
+    QuitConfirm, SettingsCmd, SettingsView, SidebarPanel, StartPage, StyleLayer, StyleOwner,
+    StyleStack, SurfaceItem, UiCommand, UiOverlay, UiWaker, ViewPrefs,
 };
-use crate::live::{LiveCmd, LiveModuleLayout, LiveUi};
+use crate::live::{LIVE_KEYS, LiveCmd, LiveModuleLayout, LiveUi, StyleEdit};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
+
+/// Draws a popup in place of a plugin.
+pub type PopupFn = Box<dyn Fn(&PopupData) -> Option<UiDocument>>;
 
 /// A host that edits a workspace directly and records every [`UiCommand`].
 #[derive(Default)]
@@ -43,6 +47,7 @@ pub struct SimpleHost {
     documents_read: std::cell::RefCell<std::collections::BTreeSet<String>>,
     canvas_export: Option<UiCommand>,
     overlay: Option<UiOverlay>,
+    row_actions: Vec<String>,
     capability: Option<CapabilityPrompt>,
     conflict: Option<ConflictBanner>,
     quit_confirm: Option<QuitConfirm>,
@@ -72,10 +77,18 @@ pub struct SimpleHost {
     toolbar_replacement: Option<String>,
     pane_replacement: Option<String>,
     live: Option<LiveUi>,
+    style: Vec<StyleLayer>,
+    /// What the person restyled, without a preview.
+    person_style: StyleSheet,
+    style_rev: u64,
     live_ask: bool,
-    paste_request: Option<CommandId>,
+    paste_request: Option<PasteRequest>,
+    pastes: u64,
+    pasted: Vec<PasteRequest>,
     typed: usize,
     live_layouts: Vec<(u64, Vec<LiveModuleLayout>)>,
+    popups: HashMap<String, PopupFn>,
+    popup_data: std::cell::RefCell<Vec<PopupData>>,
 }
 
 impl SimpleHost {
@@ -93,13 +106,49 @@ impl SimpleHost {
         self.version += 1;
     }
 
-    /// The plugins drawing the status line and the toolbar in place; bumps the version.
-    pub fn set_pane_replacement(&mut self, plugin: &str) {
-        self.pane_replacement = Some(plugin.into());
+    /// Draws popup `surface` with `draw` from now on.
+    pub fn set_popup(&mut self, surface: &str, draw: PopupFn) {
+        self.popups.insert(surface.into(), draw);
+        self.version += 1;
     }
+
+    /// What the UI asked to have drawn, oldest first.
+    pub fn popup_data(&self) -> Vec<PopupData> {
+        self.popup_data.borrow().clone()
+    }
+
+    /// The requests the UI answered, oldest first.
+    pub fn pasted(&self) -> &[PasteRequest] {
+        &self.pasted
+    }
+
     /// Shows live sessions, or takes them off offer.
     pub fn set_live(&mut self, live: Option<LiveUi>) {
         self.live = live;
+        self.version += 1;
+    }
+
+    /// Replaces the style layers under what the person restyles.
+    pub fn set_style(&mut self, layers: Vec<StyleLayer>) {
+        self.style = layers;
+        self.style_rev += 1;
+        self.version += 1;
+    }
+
+    /// Draws what the inspector asks for, as the person's layer on top.
+    fn edit_style(&mut self, edit: &StyleEdit) {
+        let shown = edit.apply(&self.person_style);
+        if edit.commits() {
+            self.person_style = shown.clone();
+        }
+        self.style.retain(|l| !l.owner.is_person());
+        if !shown.is_empty() {
+            self.style.push(StyleLayer {
+                owner: StyleOwner::Live(StyleOwner::PERSON.to_owned()),
+                sheet: std::sync::Arc::new(shown),
+            });
+        }
+        self.style_rev += 1;
         self.version += 1;
     }
 
@@ -121,6 +170,17 @@ impl SimpleHost {
 
     /// Does to the view what a live manager would, without running anything.
     fn live_command(&mut self, cmd: &LiveCmd) {
+        if let LiveCmd::Style(edit) = cmd {
+            self.edit_style(edit);
+        }
+        if let LiveCmd::Unset(patch) = cmd {
+            for layer in &mut self.style {
+                if layer.owner == StyleOwner::Config {
+                    Arc::make_mut(&mut layer.sheet).patch(patch);
+                }
+            }
+            self.style_rev += 1;
+        }
         let Some(live) = &mut self.live else {
             return;
         };
@@ -132,8 +192,9 @@ impl SimpleHost {
             }
             LiveCmd::Undo { to: Some(id) } => live.changes.retain(|c| c.id <= *id),
             LiveCmd::Keep { module } => live.changes.retain(|c| match module {
+                Some(module) if module == LIVE_KEYS => !c.is_keys(),
                 Some(module) => *module != c.module,
-                None => c.module.is_empty(),
+                None => c.of_module().is_none(),
             }),
             LiveCmd::End { .. } => {
                 live.clients.clear();
@@ -167,12 +228,19 @@ impl SimpleHost {
             LiveCmd::Ask(_)
             | LiveCmd::Answer { .. }
             | LiveCmd::Eval(_)
+            | LiveCmd::Style(_)
+            | LiveCmd::Unset(_)
             | LiveCmd::FindAgents
             | LiveCmd::Review { .. }
             | LiveCmd::Edit { .. } => {}
         }
     }
 
+    pub fn set_pane_replacement(&mut self, plugin: &str) {
+        self.pane_replacement = Some(plugin.into());
+    }
+
+    /// The plugins drawing the status line and the toolbar in place; bumps the version.
     pub fn set_chrome_replacements(&mut self, status: Option<&str>, toolbar: Option<&str>) {
         self.status_replacement = status.map(str::to_owned);
         self.toolbar_replacement = toolbar.map(str::to_owned);
@@ -258,6 +326,12 @@ impl SimpleHost {
     }
     pub fn set_sidebar(&mut self, panels: Vec<SidebarPanel>) {
         self.sidebar = panels;
+        self.version += 1;
+    }
+
+    /// What the rows of the overlay run, for [`EditorHost::row_action`].
+    pub fn set_row_actions(&mut self, actions: Vec<String>) {
+        self.row_actions = actions;
         self.version += 1;
     }
 
@@ -753,6 +827,22 @@ impl SimpleHost {
 }
 
 impl EditorHost for SimpleHost {
+    fn style(&self) -> StyleStack<'_> {
+        StyleStack {
+            rev: self.style_rev,
+            layers: &self.style,
+        }
+    }
+
+    fn draws_popup(&self, surface: &str) -> bool {
+        self.popups.contains_key(surface)
+    }
+
+    fn draw_popup(&self, data: &PopupData) -> Option<std::rc::Rc<UiDocument>> {
+        self.popup_data.borrow_mut().push(data.clone());
+        self.popups.get(&data.surface)?(data).map(std::rc::Rc::new)
+    }
+
     fn workspace(&self) -> &Workspace {
         &self.ws
     }
@@ -809,6 +899,10 @@ impl EditorHost for SimpleHost {
 
     fn overlay(&self) -> Option<&UiOverlay> {
         self.overlay.as_ref()
+    }
+
+    fn row_action(&self, index: usize) -> String {
+        self.row_actions.get(index).cloned().unwrap_or_default()
     }
 
     fn canvas_export(&self, _plugin: &str) -> Option<UiCommand> {
@@ -910,7 +1004,13 @@ impl EditorHost for SimpleHost {
         if let CommandOutcome::Host(req) = &out
             && matches!(req.command, CommandId::PasteAfter | CommandId::PasteBefore)
         {
-            self.paste_request = Some(req.command.clone());
+            self.pastes += 1;
+            self.paste_request = Some(PasteRequest {
+                command: req.command.clone(),
+                id: self.pastes,
+                by_others: false,
+                overtaken: false,
+            });
         }
         self.version += 1;
         !matches!(out, CommandOutcome::Unhandled)
@@ -924,13 +1024,16 @@ impl EditorHost for SimpleHost {
         self.ws.take_clipboard_copy()
     }
 
-    fn take_paste_request(&mut self) -> Option<CommandId> {
+    fn take_paste_request(&mut self) -> Option<PasteRequest> {
         self.paste_request.take()
     }
 
-    fn paste(&mut self, command: Option<CommandId>, text: Option<&str>) {
-        match command {
-            Some(command) => self.ws.paste_clipboard(command, text),
+    fn paste(&mut self, request: Option<PasteRequest>, text: Option<&str>) {
+        match request {
+            Some(request) => {
+                self.pasted.push(request.clone());
+                self.ws.paste_clipboard(request.command, text)
+            }
             None => self.ws.paste_clipboard_at_caret(text),
         };
         self.version += 1;
@@ -1013,6 +1116,13 @@ impl EditorHost for SimpleHost {
                 }
             }
             UiCommand::OverlayClose | UiCommand::OverlayPick(_) => self.overlay = None,
+            UiCommand::OverlaySelect(i) => {
+                if let Some(UiOverlay::Picker(p)) = &mut self.overlay
+                    && i < p.rows.len()
+                {
+                    p.selected = i;
+                }
+            }
             UiCommand::EnvironmentSelect(i) => {
                 if let Some(UiOverlay::EnvironmentChooser(chooser)) = &mut self.overlay
                     && i < chooser.rows.len()
@@ -1120,6 +1230,11 @@ impl EditorHost for SimpleHost {
             UiCommand::Git(cmd) => self.git_command(cmd),
             UiCommand::Agent(cmd) => self.agent_command(cmd),
             UiCommand::Live(cmd) => self.live_command(&cmd),
+            UiCommand::PauseOverrides => {
+                if let Some(live) = &mut self.live {
+                    live.paused = !live.paused;
+                }
+            }
             UiCommand::ToggleAgentMode => {
                 self.agent_studio = match self.agent_studio.take() {
                     Some(_) => None,

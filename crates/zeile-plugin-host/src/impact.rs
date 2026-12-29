@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use morrow::{
     CauseKind, ExecutionStatus, ImpactBaseline, ImpactChangeKind, ImpactGroup, ImpactOptions,
-    ImpactReport, NamedTranscript, PermissionStatus, Program, ReachEdge, RecordedOutcome,
-    SourceSet, Transcript, analyze_impact, describe_group,
+    ImpactReport, NamedTranscript, PermissionStatus, Program, RecordedOutcome, SourceSet,
+    Transcript, analyze_impact, describe_group,
 };
 use serde::{Deserialize, Serialize};
 use zeile_protocol::source_set;
+use zeile_protocol::sources::plugin_extensions;
 
 use crate::supervisor::PluginSupervisor;
 use crate::verify::compile_debug;
@@ -147,7 +148,7 @@ fn analyze_sources<'a>(
         traces,
     );
     let (permission_status, added_externs, removed_externs) =
-        summarize_permissions(&report.permissions);
+        summarize_permissions(&report.permissions, old, &candidate);
     let mut result = PluginImpactSummary {
         plugin: plugin.to_owned(),
         transcripts_analyzed: 0,
@@ -222,28 +223,50 @@ fn add_report(
     }
 }
 
+fn declared_reaches_of(program: &Program) -> BTreeSet<String> {
+    if program.find_export("extensions").is_none() {
+        return BTreeSet::new();
+    }
+    plugin_extensions(&Arc::new(program.clone()))
+        .map(|ext| ext.declared_reaches().collect())
+        .unwrap_or_default()
+}
+
 fn summarize_permissions(
     permissions: &PermissionStatus,
+    old: Option<&Program>,
+    candidate: &Program,
 ) -> (&'static str, Vec<String>, Vec<String>) {
     let PermissionStatus::Known(diff) = permissions else {
         return ("unknown", Vec::new(), Vec::new());
     };
-    let names = |edges: &[ReachEdge]| {
-        edges
-            .iter()
-            .map(|edge| edge.extern_name.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    };
-    let status = if diff.widens() {
+    let mut added: BTreeSet<String> = diff
+        .added_edges
+        .iter()
+        .map(|edge| edge.extern_name.clone())
+        .collect();
+    let mut removed: BTreeSet<String> = diff
+        .removed_edges
+        .iter()
+        .map(|edge| edge.extern_name.clone())
+        .collect();
+    let old_declared = old.map(declared_reaches_of).unwrap_or_default();
+    let new_declared = declared_reaches_of(candidate);
+    added.extend(new_declared.difference(&old_declared).cloned());
+    removed.extend(old_declared.difference(&new_declared).cloned());
+    let widens = diff.widens() || !added.is_empty();
+    let status = if widens {
         "widened"
-    } else if diff.removed_edges.is_empty() {
+    } else if removed.is_empty() {
         "unchanged"
     } else {
         "narrowed"
     };
-    (status, names(&diff.added_edges), names(&diff.removed_edges))
+    (
+        status,
+        added.into_iter().collect(),
+        removed.into_iter().collect(),
+    )
 }
 
 fn summarize_group(group: &ImpactGroup) -> ImpactGroupSummary {

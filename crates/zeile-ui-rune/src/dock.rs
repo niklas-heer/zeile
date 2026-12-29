@@ -18,20 +18,21 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rune::tok::TextStyle;
-use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Transition, Tx, col, el, row, text};
+use rune::{Color, Cursor, Drag, El, Key, KeyEvent, Phase, Transition, Tx, col, el, row, text};
 use zeile_core::CommandId;
 use zeile_protocol::{
     EditorLayout, MAX_SIDEBAR_HEIGHT, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_HEIGHT, MIN_SIDEBAR_WIDTH,
-    PanelLayout, SidebarSide,
+    PanelLayout, Part, PartStyle, SidebarSide,
 };
 
 use arrange::{FOLDED_H, Group, Item, Plan, Room, arrange};
 
 use crate::host::{EditorHost, SidebarPanel, UiCommand};
 use crate::icons;
-use crate::metrics::{CRUMB_H, CodeMetrics, RULER_W, TAB_H};
+use crate::metrics::{Bars, CodeMetrics, RULER_W};
 use crate::motion;
 use crate::state::UiState;
+use crate::style::{Dress, Look, Wear};
 use crate::theme::Theme;
 
 /// Gap between the floating panel and the body edges when it starts, and the least of it
@@ -215,10 +216,11 @@ impl Docks {
 }
 
 /// What the editor keeps free of docked panels.
-fn editor_room(m: CodeMetrics) -> [f32; 2] {
+fn editor_room(t: &Theme, m: CodeMetrics) -> [f32; 2] {
+    let bars = Bars::of(t, false);
     [
         (m.code_text_x() + EDITOR_COLUMNS * m.char_w + RULER_W).ceil(),
-        TAB_H + CRUMB_H + EDITOR_ROWS * m.line_h,
+        bars.tabs + bars.crumb + EDITOR_ROWS * m.line_h,
     ]
 }
 
@@ -267,7 +269,7 @@ pub(crate) fn plan(s: &UiState, layout: &EditorLayout, body: [f32; 2], rail: boo
         editor: if s.live.is_picture() {
             [0.0; 2]
         } else {
-            editor_room(s.metrics())
+            editor_room(&s.theme(), s.metrics())
         },
         size: [
             layout.clamped_sidebar_width(),
@@ -400,7 +402,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
     )
     .chrome(crate::WINDOW_CHROME)
     .on_key_capture(|s, ev, tx| {
-        if crate::live::way_out(s, ev) {
+        if crate::live::way_out(s, ev, tx) {
             return true;
         }
         if !window_enabled(s) {
@@ -632,12 +634,15 @@ pub(crate) fn body(
 ) -> El {
     let layout = s.host.chrome().layout;
     let plan = &docks.plan;
+    let line = t.hairline;
+    let t = &*t.inside(t.part(Part::Sidebar));
     let frame = Frame {
         s,
         t,
         layout: &layout,
         docks,
         rail,
+        line,
     };
     let mut outer = None;
     let mut around = [None, None, None, None];
@@ -709,6 +714,8 @@ struct Frame<'a> {
     layout: &'a EditorLayout,
     docks: &'a Docks,
     rail: &'a dyn Fn() -> Rail,
+    /// The hairlines around and between the panels.
+    line: Color,
 }
 
 impl Frame<'_> {
@@ -753,7 +760,8 @@ impl Frame<'_> {
                 "panel-right"
             };
             let color = if on { self.t.text } else { self.t.muted };
-            (!many).then(|| icons::glyph(icon, 11.0, color))
+            let look = self.t.look_on(Part::Button, on);
+            (!many).then(|| icons::glyph(icon, 11.0, color).ink(&look))
         })
     }
 
@@ -773,6 +781,7 @@ impl Frame<'_> {
             .grow(1.)
             .min_h(0.)
             .padding(10.)
+            .dress(&rail_room(t))
             .scroll(rune::ScrollSpec::default())
             .child(crate::live::attributed(
                 s,
@@ -814,10 +823,15 @@ impl Frame<'_> {
         } else {
             shell.w(size).min_w(size).h_full()
         };
+        let style = PartStyle {
+            pad_x: None,
+            gap: None,
+            ..*self.t.part(Part::Sidebar)
+        };
         motion::reflow(
             shell
                 .fill(self.t.chrome)
-                .border_sides(border, self.t.hairline)
+                .wear_bar(&style, border, self.line)
                 .animate_layout()
                 .transition(Transition::opacity().combined(Transition::offset(slide.0, slide.1))),
         )
@@ -860,7 +874,7 @@ impl Frame<'_> {
                 if i == 0 {
                     member
                 } else {
-                    member.border_sides(line, self.t.hairline)
+                    member.border_sides(line, self.line)
                 }
             });
             let share = if g.side.is_horizontal() { row() } else { col() };
@@ -897,7 +911,7 @@ impl Frame<'_> {
         let tabs = members.iter().enumerate().map(|(i, &id)| {
             let name = self.name(id);
             let on = id == front;
-            chip(t, id.chip_key("tab"), on)
+            chip(t, id.chip_key("tab"), on, &t.look_on(Part::Button, on))
                 .role("tab")
                 .label(name.clone())
                 .help(format!("Show {name}"))
@@ -945,7 +959,7 @@ impl Frame<'_> {
             let name = self.name(id);
             let on = open == Some(id);
             let verb = if on { "Fold" } else { "Open" };
-            chip(t, id.chip_key("folded"), on)
+            chip(t, id.chip_key("folded"), on, &t.look_on(Part::Button, on))
                 .role("button")
                 .label(format!("{verb} {name}"))
                 .help(if on {
@@ -1059,11 +1073,21 @@ fn panel_focus(s: &UiState, id: Dock) -> String {
     }
 }
 
+/// The space a sidebar rule asks for around what is in a panel.
+pub(crate) fn rail_room(t: &Theme) -> PartStyle {
+    let rail = t.part(Part::Sidebar);
+    PartStyle {
+        pad_x: rail.pad_x,
+        gap: rail.gap,
+        ..PartStyle::PLAIN
+    }
+}
+
 /// A tab of a shared column, or a folded panel.
-fn chip(t: &Theme, key: String, on: bool) -> El {
+fn chip(t: &Theme, key: String, on: bool, look: &Look) -> El {
     motion::quick(
         crate::live::pressable(row().key(key), t)
-            .h(22.0)
+            .tall(22.0, look)
             .px(7.0)
             .gap(5.0)
             .radius(6.0)
@@ -1078,14 +1102,17 @@ fn chip(t: &Theme, key: String, on: bool) -> El {
             } else {
                 rune::Color::TRANSPARENT
             })
-            .hover_fill(t.raised),
+            .hover_fill(t.raised)
+            .wear(look),
     )
 }
 
 fn chip_text(t: &Theme, name: String, on: bool) -> El {
+    let look = t.look_on(Part::Button, on);
     text(name)
-        .font(TextStyle::new(11.5, if on { 600.0 } else { 500.0 }))
+        .font(look.font(TextStyle::new(11.5, if on { 600.0 } else { 500.0 })))
         .color(if on { t.text } else { t.muted })
+        .ink(&look)
         .min_w(0.0)
         .truncate()
 }
@@ -1099,24 +1126,28 @@ fn header(t: &Theme, id: Dock, plugin: &str, shown: &str, side: SidebarSide) -> 
         SidebarSide::Top => SidebarSide::Floating,
         SidebarSide::Floating => SidebarSide::Left,
     };
+    let look = t.look(Part::PanelTitle, None);
     let title = rune::row()
         .key(id.key("placement"))
-        .h(26.)
+        .tall(26., &look)
         .w_full()
         .center_y()
         .px(9.)
         .gap(6.)
         .hover_fill(t.raised)
+        .wear(&look)
         .focusable(true)
         .keyboard_focus_only()
         .press_on_return()
         .focus_ring(1.5, 0., t.accent)
         .help(format!("Move {shown} to {}", next.name()))
         .label(format!("{shown} · Move to {}", next.name()))
-        .child(icons::glyph("layers", 12., t.muted))
+        .child(icons::glyph("layers", 12., t.muted).ink(&look))
         .child(
             rune::text(format!("{shown} · {}", side.name()))
+                .font(look.font(TextStyle::new(13., 400.)))
                 .color(t.muted)
+                .ink(&look)
                 .truncate(),
         )
         .on_press(move |s: &mut UiState, tx: &mut Tx| {
@@ -1130,18 +1161,20 @@ fn header(t: &Theme, id: Dock, plugin: &str, shown: &str, side: SidebarSide) -> 
         })
         .shrink()
         .min_w(0.);
+    let press = t.look(Part::Button, None).square();
     let button = |key: &str, icon: &str| {
         el().key(id.key(key))
             .size(24., 24.)
             .center()
             .shrink_by(0.)
             .hover_fill(t.raised)
+            .wear(&press)
             .role("button")
             .focusable(true)
             .keyboard_focus_only()
             .press_on_return()
             .focus_ring(1.5, 0., t.accent)
-            .child(icons::glyph(icon, 13., t.muted))
+            .child(icons::glyph(icon, 13., t.muted).ink(&press))
     };
     let detach: fn(&mut UiState, &mut Tx) = match id.0 {
         Some(0) => detach::<0>,
@@ -1394,6 +1427,11 @@ fn floating(
             dock.set_width(&layout, w0 + dx);
             dock.set_height(&layout, h0 + dy);
         });
+    let style = PartStyle {
+        pad_x: None,
+        gap: None,
+        ..*t.part(Part::Sidebar)
+    };
     let card = col()
         .key(id.key("sidebar"))
         .w(w)
@@ -1402,6 +1440,7 @@ fn floating(
         .clip_rounded(10.0)
         .fill(t.chrome)
         .border(1.0, t.hairline_strong)
+        .dress(&style)
         .shadow(12.0, 30.0, t.shadow)
         .transition(Transition::opacity())
         .child(header)

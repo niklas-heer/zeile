@@ -35,20 +35,28 @@ Commands:
   :watch FILE.mr [--at PLACE]    put it now and on every save
   :unwatch [FILE.mr]             stop watching
   :in [NAME]                     evaluate inside a module, where `state` is its state
-  :look [NAME]                   what a module, or the window, shows now
+  :look [NAME] [--image FILE.png]   what a module, or the window, shows now, and a picture
+                                 of the module
   :send NAME ACTION [INT] [TEXT] press a control of a module
   :undo [NAME]                   go back one change
   :remove NAME                   take a module away
   :style SETTING VALUE           change a setting for this session, `null` restores it
+  :style PART[:STATE] PROPERTY=VALUE...   restyle a part, such as
+                                 :style editor.caret:insert shape=bar width=3;
+                                 `width=null` takes one property back, `null` alone all
+  :style $NAME COLOUR            change a colour everywhere, such as :style $accent #ff8800
+  :bind KEY COMMAND              give a key another meaning, `null` gives it back
   :api [WORDS]                   search the plugin interface; without words, the guide
+  :api style [WORD]              parts, states and properties that :style knows
+  :api bind [WORD]               commands that a key can run and a plugin can change
   :source NAME                   source of a live module or a built-in tool
   :status                        modules, scope and overrides
   :quit                          leave (or Ctrl+D)
 PLACE is left, right, top, bottom, floating, surfaces or replace:SURFACE.";
 
-const COMMANDS: [&str; 14] = [
-    "api", "help", "in", "look", "put", "quit", "remove", "send", "source", "status", "style",
-    "undo", "unwatch", "watch",
+const COMMANDS: [&str; 15] = [
+    "api", "bind", "help", "in", "look", "put", "quit", "remove", "send", "source", "status",
+    "style", "undo", "unwatch", "watch",
 ];
 
 /// Prints from any thread without breaking the line being typed.
@@ -383,6 +391,7 @@ mod tests {
 
     #[test]
     fn the_help_covers_every_command() {
+        assert!(HELP.contains(":api bind [WORD]") && HELP.contains(":api style [WORD]"));
         for command in COMMANDS {
             assert!(
                 command == "help" || HELP.contains(&format!(":{command}")),

@@ -1,7 +1,7 @@
 //! A typing filter is an explicit choice for one buffer and one plugin build.
 //! It runs after key resolution, never on a prompt, shortcut, or pasted text.
 use super::{BufferId, Controller, KeyInput, Severity};
-use zeile_core::CommandOutcome;
+use zeile_core::KeyStep;
 use zeile_plugin_host::playground::TypingFilter;
 
 pub(super) struct InputFilter {
@@ -17,6 +17,8 @@ impl Controller {
         if name == "off" {
             self.extensions.filter = None;
             self.status(Severity::Info, "Typing filter off");
+        } else if !self.may_take_typing() {
+            return;
         } else if let Some(plugin) = self.plugins.plugin(name)
             && self.ws.active_document().is_some()
             && let Some(mut runner) = TypingFilter::new(plugin)
@@ -67,7 +69,8 @@ impl Controller {
         );
     }
 
-    pub(crate) fn filtered_key(&mut self, key: KeyInput) -> CommandOutcome {
+    /// What `key` means now. Text it types is in the buffer already.
+    pub(crate) fn filtered_key(&mut self, key: KeyInput) -> KeyStep {
         self.expire_input_filter();
         let Some((runner, plugin)) = self
             .extensions
@@ -75,10 +78,10 @@ impl Controller {
             .as_mut()
             .and_then(|f| Some((&mut f.runner, self.plugins.plugin(&f.owner)?)))
         else {
-            return self.ws.handle_key(key);
+            return self.ws.resolve_key(key, std::convert::identity);
         };
         let mut failed = false;
-        let outcome = self.ws.handle_key_with_filter(key, |text| {
+        let step = self.ws.resolve_key(key, |text| {
             runner.apply(plugin, &text).unwrap_or_else(|| {
                 failed = true;
                 text
@@ -87,7 +90,7 @@ impl Controller {
         if failed {
             self.filter_failed();
         }
-        outcome
+        step
     }
 
     pub(crate) fn filtered_commit(&mut self, text: &str) -> String {

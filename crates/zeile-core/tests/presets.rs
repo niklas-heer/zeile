@@ -615,6 +615,19 @@ fn emacs_c_g_keeps_point() {
 }
 
 #[test]
+fn delete_and_backspace_remove_a_selection_without_copying_it() {
+    for preset in [KeymapPreset::VsCode, KeymapPreset::Zed] {
+        for key in ["<del>", "<backspace>"] {
+            let mut ws = with_preset("abc", preset);
+            feed(&mut ws, &format!("<C-a>{key}"));
+            assert_eq!(text(&ws), "", "{preset} {key}");
+            assert_eq!(ws.mode(), Mode::Insert);
+            assert_eq!(ws.yank_register(), [] as [String; 0]);
+        }
+    }
+}
+
+#[test]
 fn typing_replaces_an_active_emacs_region() {
     let mut ws = emacs("abc");
     feed(&mut ws, "<C-space><C-f><C-f>X");

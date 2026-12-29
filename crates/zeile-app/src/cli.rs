@@ -10,6 +10,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use zeile_core::{Keymap, KeymapPreset};
+use zeile_plugin_host::authoring::KeysOver;
 use zeile_plugin_host::{
     CapabilityLockfile, ConfigManager, ExploreSummary, HostSnapshot, PluginBrokerPolicy,
     PluginImpactSummary, PluginSupervisor, explore_resolved,
@@ -664,13 +666,34 @@ fn with_fields(mut json: Value, fields: &[(&str, Value)]) -> Value {
     json
 }
 
+/// The keymap a plugin's keys lie on, as the editor builds it from `config.mr`.
+fn own_keymap(env: &CliEnv) -> Keymap {
+    let manager = env.config();
+    let config = manager.config();
+    let preset = KeymapPreset::parse(&config.keymap).unwrap_or_default();
+    let defaults = ConfigManager::load_default();
+    let written = manager.has_user_config()
+        && !manager
+            .path()
+            .is_none_or(crate::settings::config_is_generated);
+    // A mistake in the config is not one of the plugin, and the editor tells about it.
+    crate::extensions::person_keymap(
+        preset,
+        &config.keybindings,
+        &defaults.config().keybindings,
+        written,
+    )
+    .0
+}
+
 fn plugin_check(env: &CliEnv, spec: &str, tests: bool) -> Result<Report, Failure> {
     use std::fmt::Write as _;
     let plugin = resolve_plugin_source(env, spec)?;
-    let report = zeile_plugin_host::authoring::check_source_with_modules(
+    let report = zeile_plugin_host::authoring::check_source_over(
         &plugin.source,
         tests,
         env.modules().as_ref(),
+        KeysOver::Person(&own_keymap(env)),
     );
     let mut text = format!("{} · {}\n", plugin.name, report.summary);
     let mut messages = Vec::new();

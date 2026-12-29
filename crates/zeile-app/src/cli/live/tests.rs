@@ -43,6 +43,8 @@ struct Model {
     host: PluginSupervisor,
     modules: BTreeMap<String, Module>,
     style: BTreeMap<String, Value>,
+    sheet: StyleSheet,
+    keys: BTreeMap<String, String>,
     /// Requests in the order they came, without the token.
     log: Arc<Mutex<Vec<LiveRequest>>>,
     verbose: bool,
@@ -66,6 +68,9 @@ impl Model {
                     })
                     .collect(),
                 style: self.style.clone(),
+                sheet: self.sheet.clone(),
+                keys: self.keys.clone(),
+                keys_waiting: BTreeMap::new(),
                 ..LiveStatus::default()
             })),
             LiveRequest::Api { query } => Ok(LiveAnswer::Text {
@@ -115,8 +120,18 @@ impl Model {
                     .push(std::mem::replace(&mut module.source, source));
                 self.show(&name, Vec::new())
             }
-            LiveRequest::Style { settings } => {
+            LiveRequest::Bind { keys } => {
+                for (key, command) in keys {
+                    match command {
+                        Some(command) => self.keys.insert(key, command),
+                        None => self.keys.remove(&key),
+                    };
+                }
+                self.answer(LiveRequest::Status)
+            }
+            LiveRequest::Style { settings, sheet } => {
                 self.style.extend(settings);
+                self.sheet.patch(&sheet);
                 Ok(LiveAnswer::Text {
                     text: "changed".into(),
                 })
@@ -297,6 +312,8 @@ impl FakeEditor {
             ),
             modules: BTreeMap::new(),
             style: BTreeMap::new(),
+            sheet: StyleSheet::default(),
+            keys: BTreeMap::new(),
             log: Arc::clone(&log),
             verbose,
         };
@@ -508,8 +525,93 @@ fn one_shot_commands_change_the_editor() {
     let (_, out, _) = cli(&env, &["status"]);
     assert!(out.contains("style font_size = 18\n"), "{out}");
     assert!(out.contains("style font_family = \"Fira Code\"\n"), "{out}");
+    let (code, out, _) = cli(&env, &["bind", "insert:C-j", "move_down"]);
+    assert_eq!(code, OK);
+    assert!(out.contains("key insert:C-j = move_down\n"), "{out}");
+    let (_, out, _) = cli(&env, &["bind", "insert:C-j", "null"]);
+    assert!(!out.contains("key "), "{out}");
+    let (code, out, _) = cli(&env, &["bind", "g", "k", "move_down"]);
+    assert_eq!(code, OK);
+    assert!(out.contains("key g k = move_down\n"), "{out}");
     let (code, out, _) = cli(&env, &["remove", "my_counter"]);
     assert_eq!((code, out.as_str()), (OK, "removed live_my_counter\n"));
+}
+
+#[test]
+fn parts_and_colours_are_restyled_and_taken_back() {
+    let editor = FakeEditor::start(Person::Allows);
+    let env = editor.env(None);
+    for args in [
+        &["style", "editor.caret:insert", "shape=bar", "width=3"][..],
+        &["style", "status", "bg=$accent/20"],
+        &["style", "$accent", "#ff8800"],
+        &["style", "font_size", "18"],
+    ] {
+        assert_eq!(cli(&env, args).0, OK, "{args:?}");
+    }
+    let (_, out, _) = cli(&env, &["status"]);
+    for line in [
+        "style font_size = 18\n",
+        "style $accent #ff8800\n",
+        "style editor.caret:insert width=3 shape=bar\n",
+        "style status bg=$accent/20\n",
+    ] {
+        assert!(out.contains(line), "{out}");
+    }
+    cli(&env, &["style", "status", "height=30", "gap=4"]);
+    cli(&env, &["style", "status", "height=null", "bg=null"]);
+    let (_, out, _) = cli(&env, &["status"]);
+    assert!(out.contains("style status gap=4\n"), "{out}");
+    cli(&env, &["style", "status", "null"]);
+    cli(&env, &["style", "$accent", "null"]);
+    let (_, out, _) = cli(&env, &["status"]);
+    assert!(!out.contains("accent"), "{out}");
+
+    // Mistakes never reach the person, and name what there is.
+    let before = editor.requests().len();
+    for (args, hint) in [
+        (
+            &["style", "nowhere:x", "bg=#000000"][..],
+            "no part `nowhere`",
+        ),
+        (&["style", "status", "colour=red"], "has: fg, bg"),
+        (&["style", "status", "red"], "PROPERTY=VALUE"),
+        (&["style", "$accent", "#ff8800", "x"], "one colour"),
+        (&["style", "status"], "style"),
+        (
+            &["style", "nonexistent", "height=30"],
+            "zeile live api style",
+        ),
+        (&["style", "statusbar", "height=30"], "`status`"),
+        (&["style", "nonexistent", "null"], "zeile live api style"),
+        (&["style", "nonexistent", "5"], "zeile live api style"),
+        (&["style", "font_sise", "18"], "`font_size`"),
+        (&["style", "agent_command", "x"], "only change how"),
+        (&["style", "$bad-name", "#ff8800"], "no token name"),
+        (&["style", "$bad-name", "null"], "no token name"),
+        (&["style", "$mine", "orange"], "#RRGGBB"),
+        (&["style", "status", "colour=null"], "has: fg, bg"),
+    ] {
+        let (code, _, err) = cli(&env, args);
+        assert_eq!(code, USAGE, "{args:?}");
+        assert!(err.contains(hint), "{err}");
+    }
+    assert_eq!(editor.requests().len(), before);
+
+    let (code, out, _) = cli(&env, &["api", "style"]);
+    assert_eq!(code, OK);
+    assert!(
+        out.contains("editor.caret: ") && out.contains("Caret shapes"),
+        "{out}"
+    );
+    let (_, out, _) = cli(&env, &["api", "style", "editor.caret:insert"]);
+    assert!(out.starts_with("editor.caret"), "{out}");
+    let (_, help, _) = cli(&env, &["help"]);
+    assert!(help.contains("api bind [WORD]"), "{help}");
+    let (_, out, _) = cli(&env, &["api", "bind", "save"]);
+    assert!(out.contains("(sealed)"), "{out}");
+    let (_, out, _) = cli(&env, &["api", "style", "zzz"]);
+    assert!(out.contains("These exist: "), "{out}");
 }
 
 #[test]
@@ -540,6 +642,7 @@ fn exit_codes_tell_a_refusal_from_a_missing_editor() {
         &["eval", "1", "--watch"],
         &["look", "../x"],
         &["status", "--nonsense"],
+        &["bind", "C-j"],
     ] {
         assert_eq!(cli(&env, args).0, USAGE, "{args:?}");
     }
@@ -559,6 +662,9 @@ fn exit_codes_tell_a_refusal_from_a_missing_editor() {
     let (code, out, _) = cli(&nobody, &["api", "UiNode"]);
     assert_eq!(code, OK);
     assert!(out.contains("UiNode"), "{out}");
+    let (code, out, _) = cli(&nobody, &["api", "bind", "down"]);
+    assert_eq!(code, OK);
+    assert!(out.contains("move_down"), "{out}");
     let (code, _, err) = cli(&env, &["status", "--instance", "1"]);
     assert_eq!(code, NO_SESSION);
     assert!(err.contains("process id 1"), "{err}");
@@ -881,7 +987,7 @@ fn an_agent_builds_something_with_the_tools() {
     // With a token nobody is asked.
     let mut agent = Agent::start(editor.env(Some(TOKEN)));
     let tools = agent.ask("tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
     assert!(editor.requests().is_empty(), "connected without need");
 
     let (guide, failed) = agent.tool("zeile_api", json!({}));
@@ -916,6 +1022,14 @@ fn an_agent_builds_something_with_the_tools() {
 
     let (text, failed) = agent.tool("zeile_put", json!({"name":"counter"}));
     assert!(failed && text.contains("`source`"), "{text}");
+    let keys = json!({"keys": {"C-y": "toggle_zen_mode", "insert:C-j": null}});
+    let (text, failed) = agent.tool("zeile_bind", keys);
+    assert!(!failed && text.contains("C-y"), "{text}");
+    let sent = editor.requests().pop().unwrap();
+    assert!(
+        matches!(sent, LiveRequest::Bind { keys } if keys["insert:C-j"].is_none()
+            && keys["C-y"].as_deref() == Some("toggle_zen_mode"))
+    );
     agent.hang_up();
     assert!(!agent.transcript.contains(TOKEN));
     assert!(!agent.transcript.contains(editor.socket.to_str().unwrap()));

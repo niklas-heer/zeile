@@ -32,8 +32,16 @@ pub(super) struct Session {
     pub(super) acted: u64,
     /// Settings it overrides, by id.
     pub(super) style: BTreeMap<String, Value>,
+    /// Its tokens and rules.
+    pub(super) sheet: zeile_protocol::StyleSheet,
     /// Orders the overrides of several sessions.
     pub(super) styled: u64,
+    /// Keys it bound, as in `keybindings`.
+    pub(super) keys: BTreeMap<String, String>,
+    /// Orders the keys of several sessions.
+    pub(super) bound: u64,
+    /// What the person agreed to lose to its keys.
+    pub(super) allowed: Vec<zeile_core::Displaced>,
 }
 
 impl Session {
@@ -178,6 +186,8 @@ impl Sessions {
         self.list.retain(|s| {
             s.is_connected()
                 || !s.style.is_empty()
+                || !s.sheet.is_empty()
+                || !s.keys.is_empty()
                 || owns(&s.id)
                 || links.iter().any(|l| Some(&l.thread) == s.thread.as_ref())
         });
@@ -223,11 +233,17 @@ impl Controller {
             mine.filter(|m| m.session == *id).map(|m| m.name).collect()
         });
         let modules: Vec<String> = modules.unwrap_or_default();
+        let mut keeps = self.keeps(&modules);
+        if let Some(i) = session {
+            let theirs = modules.iter().flat_map(|name| self.agreed_keys(name));
+            let agreed = sessions.list[i].allowed.iter().chain(theirs);
+            super::keys::add_agreed_keys(&mut keeps, agreed);
+        }
         Some(LiveGrantPrompt {
             id: knock.id,
             client: knock.client.clone(),
             code: knock.code.clone(),
-            keeps: self.keeps(&modules),
+            keeps,
             continues: modules,
         })
     }
@@ -467,7 +483,8 @@ impl Controller {
 
     /// What the agent of thread `from` made belongs to the one of `to` from now on, who has
     /// nothing of its own yet. The person asked it to go on. They allowed the modules more
-    /// for the other agent, so what needs that stops and asks again.
+    /// for the other agent, so what needs that stops and asks again. The keys of the other
+    /// agent go.
     pub(crate) fn hand_over_live(&mut self, from: &str, to: &str) {
         let mut sessions = self.live.sessions.list.iter_mut();
         if let Some(session) = sessions.find(|s| s.thread.as_deref() == Some(from)) {
@@ -475,6 +492,7 @@ impl Controller {
             let id = session.id.clone();
             self.plugins.forget_live_reads(&id);
             self.plugins.forget_live_grants(&id);
+            self.drop_live_keys(&id);
             self.live_scope_changed(&id);
         }
     }
@@ -535,8 +553,11 @@ impl Controller {
         if session.is_none() {
             // A thread the person allowed may not have connected yet.
             self.end_all_agent_live();
+            self.live.personal.clear();
+            self.live.changes.retain(|c| c.session != super::PERSON);
         }
         self.apply_live_style();
+        self.live_keys_ended();
         self.arrange_live_modules();
         self.live.changed();
     }

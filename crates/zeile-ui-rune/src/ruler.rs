@@ -4,11 +4,14 @@
 
 use rune::{Color, Cursor, Drag, El, Phase, ScrollPos, Tx, col, el};
 use zeile_core::PaneId;
-use zeile_display::{RulerMark, RulerMarkKind};
+use zeile_display::{DiagSeverity, GutterMark, RulerMark, RulerMarkKind};
+use zeile_protocol::Part;
 
 use crate::host::UiCommand;
 use crate::metrics::RULER_W;
+use crate::parts::PartTag;
 use crate::state::{RulerThumb, UiState};
+use crate::style::paint;
 use crate::theme::Theme;
 
 /// Shortest scroll thumb, so a huge file still shows a grabbable one.
@@ -27,12 +30,16 @@ pub(crate) fn overview_ruler(s: &UiState, t: &Theme, pane: PaneId, height: f32) 
     let height = height.max(1.0);
     let buckets = ((height / TICK_H) as usize).clamp(1, 1024);
     let thumb = s.ruler_thumb(pane);
+    let focused = pane == ws.active_pane_id();
+    let style = t.part(Part::Ruler);
+    let ruler_w = style.width.map_or(RULER_W, f32::from);
+    let bg = style.bg.map(paint).unwrap_or_else(|| t.editor_bg(focused));
     let mut ruler = col()
         .key(format!("ruler-{}", pane.0))
-        .w(RULER_W)
+        .w(ruler_w)
         .h_full()
         .shrink_by(0.0)
-        .fill(t.bg)
+        .fill(bg)
         .border_sides([0.0, 0.0, 0.0, 1.0], t.hairline)
         .cursor(Cursor::Pointer)
         .label("Overview ruler")
@@ -60,7 +67,7 @@ pub(crate) fn overview_ruler(s: &UiState, t: &Theme, pane: PaneId, height: f32) 
                 .fill(t.hairline_strong.alpha(0.55)),
         );
     for mark in s.host.ruler_marks(pane, buckets) {
-        ruler = ruler.child(tick(t, &mark, lines, height));
+        ruler = ruler.child(tick(t, &mark, lines, height, ruler_w));
     }
     ruler
 }
@@ -76,20 +83,54 @@ pub(crate) fn line_at(y: f32, h: f32, lines: usize) -> usize {
 }
 
 /// One tick: git changes hug the left edge, diagnostics the right, the caret spans it.
-fn tick(t: &Theme, mark: &RulerMark, lines: usize, height: f32) -> El {
+fn tick(t: &Theme, mark: &RulerMark, lines: usize, height: f32, ruler_w: f32) -> El {
     #[allow(clippy::cast_precision_loss)]
     let y = (mark.line as f32 / lines.max(1) as f32 * height).min(height - TICK_H);
     let (x, w, color): (f32, f32, Color) = match mark.kind {
-        RulerMarkKind::Caret => (1.0, RULER_W - 2.0, t.caret),
-        RulerMarkKind::Error => (RULER_W - 5.0, 4.0, t.error),
-        RulerMarkKind::Warning => (RULER_W - 5.0, 4.0, t.warning),
-        RulerMarkKind::Search => (3.0, 4.0, t.accent),
-        RulerMarkKind::AgentEdit => (1.0, RULER_W - 2.0, t.agent),
-        RulerMarkKind::GitAdded => (1.0, 3.0, t.success),
-        RulerMarkKind::GitModified => (1.0, 3.0, t.warning),
-        RulerMarkKind::GitDeleted => (1.0, 3.0, t.error),
+        RulerMarkKind::Caret => (1.0, (ruler_w - 2.0).max(1.0), t.caret_tick_color()),
+        RulerMarkKind::Error => (
+            (ruler_w - 5.0).max(0.0),
+            4.0_f32.min(ruler_w),
+            t.severity_color(DiagSeverity::Error),
+        ),
+        RulerMarkKind::Warning => (
+            (ruler_w - 5.0).max(0.0),
+            4.0_f32.min(ruler_w),
+            t.severity_color(DiagSeverity::Warning),
+        ),
+        RulerMarkKind::Search => (
+            (ruler_w * 0.3).round(),
+            (ruler_w * 0.4).clamp(1.0, 4.0),
+            t.part(Part::SearchMatch).bg.map(paint).unwrap_or(t.accent),
+        ),
+        RulerMarkKind::AgentEdit => (1.0, (ruler_w - 2.0).max(1.0), t.agent),
+        RulerMarkKind::GitAdded => (
+            1.0,
+            3.0_f32.min(ruler_w),
+            t.gutter_color(GutterMark::Added).unwrap_or(t.success),
+        ),
+        RulerMarkKind::GitModified => (
+            1.0,
+            3.0_f32.min(ruler_w),
+            t.gutter_color(GutterMark::Modified).unwrap_or(t.warning),
+        ),
+        RulerMarkKind::GitDeleted => (
+            1.0,
+            3.0_f32.min(ruler_w),
+            t.gutter_color(GutterMark::Deleted).unwrap_or(t.error),
+        ),
     };
-    el().absolute(x, y.max(0.0))
+    let part = match mark.kind {
+        RulerMarkKind::Error => Some(Part::Error),
+        RulerMarkKind::Warning => Some(Part::Warning),
+        RulerMarkKind::Search => Some(Part::SearchMatch),
+        RulerMarkKind::GitAdded => Some(Part::DiffAdded),
+        RulerMarkKind::GitModified => Some(Part::DiffChanged),
+        RulerMarkKind::GitDeleted => Some(Part::DiffRemoved),
+        RulerMarkKind::Caret | RulerMarkKind::AgentEdit => None,
+    };
+    el().part_tag(part, None)
+        .absolute(x, y.max(0.0))
         .size(w, TICK_H)
         .radius(1.0)
         .fill(color)

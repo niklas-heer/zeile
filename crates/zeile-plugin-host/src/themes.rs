@@ -4,7 +4,8 @@
 //! `config.mr`: `morrow::export_reaches(program, "theme")` must be empty, so a theme can
 //! never read the buffer or call any other `editor.*` extern. Evaluation runs under
 //! [`theme_limits`], far below a plugin's budget, and the result must pass
-//! `ThemeDef::validate` (a `[a-z0-9_-]` name and `#RRGGBB` colors).
+//! `ThemeDef::validate` (a `[a-z0-9_-]` name, `#RRGGBB` colors and a `style` whose parts and
+//! properties exist).
 //!
 //! Reading is bounded: at most [`MAX_THEME_FILES`] files per directory, each opened once
 //! and read through a [`MAX_THEME_FILE_BYTES`] cap. Symbolic links are rejected rather

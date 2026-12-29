@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::abi::{EditorConfig, EditorLayout, ThemeDef};
 use crate::settings::{SettingCategory, SettingControl, Slot, slot};
 use crate::sources::{eval_config, validate_config};
+use crate::style::{Prop, StyleRule, StyleSheet};
 
 /// Widest line a list is kept on before it is broken into one item per line.
 const MAX_LINE_WIDTH: usize = 96;
@@ -146,6 +147,14 @@ pub fn render_config_mr(cfg: &EditorConfig) -> String {
         render_layout(&mut out, &cfg.layout);
     }
 
+    if !cfg.style.is_empty() {
+        section(
+            &mut out,
+            "Your own look on top of the theme. `zeile live api style` lists what a rule can name",
+        );
+        let _ = writeln!(out, "        style: {},", style_literal(&cfg.style, 8));
+    }
+
     out.push_str("    )\n}\n");
     out
 }
@@ -221,6 +230,9 @@ fn render_theme(out: &mut String, theme: &ThemeDef) {
             fields.push((field, string_literal(color)));
         }
     }
+    if !theme.style.is_empty() {
+        fields.push(("style", style_literal(&theme.style, 16)));
+    }
     if let [(field, value)] = fields.as_slice() {
         let _ = writeln!(out, "            editor.ThemeDef({field}: {value}),");
         return;
@@ -230,6 +242,50 @@ fn render_theme(out: &mut String, theme: &ThemeDef) {
         let _ = writeln!(out, "                {field}: {value},");
     }
     out.push_str("            ),\n");
+}
+
+/// `editor.StyleSheet(...)` for a field that sits `indent` columns in.
+fn style_literal(style: &StyleSheet, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    let mut out = String::from("editor.StyleSheet(\n");
+    if !style.tokens.is_empty() {
+        let _ = writeln!(out, "{pad}    tokens: [");
+        for (name, value) in &style.tokens {
+            let (name, value) = (string_literal(name), string_literal(value));
+            let _ = writeln!(out, "{pad}        {name}: {value},");
+        }
+        let _ = writeln!(out, "{pad}    ],");
+    }
+    if !style.rules.is_empty() {
+        let _ = writeln!(out, "{pad}    rules: [");
+        for rule in &style.rules {
+            let _ = writeln!(out, "{pad}        {},", rule_literal(rule));
+        }
+        let _ = writeln!(out, "{pad}    ],");
+    }
+    let _ = write!(out, "{pad})");
+    out
+}
+
+/// One rule as Morrow source, naming only what it changes. Also what "Copy as Morrow" copies.
+#[must_use]
+pub fn rule_literal(rule: &StyleRule) -> String {
+    let mut out = format!("editor.StyleRule(part: {}", string_literal(&rule.part));
+    if !rule.state.is_empty() {
+        let _ = write!(out, ", state: {}", string_literal(&rule.state));
+    }
+    for prop in Prop::ALL {
+        if let Some(value) = rule.get(*prop) {
+            let value = if prop.range().is_some() {
+                value
+            } else {
+                string_literal(&value)
+            };
+            let _ = write!(out, ", {}: {value}", prop.id());
+        }
+    }
+    out.push(')');
+    out
 }
 
 /// The `layout: editor.EditorLayout(...)` field, naming only what differs from the defaults.
@@ -460,6 +516,28 @@ mod tests {
         }
     }
 
+    /// Two rules, one with every kind of value, and a token.
+    fn sheet(part: &str) -> StyleSheet {
+        let caret = StyleRule {
+            part: "editor.caret".to_owned(),
+            state: "insert".to_owned(),
+            bg: "$brand/60".to_owned(),
+            shape: "bar".to_owned(),
+            width: 3,
+            motion_ms: 0,
+            ..StyleRule::default()
+        };
+        let text = StyleRule {
+            part: part.to_owned(),
+            italic: 1,
+            ..StyleRule::default()
+        };
+        StyleSheet {
+            tokens: [("brand".to_owned(), "#ff8800".to_owned())].into(),
+            rules: vec![caret, text],
+        }
+    }
+
     /// A config that changes every field and uses every character that needs escaping.
     fn customized() -> EditorConfig {
         let mut config = EditorConfig {
@@ -497,6 +575,7 @@ mod tests {
                     purple: "#7c4fa3".to_owned(),
                     cyan: "#2a7f86".to_owned(),
                     orange: "#c0621c".to_owned(),
+                    style: sheet("syntax.comment"),
                 },
                 ThemeDef {
                     name: "plain".to_owned(),
@@ -520,6 +599,7 @@ mod tests {
             ui_font_family: "Inter \"Display\"".to_owned(),
             ligatures: false,
             nerd_font: false,
+            style: sheet("markup.bold"),
             layout: crate::abi::EditorLayout {
                 toolbar: crate::abi::BarPosition::Bottom,
                 status: crate::abi::BarPosition::Top,
@@ -745,19 +825,19 @@ mod tests {
         config
             .replacements
             .insert("settings".to_owned(), "my_settings".to_owned());
+        config
+            .replacements
+            .insert("command_palette".to_owned(), "my_palette".to_owned());
         let source = render_and_verify_config_mr(&config).expect("verifies");
         assert_eq!(eval_config(&source).expect("evaluates"), config);
 
         config
             .replacements
-            .insert("command_palette".to_owned(), "palette".to_owned());
+            .insert("permission".to_owned(), "palette".to_owned());
         let error = render_and_verify_config_mr(&config).unwrap_err();
-        assert!(
-            error.contains("unknown surface `command_palette`"),
-            "{error}"
-        );
+        assert!(error.contains("unknown surface `permission`"), "{error}");
 
-        config.replacements.remove("command_palette");
+        config.replacements.remove("permission");
         config
             .replacements
             .insert("git".to_owned(), "../escape".to_owned());

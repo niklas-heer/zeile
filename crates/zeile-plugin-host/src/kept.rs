@@ -185,7 +185,9 @@ impl PluginSupervisor {
         self.lockfile().get(name).is_some_and(|entry| {
             let knows = entry.knows();
             live_refusal(scope, &knows).is_none()
-                && live_asks(scope, granted, &knows).externs.is_empty()
+                && live_asks(scope, granted, &self.live_free_keys, &knows)
+                    .externs
+                    .is_empty()
         })
     }
 

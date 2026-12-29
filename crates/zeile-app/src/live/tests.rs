@@ -11,7 +11,7 @@ use zeile_protocol::live::{
     LIVE_PROTOCOL, LiveAnswer, LiveError, LiveErrorCode, LiveHealth, LiveModule, LivePlace,
     LiveRect, LiveRequest, LiveScope, LiveStatus,
 };
-use zeile_protocol::{Action, BarPosition, SettingValue, SidebarSide};
+use zeile_protocol::{Action, BarPosition, SettingValue, SidebarSide, StyleSheet};
 use zeile_services::live::{LiveClient, LiveClientError};
 use zeile_ui_rune::{
     EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LiveNews, LivePulseTarget, LiveUi,
@@ -25,6 +25,9 @@ use crate::controller::{Controller, ControllerOptions};
 mod edit;
 mod held;
 mod kept;
+mod keys;
+mod popup;
+mod sheet;
 
 /// A panel with a counter. `label` tells versions apart, `step` is what one press adds.
 fn tally(label: &str, step: u32) -> String {
@@ -186,6 +189,7 @@ impl Window {
                 module: String::new(),
                 rects: vec![rect("window")],
                 size: None,
+                window: [1280.0, 800.0],
             }]
         } else {
             let shown = |name: &str| self.c.dock_panel(name).is_some() || self.in_sidebar(name);
@@ -196,6 +200,7 @@ impl Window {
                     module: name.clone(),
                     rects: shown(name).then(|| rect("total")).into_iter().collect(),
                     size: shown(name).then_some([300.0, 500.0]),
+                    window: [1280.0, 800.0],
                 })
                 .collect()
         };
@@ -297,7 +302,13 @@ impl Window {
 
     fn style(&mut self, client: &mut LiveClient, settings: Value) -> Result<LiveAnswer, LiveError> {
         let settings: BTreeMap<String, Value> = serde_json::from_value(settings).unwrap();
-        self.call(client, LiveRequest::Style { settings })
+        self.call(
+            client,
+            LiveRequest::Style {
+                settings,
+                sheet: StyleSheet::default(),
+            },
+        )
     }
 
     fn title(&self, name: &str) -> Option<String> {
@@ -914,7 +925,7 @@ fn a_live_status_line_stands_in_and_gives_way() {
             "x",
             &tally("x", 1),
             None,
-            LivePlace::Replace("prompt".into()),
+            LivePlace::Replace("permission".into()),
         ),
     );
     assert_eq!(e.code, LiveErrorCode::NotFound);
@@ -1118,6 +1129,7 @@ fn pause_takes_everything_away_and_resume_brings_it_back() {
             action: Action::new("add"),
         },
         LiveRequest::Style {
+            sheet: StyleSheet::default(),
             settings: BTreeMap::from([("font_size".into(), json!(30))]),
         },
     ] {
@@ -2149,7 +2161,8 @@ fn keep_says_what_it_leaves_out_and_offers_to_keep_the_look() {
     assert_ne!(w.c.config.config().layout.sidebar_width, 560);
     let told = w.c.toasts().last().unwrap().clone();
     assert_eq!(told.detail, "You kept tally, but not the sidebar width.");
-    w.c.toast_action(&told.action_cmd);
+    let last = w.c.toasts().len() - 1;
+    w.c.toast_action(w.c.button_of_toast(last).id);
     assert_eq!(w.c.config.config().layout.sidebar_width, 560);
     assert!(w.ui().changes.is_empty());
     assert_eq!(w.c.toasts().last().unwrap().title, "Kept the look");
@@ -2171,11 +2184,15 @@ fn keep_writes_a_style_and_respects_a_handwritten_config() {
         .unwrap();
     // Keeping what was built does not touch the config on the side.
     let before = w.files();
-    w.press(LiveCmd::Keep { module: None });
+    w.module(
+        &mut agent,
+        put("side", &tally("Side", 1), None, LivePlace::Right),
+    );
     w.c.live_line("keep");
     assert_eq!(w.files(), before);
     let how = w.c.toasts().last().unwrap().detail.clone();
     assert!(how.contains(":live keep look"), "{how}");
+    w.approve("side");
     w.c.live_line("keep look");
     assert_eq!(w.c.config.config().font_size, 21);
     assert!(w.ui().changes.is_empty());
@@ -2760,10 +2777,25 @@ fn a_picture_carries_the_module_and_nothing_of_the_person() {
     assert!(panel.nodes.iter().any(|n| n.id == "total"), "{panel:?}");
     let look: PictureLook = serde_json::from_value(picture.look.clone()).unwrap();
     assert_eq!((look.palette, look.prefs), (w.c.theme(), w.c.view_prefs()));
+    assert_eq!((look.styles, look.window), (vec![], Some([1280.0, 800.0])));
     let sent = serde_json::to_string(&picture).unwrap();
     for private in ["note.txt", w.text().trim()] {
         assert!(!sent.contains(private), "{private}");
     }
+
+    // It looks as in the window, also after a change of the look.
+    let restyle = LiveRequest::Style {
+        settings: BTreeMap::new(),
+        sheet: zeile_protocol::StyleSheet {
+            tokens: [("accent".to_owned(), "#ff8800".to_owned())].into(),
+            ..Default::default()
+        },
+    };
+    w.call(&mut agent, restyle).unwrap();
+    let picture = w.module(&mut agent, ask("tally")).picture.unwrap();
+    let look: PictureLook = serde_json::from_value(picture.look).unwrap();
+    assert_eq!(look.styles.len(), 1);
+    assert_eq!(look.styles[0].tokens["accent"], "#ff8800");
 
     // Out of sight, it has the size from the settings.
     w.paints = false;

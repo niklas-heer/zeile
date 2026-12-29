@@ -17,15 +17,17 @@
 mod edit;
 pub(crate) mod guide;
 mod keep;
+mod keys;
 mod picture;
 mod prompt;
 mod saved;
 mod scene;
 mod session;
+mod sheet;
 mod style;
 #[cfg(all(test, unix))]
 mod tests;
-mod work;
+pub(crate) mod work;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,14 +43,16 @@ use zeile_protocol::live::{
     LiveAnswer, LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule, LiveOutcome,
     LivePlace, LiveReply, LiveRequest, LiveStatus, live_plugin_name,
 };
-use zeile_protocol::{PanelLayout, PluginView, REPLACEABLE_SURFACES, SidebarSide};
+use zeile_protocol::{POPUP_SURFACES, PanelLayout, PluginView, REPLACEABLE_SURFACES, SidebarSide};
 use zeile_services::live::{LiveConn, LiveEvent, LiveServer};
 use zeile_ui_rune::{
-    LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveLayoutRequest,
-    LiveModuleLayout, LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi,
+    LIVE_KEYS, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView,
+    LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePermission, LivePulse, LivePulseTarget,
+    LiveUi,
 };
 
 use self::style::Before;
+pub(crate) use self::style::check_look_setting;
 pub(crate) use self::work::bare;
 use self::work::{Put, Task};
 use crate::controller::{Controller, PROMPT_GUARD};
@@ -58,7 +62,7 @@ use crate::replacements::Surface;
 
 /// The session name of the person in front of the window. No client can get it: theirs
 /// are numbered.
-pub(crate) const PERSON: &str = "you";
+pub(crate) const PERSON: &str = zeile_ui_rune::StyleOwner::PERSON;
 /// The person as the author of a change.
 const YOU: &str = "You";
 /// Time one frame spends on requests before it lets the window paint.
@@ -100,6 +104,13 @@ struct Change {
     yours: bool,
     /// For a change of style: what the session's overrides were.
     before: Before,
+}
+
+impl Change {
+    /// A change of style that no longer changes anything.
+    fn is_empty_style(&self) -> bool {
+        self.module.is_empty() && self.before.settings.is_empty() && self.before.sheet.is_none()
+    }
 }
 
 /// Who a change comes from.
@@ -148,6 +159,11 @@ pub(crate) struct LiveState {
     /// Approved changes that wait for the end of a pause.
     held: Vec<(String, Task)>,
     style: style::Overlay,
+    personal: sheet::Personal,
+    /// The `style` of `config.mr` when live sheets were last compared with it, with the
+    /// config's generation.
+    config_sheet: Option<(u64, zeile_protocol::StyleSheet)>,
+    keys: keys::Keys,
     /// Oldest first.
     changes: Vec<Change>,
     pulses: Vec<LivePulse>,
@@ -393,14 +409,14 @@ fn check_place(place: Option<&LivePlace>) -> Result<(), LiveError> {
             ),
         ));
     }
-    if REPLACEABLE_SURFACES.contains(&id.as_str()) {
-        return Ok(());
-    }
-    let known: Vec<&str> = REPLACEABLE_SURFACES
-        .iter()
-        .copied()
+    let known: Vec<&str> = [REPLACEABLE_SURFACES, POPUP_SURFACES]
+        .concat()
+        .into_iter()
         .filter(|s| !own.contains(s))
         .collect();
+    if known.contains(&id.as_str()) {
+        return Ok(());
+    }
     Err(LiveError::new(
         LiveErrorCode::NotFound,
         format!(
@@ -439,6 +455,11 @@ impl Controller {
         self.live.ui = None;
     }
 
+    /// Live sessions are on offer, and nothing holds them back.
+    pub(crate) const fn live_runs(&self) -> bool {
+        self.live.ui.is_some() && !self.live.paused
+    }
+
     pub(crate) const fn live_ui(&self) -> Option<&LiveUi> {
         self.live.ui.as_ref()
     }
@@ -472,6 +493,7 @@ impl Controller {
 
     pub(crate) fn poll_live(&mut self) {
         self.finish_work();
+        self.settle_live_sheets();
         if self.live.ui.is_none() {
             return;
         }
@@ -515,7 +537,8 @@ impl Controller {
         for c in changes.filter(made) {
             about.push(c.id);
             failed &= matches!(c.state, LiveChangeState::RolledBack(_));
-            if !c.module.is_empty() && !view.modules.contains(&c.module) {
+            let module = !c.module.is_empty() && keys::session_of(&c.module).is_none();
+            if module && !view.modules.contains(&c.module) {
                 view.modules.push(c.module.clone());
             }
         }
@@ -665,6 +688,7 @@ impl Controller {
             request,
             LiveRequest::Put { .. }
                 | LiveRequest::Style { .. }
+                | LiveRequest::Bind { .. }
                 | LiveRequest::Send { .. }
                 | LiveRequest::Undo { .. }
                 | LiveRequest::Remove { .. }
@@ -726,8 +750,9 @@ impl Controller {
                 }
                 Err(e) => Err(e),
             },
-            LiveRequest::Style { settings } => self
-                .change_live_style(&session, settings)
+            LiveRequest::Bind { keys } => self.bind_live_keys(&session, keys),
+            LiveRequest::Style { settings, sheet } => self
+                .change_live_style(&session, settings, &sheet)
                 .map(|()| self.live_status(&session)),
             LiveRequest::Eval { expression, module } => {
                 let name = module.as_deref().and_then(live_plugin_name);
@@ -849,8 +874,11 @@ impl Controller {
             scope: self.live.sessions.scope(session),
             modules,
             style: own.map(|s| s.style.clone()).unwrap_or_default(),
+            sheet: own.map(|s| s.sheet.clone()).unwrap_or_default(),
             paused: self.live.paused,
             kept: self.plugins.kept_plugins(),
+            keys: own.map(|s| s.keys.clone()).unwrap_or_default(),
+            keys_waiting: self.keys_waiting_for(session),
         })
     }
 
@@ -1108,6 +1136,7 @@ impl Controller {
         let aside = self.note_place(name, before.as_ref());
         self.show_prepared_view(name, seen);
         self.arrange_live_modules();
+        self.settle_layers();
         self.live
             .pulse(LivePulseTarget::Module(name.to_owned()), client);
         module.timing.swap_us += u64::try_from(begun.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1192,6 +1221,19 @@ impl Controller {
             return Vec::new();
         };
         let mut advice = icon_advice(view);
+        advice.extend(self.extensions.layers.refusal(name).map(warning));
+        let held = self.extensions.layers.held().get(name);
+        for lost in held.into_iter().flatten() {
+            let what = keys::spoken_loss(lost);
+            let why = if lost.is_new_key() {
+                "the person decides about this command"
+            } else {
+                "something else has the key"
+            };
+            advice.push(warning(format!(
+                "Off until the person allows it, because {why}: {what}."
+            )));
+        }
         let live = self
             .plugins
             .plugin(name)
@@ -1273,20 +1315,23 @@ impl Controller {
 
     /// The live module that stands in for `surface`: the one put there last.
     pub(crate) fn live_replacement(&self, surface: Surface) -> Option<String> {
-        self.live
-            .placed
-            .iter()
-            .rev()
-            .find(|name| {
-                self.plugins
-                    .plugin(name)
-                    .filter(|p| p.is_runnable())
-                    .and_then(|p| p.live())
-                    .is_some_and(
-                        |live| matches!(&live.place, LivePlace::Replace(id) if id == surface.id()),
-                    )
-            })
-            .cloned()
+        self.placed_at(surface.id()).cloned()
+    }
+
+    /// The same for a surface or a popup by its id.
+    pub(crate) fn placed_at(&self, id: &str) -> Option<&String> {
+        self.live.placed.iter().rev().find(|name| {
+            self.plugins
+                .plugin(name)
+                .filter(|p| p.is_runnable())
+                .and_then(|p| p.live())
+                .is_some_and(|live| matches!(&live.place, LivePlace::Replace(at) if at == id))
+        })
+    }
+
+    /// Whether a client waits for the person to let it in.
+    pub(crate) fn asks_to_connect(&self) -> bool {
+        self.live_grant_prompt().is_some()
     }
 
     /// The live module that belongs where the panel of `plugin` is open.
@@ -1343,8 +1388,15 @@ impl Controller {
             }
         }
         self.publish_surfaces();
+        // The keys and the advice of modules come and go with them.
+        self.settle_layers();
         self.live.changed();
         self.bump();
+    }
+
+    /// Live modules, the latest last.
+    pub(crate) fn live_placed(&self) -> &[String] {
+        &self.live.placed
     }
 
     /// Forgets what sessions were last said to do with `name`, because it is no longer so.
@@ -1364,6 +1416,7 @@ impl Controller {
         self.live.saved.remove(name);
         self.extensions.earlier_timers.remove(name);
         self.live.placed.retain(|n| n != name);
+        self.forget_module_keys(name);
         if self.live.paused_panel.as_deref() == Some(name) {
             self.live.paused_panel = None;
         }
@@ -1505,7 +1558,7 @@ impl Controller {
         self.undo_change(i, Some(session))?;
         self.live.touch(session);
         self.live.sessions.acted(session, "undid a change".into());
-        if module.is_empty() {
+        if module.is_empty() || keys::session_of(&module).is_some() {
             return Ok(self.live_status(session));
         }
         match self.look(session, &module) {
@@ -1538,6 +1591,17 @@ impl Controller {
             }
             self.restore_live_style(&change.session, change.before);
             self.live.pulse(LivePulseTarget::Window, client);
+            return Ok(());
+        }
+        if keys::session_of(&name).is_some() {
+            self.drop_news_of(id);
+            let change = self.live.changes.remove(i);
+            if let Some(session) = self.live.sessions.get_mut(&change.session) {
+                session.activity.clear();
+            }
+            self.undo_live_keys(&change.session, id, &change.state);
+            self.live.pulse(LivePulseTarget::Window, client);
+            self.sweep_sessions();
             return Ok(());
         }
         if matches!(change.state, LiveChangeState::RolledBack(_)) {
@@ -1620,11 +1684,12 @@ impl Controller {
 
     /// The way out: everything live stops and leaves the window, and nothing can change
     /// until the person resumes. What the modules knew is kept.
-    fn pause_live(&mut self) {
+    pub(crate) fn pause_live(&mut self) {
         if self.live.paused {
             return;
         }
         self.live.paused = true;
+        self.live.personal.preview = None;
         self.live.paused_panel = self
             .sidebar_plugin
             .clone()
@@ -1635,7 +1700,7 @@ impl Controller {
         // A picker may have come from a live module, and a way out leaves nothing open.
         self.close_overlay();
         if let Some(name) = self.prompt.as_ref().map(|p| p.ui.plugin.clone())
-            && self.is_live(&name)
+            && self.asks_live(&name)
         {
             self.prompt = None;
             self.next_prompt();
@@ -1654,7 +1719,7 @@ impl Controller {
         self.status(Severity::Info, "Live changes paused");
     }
 
-    fn resume_live(&mut self) {
+    pub(crate) fn resume_live(&mut self) {
         if !self.live.paused {
             return;
         }
@@ -1711,7 +1776,13 @@ impl Controller {
 
     /// What the window's own controls ask for. Nothing a plugin draws can send these.
     pub(crate) fn live_command(&mut self, cmd: LiveCmd) {
-        if self.live.ui.is_none() {
+        // What the person restyles themselves needs no live session.
+        let own = match &cmd {
+            LiveCmd::Style(_) | LiveCmd::Unset(_) => true,
+            LiveCmd::Keep { module } => module.as_deref() == Some(""),
+            _ => false,
+        };
+        if self.live.ui.is_none() && !own {
             return;
         }
         match cmd {
@@ -1739,7 +1810,10 @@ impl Controller {
             }
             LiveCmd::Undo { to } => self.undo_live_changes(to),
             LiveCmd::Pause => self.pause_live(),
+            LiveCmd::Resume if self.suspended() => self.end_suspension(true),
             LiveCmd::Resume => self.resume_live(),
+            LiveCmd::Style(edit) => self.edit_style(*edit),
+            LiveCmd::Unset(patch) => self.unset_config_style(&patch),
             LiveCmd::Review { module } => self.review_permission(&module),
             LiveCmd::EnterPrompt => self.enter_prompt(),
             LiveCmd::PutAside => self.put_prompt_aside(),
@@ -1778,9 +1852,26 @@ impl Controller {
             "keep" if rest.trim() == "look" => self.live_command(LiveCmd::Keep {
                 module: Some(String::new()),
             }),
+            "keep" if rest.trim() == "keys" => self.live_command(LiveCmd::Keep {
+                module: Some(LIVE_KEYS.to_owned()),
+            }),
             "keep" => {
-                self.live_command(LiveCmd::Keep { module: None });
-                if !self.live_style().is_empty() {
+                // The same as the button, for what there is by now.
+                self.publish_live();
+                let keep = self.live.ui.as_ref().and_then(|ui| ui.to_keep());
+                let kept = |what: &str| {
+                    matches!(&keep, Some(LiveCmd::Keep { module: Some(kept) }) if kept == what)
+                };
+                let (look, keys) = (kept(""), kept(LIVE_KEYS));
+                if keep.is_none() && self.plugins.live_modules().is_empty() {
+                    self.status(Severity::Info, "No live change to keep");
+                }
+                self.live_command(keep.unwrap_or(LiveCmd::Keep { module: None }));
+                if !keys && self.has_live_keys() {
+                    let how = "Type :live keep keys to write them to config.mr.";
+                    self.toast("info", "The keys are not kept", how);
+                }
+                if !look && !(self.live_style().is_empty() && self.live_sheet().is_empty()) {
                     let how = "Type :live keep look to write it to config.mr.";
                     self.toast("info", "The look is not kept", how);
                 }
@@ -1788,7 +1879,7 @@ impl Controller {
             "end" => self.live_command(LiveCmd::End { session: None }),
             _ => self.status(
                 Severity::Info,
-                "Usage: :live [ask TEXT|edit [NAME]|undo|pause|resume|keep|keep look|end]",
+                "Usage: :live [ask TEXT|edit [NAME]|undo|pause|resume|keep|keep look|keep keys|end]",
             ),
         }
     }
@@ -1814,11 +1905,11 @@ impl Controller {
             return None;
         }
         let request = self.next_live_request()?;
-        let live = self.plugins.plugin(&request.name)?.live()?;
+        let session = self.session_that_asks(&request.name)?;
         let client = if self.head_is_yours(&request.name) {
             String::new()
         } else {
-            self.live.sessions.client(&live.session)
+            self.live.sessions.client(session)
         };
         Some(LivePermission {
             module: request.name,
@@ -1829,7 +1920,22 @@ impl Controller {
     /// What waits for the person's permission in live modules.
     fn live_requests(&self) -> impl Iterator<Item = ApprovalRequest> {
         let waiting = self.plugins.pending_approvals().into_iter();
-        waiting.filter(|r| self.is_live(&r.name) && !self.live.work.approving(&r.name))
+        waiting
+            .filter(|r| self.is_live(&r.name) && !self.live.work.approving(&r.name))
+            .chain(self.key_requests())
+    }
+
+    /// Whether question `name` is about something live: a module, or the keys of a session.
+    pub(crate) fn asks_live(&self, name: &str) -> bool {
+        keys::session_of(name).is_some() || self.is_live(name)
+    }
+
+    /// The session behind live question `name`.
+    fn session_that_asks<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        let of = keys::session_of(name).unwrap_or(name);
+        let live = self.plugins.plugin(of).and_then(|p| p.live());
+        live.map(|live| &*live.session)
+            .or_else(|| keys::session_of(name))
     }
 
     /// What the next prompt about a live change asks for.
@@ -1883,7 +1989,7 @@ impl Controller {
             // The person just said yes, and it is starting.
             return false;
         }
-        !self.is_live(&request.name)
+        !self.asks_live(&request.name)
             || (!self.live.paused
                 && !self.live.opened.iter().any(|q| q.is(request))
                 && self.typing_paused()
@@ -1948,8 +2054,16 @@ impl Controller {
             self.prompt = None;
             self.bump();
         }
+        if let Some(state) = &self.prompt
+            && let Some(of) = keys::session_of(&state.ui.plugin)
+            && self.key_request(of).as_ref() != Some(&state.request)
+        {
+            self.prompt = None;
+            self.bump();
+        }
         if !self.live.opened.is_empty() {
-            let waiting = self.plugins.pending_approvals();
+            let mut waiting = self.plugins.pending_approvals();
+            waiting.extend(self.key_requests());
             let opened = &mut self.live.opened;
             opened.retain(|q| waiting.iter().any(|r| q.is(r)));
         }
@@ -2152,6 +2266,7 @@ impl Controller {
             };
         }
         let _ = write!(text, "Theme: {}", self.theme_id);
+        text.push_str(&self.sheet_outline(session));
         text
     }
 

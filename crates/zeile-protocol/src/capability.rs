@@ -56,10 +56,16 @@ pub enum CapabilityKind {
     ReadWorkspaceFiles,
     /// Fetch HTTPS addresses the user listed for this plugin, in the background.
     FetchWeb,
+    /// Give keys another meaning everywhere (`Extensions.keys`).
+    BindKeys,
+    /// Run code before, after or instead of built-in commands (`Extensions.advice`).
+    AdviseCommands,
+    /// Draw the command palette, the `:` line or a text prompt (`popup`).
+    ReplaceInputChrome,
 }
 
 impl CapabilityKind {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 23] = [
         Self::ReadBuffer,
         Self::ReadWorkspaceMetadata,
         Self::ReadTerminal,
@@ -80,6 +86,9 @@ impl CapabilityKind {
         Self::SignalPlugins,
         Self::ReadWorkspaceFiles,
         Self::FetchWeb,
+        Self::BindKeys,
+        Self::AdviseCommands,
+        Self::ReplaceInputChrome,
     ];
 
     /// Whether this capability changes editor, repository, or machine state. The external
@@ -101,6 +110,7 @@ impl CapabilityKind {
                 | Self::SignalPlugins
                 | Self::ReadWorkspaceFiles
                 | Self::FetchWeb
+                | Self::AdviseCommands
         )
     }
 
@@ -127,6 +137,9 @@ impl CapabilityKind {
             Self::SignalPlugins => "Signal other plugins",
             Self::ReadWorkspaceFiles => "Read allowed workspace files",
             Self::FetchWeb => "Fetch allowed web addresses",
+            Self::BindKeys => "Change keys",
+            Self::AdviseCommands => "Change built-in commands",
+            Self::ReplaceInputChrome => "Draw where you type commands",
         }
     }
 
@@ -186,6 +199,15 @@ impl CapabilityKind {
             }
             Self::FetchWeb => {
                 "Can download web pages and data with HTTPS GET, but only from the addresses you list for it in data-access.toml. It sends no cookies or passwords and follows no redirects."
+            }
+            Self::BindKeys => {
+                "Can give the keys listed here another meaning. Saving, undo, Escape and the pause key always keep working."
+            }
+            Self::AdviseCommands => {
+                "Can run its own code before, after or instead of the built-in commands listed here. When that code fails or takes too long, the built-in command runs."
+            }
+            Self::ReplaceInputChrome => {
+                "Can draw the command palette, the command line or text prompts. Zeile still decides what a choice does and shows its real name."
             }
         }
     }
@@ -512,11 +534,20 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         CapabilityKind::FetchWeb,
         "fetch HTTPS addresses you allowed in the background",
     ),
+    ext(
+        "editor.call_original",
+        CapabilityKind::AdviseCommands,
+        "run the built-in command it stands in for",
+    ),
 ];
 
-/// Look up a qualified extern name.
+/// Look up a qualified extern name, or a declared reach such as `"keys:C-j"`
+/// ([`crate::Extensions::declared_reaches`]).
 pub fn capability_of(extern_name: &str) -> Option<&'static ExternCapability> {
-    EDITOR_EXTERNS.iter().find(|c| c.name == extern_name)
+    EDITOR_EXTERNS
+        .iter()
+        .find(|c| c.name == extern_name)
+        .or_else(|| crate::overrides::declared_capability(extern_name))
 }
 
 /// Union of the externs a set of exports can reach, grouped by capability.
@@ -562,6 +593,21 @@ impl CapabilitySummary {
         )
     }
 
+    /// Union of `export_reaches` over `exports` plus keys and advice declared in
+    /// `extensions` ([`crate::Extensions::declared_reaches`]).
+    pub fn for_plugin(program: &Program, exports: &[&str], extensions: &crate::Extensions) -> Self {
+        let calls = exports
+            .iter()
+            .filter_map(|export| export_reaches(program, export))
+            .flatten();
+        Self::from_reaches(calls.chain(extensions.declared_reaches()))
+    }
+
+    /// [`Self::for_plugin`] for a compiled plugin module.
+    pub fn for_module(module: &crate::CompiledModule, exports: &[&str]) -> Self {
+        Self::for_plugin(&module.program, exports, &module.extensions)
+    }
+
     /// No reachable host calls at all (required for `config.mr`).
     pub fn is_pure(&self) -> bool {
         self.externs.is_empty() && self.unknown.is_empty()
@@ -595,6 +641,15 @@ impl CapabilitySummary {
                 .iter()
                 .filter(|c| c.kind == kind && self.externs.contains(c.name))
                 .collect();
+            let declared: Vec<String> = self
+                .externs
+                .iter()
+                .filter(|name| capability_of(name).is_some_and(|c| c.kind == kind))
+                .filter_map(|name| crate::overrides::describe_declared(name))
+                .collect();
+            if !declared.is_empty() {
+                lines.push(format!("{}: can {}", kind.title(), declared.join(", ")));
+            }
             if members.is_empty() {
                 continue;
             }

@@ -23,7 +23,7 @@ Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter.
 
 To ask another agent, press `Tab`, choose it with `Up` and `Down`, and press Enter. You can also click the name of the agent in the field. The list has the installed agents that can change the window. Your choice is for the next request, and later requests go to the agent you asked last. If you choose a new default provider in Agent Studio, it gets the next request too.
 
-What an agent made belongs to its thread, and no other agent can change it. When you ask another one, Zeile starts a new thread for it and hands over the panels and the list of changes. It does not hand over what you allowed: a panel that may edit your text or run commands stops, and Zeile asks you again. A panel may also know something it read with such a permission, for example text from your terminal. The new agent then sees the code of the panel, but not what it shows or stored. To change that panel it has to ask you for the same permission first. It can also remove the panel or build another one. The new agent also has to read code you wrote yourself before it can replace it. **Live** then goes off in the first thread. Zeile does this only when you ask, and never while the first agent works. Let it finish or choose **Stop** first.
+What an agent made belongs to its thread, and no other agent can change it. When you ask another one, Zeile starts a new thread for it and hands over the panels and the list of changes. It does not hand over the [keys](#try-a-key) or what you allowed: a panel that may edit your text or run commands stops, and Zeile asks you again. A panel may also know something it read with such a permission, for example text from your terminal. The new agent then sees the code of the panel, but not what it shows or stored. To change that panel it has to ask you for the same permission first. It can also remove the panel or build another one. The new agent also has to read code you wrote yourself before it can replace it. **Live** then goes off in the first thread. Zeile does this only when you ask, and never while the first agent works. Let it finish or choose **Stop** first.
 
 An empty field has a few ideas that fit the open file. Choose one with `Down` and Enter, or click it. It goes into the field, so you can change it first. Press Enter again to send it. `Up` brings back what you asked before in this window, and `Down` returns to what you were writing.
 
@@ -186,13 +186,16 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | --- | --- | --- |
 | **Undo** | Takes back the last change: code, saved state and place. To go back further, click an older change in the bar and choose the button that undoes the newer ones. | `:live undo` |
 | **Edit code** | Opens the code of a module in a tab, so that you can [change it yourself](#edit-the-code-yourself). | `:live edit todos` |
-| **Pause** | Hides and stops all live modules and look changes, and refuses new ones. Your files are not affected. | `:live pause` |
+| **Pause** | Hides and stops all live modules, look changes and keys, and refuses new ones. Your files are not affected. | `:live pause` |
 | **Resume** | Brings them back. | `:live resume` |
-| **Keep** | Turns live modules into plugins after you approve them. Nothing is written to your plugins folder before that. If only the look changed, it writes that to `config.mr`. If both changed, it asks about the modules first and then offers **Keep the look**. | `:live keep` |
+| **Keep** | Turns live modules into plugins after you approve them. Nothing is written to your plugins folder before that. If only the look changed, it writes that to `config.mr`, and if only keys changed, it writes those. If the look changed too, it asks about the modules first and then offers **Keep the look**. | `:live keep` |
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
+| **Keep the keys** | Writes the keys a client bound to `keybindings` in `config.mr`. A key that does not work now, or would not do the same from there, is left out, and Zeile names it. Click a change of keys in the bar to find this button. | `:live keep keys` |
 | **End** | Stops the agents, disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
-`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click, the command, or Enter in the Ask field once you typed a wish.
+`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) works at any time and in every window, also while Zeile asks you something. It switches off the styles, keys, command changes and popups of every plugin and pauses live changes. What you set in `config.mr` stays. While plugins are off, nothing they show takes your keys, so you can always edit your text. A panel in the sidebar still works when you go to it yourself, with a click or `F6`. Use it when something gets in your way. It also ends a [plugin mode](editing-layers.md) and a typing filter, which you start again yourself. Press it again to bring everything else back. If live changes were paused before, they stay paused. If a client is just asking to connect, this also denies it.
+
+**Resume**, `:live resume`, or Enter in the Ask field once you typed a wish also bring everything back.
 
 `:live end` ends at once, without a second question.
 
@@ -201,6 +204,31 @@ If you wrote `config.mr` yourself, Zeile does not edit it. **Keep** then shows y
 To put a panel aside without removing it, [close it](layout.md#close-a-panel-and-open-it-again) with the `x` in its header or with “Close panel” in the command palette. The module keeps running, and its changes stay in the bar. Search for “Open panel” to get it back. New versions of the module do not open it. Zeile tells the agent that you closed it.
 
 A live module stays when its client disconnects. You can still undo, keep or end it.
+
+## Try a key
+
+A client can bind keys for as long as its session lasts. Type this at the `zeile live` prompt, or ask an agent for it:
+
+```text
+zeile> :bind C-y toggle_zen_mode
+zeile> :bind insert:C-j move_down
+zeile> :bind g k move_up
+zeile> :bind C-y null
+```
+
+A key counts in normal mode unless you put `insert:` or `select:` in front. The command is one you could write in `keybindings`, or `MODULE:COMMAND` for a command of a live module. `null` gives the key back. `:api bind` followed by a word searches the commands and says which ones are sealed.
+
+A key that did nothing before works at once. If a key already does something, Zeile asks you first and shows the key, what it does now and what it would do. The shortcuts for copy, cut and paste count too.
+
+Zeile also asks about a free key when its command matters more than the key. That is a command that [cannot be taken](overrides.md#what-cannot-be-taken), such as undo or quit, one that throws unsaved changes away, and a command that can run something of a plugin the client did not make. `plugin_mode` and `plugin_key_action` can do that as well. The question names the command.
+
+Your yes holds until you undo the change or end the session. If you hand the work to another agent, the keys go.
+
+When a module goes, the keys that ran its commands do again what they did before. They are not kept either. If the client adds the module again, they work again.
+
+Your yes is only about what you were shown. If you later bind the same key in `config.mr`, choose another keymap or add a plugin that uses it, the key does what you set up. Zeile then asks whether the client may take it again. The other keys of the client go on. This is the same for the keys of a live module.
+
+A client cannot take `Escape`, or a key that saves, undoes, deletes a character, quits, opens the command palette or gives you back a working Zeile. If one key of a request is wrong, none of them changes.
 
 ## Change something you kept
 
@@ -236,7 +264,7 @@ Your edits last as long as the module. To have them next time, choose **Keep**. 
 
 You choose one of two answers when a client connects.
 
-- **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
+- **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, [bind most keys that did nothing before](#try-a-key), move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
 - **Allow the interface and text edits.** The same, and its buttons may edit open files when you press them.
 
 You can allow a client less when it connects again, or switch a thread in Agent Studio to **Window**. That also counts for what it made before. A module that edits text then stops, and Zeile asks you whether it may go on. Until you say yes, the client does not see what the module shows either. If you say no, the version before it comes back. Your no counts for one version, even when the one before has the same code. If that one needs your permission too, Zeile asks you about it next. The module goes when there is no earlier version.
@@ -248,6 +276,7 @@ If you choose **Deny**, Zeile refuses that client for 20 seconds without asking 
 Some things need another answer from you for each module:
 
 - edit an open file, if you allowed the interface only
+- change what a key or a built-in command does
 - read other files, fetch a web page, or read a terminal, a pull request or an agent's conversation
 - run something in a terminal, change Git or a pull request, or switch the project
 - send a signal to an installed plugin
@@ -259,6 +288,8 @@ You can answer in three ways:
 - Click **Deny** or **Allow** in the window.
 - Press `F6` while the window is open. Now it has the keyboard.
 - Choose **Review** in the live bar. This opens the window with the keyboard in it.
+
+The window names every key, command and popup it is about. If the list is long, scroll it, or press `Page Up` and `Page Down`.
 
 With the keyboard in the window, **Deny** is selected first. Choose with `Tab` or the arrow keys, wait half a second and press Enter. If you press Enter too early, your choice stays and the half second starts again. `Escape` closes the window without an answer, and the question waits in the bar. Letters do nothing there.
 
@@ -272,7 +303,19 @@ It can change the theme, the fonts and their size, the line numbers and indent g
 
 The settings for `:style` are `theme`, `minimal_chrome`, `zen_width`, `caret_glide`, `font_family`, `ui_font_family`, `font_size`, `line_height_pct`, `ligatures`, `nerd_font`, `line_numbers`, `relative_numbers`, `indent_guides`, `markdown_live_conceal`, `layout.toolbar`, `layout.status`, `layout.tabs`, `layout.breadcrumb`, `layout.sidebar`, `layout.sidebar_width`, `layout.sidebar_height` and `layout.rail_switcher`. The value `null` restores your own.
 
-Clients connect through a socket in a private folder that only your user account can open. It is not reachable over the network. A program that already runs as you can still ask, so check the name and the code before you allow a client. If a new client uses the name of an earlier one, the window says which modules it would take over. It also names everything you allowed them before, with the modules in brackets, such as “Already allowed: change your text (mark, notes), read your terminal (log).” A yes leaves that allowed. Code you wrote yourself stays safe: the new client has to read it before it can replace it.
+A client can also restyle one part of the window, such as the caret or the status line, and change a colour everywhere at once:
+
+```sh
+zeile live style editor.caret:insert shape=bar width=3
+zeile live style status height=30 'bg=$accent/20'
+zeile live style '$accent' '#ff8800'
+```
+
+The part comes first, with a state behind the colon if you want only that one. `$accent` is the accent colour of your theme, and `$accent/20` is the same at 20 % opacity. `null` takes something back: one property with `zeile live style status height=null`, everything you set for a part with `zeile live style status null`, or a colour with `zeile live style '$accent' null`. What you take back looks as it did without your change. `zeile live api style` lists every part with its states and what you can change, and `zeile live look` shows what this client restyled. If one part of a request is wrong, nothing changes and the answer says what to fix.
+
+Styles stack. The theme comes first, then `config.mr`, then plugins as `config.mr` lists them, then live sessions in the order they changed the look, then what you change yourself in the [Style view](inspect.md#change-how-a-part-looks). The later one wins. A rule for a state, such as `editor.caret:insert`, wins over one for the part in general.
+
+Clients connect through a socket in a private folder that only your user account can open. It is not reachable over the network. A program that already runs as you can still ask, so check the name and the code before you allow a client. If a new client uses the name of an earlier one, the window says which modules it would take over. It also names everything you allowed them before, with the modules in brackets, such as “Already allowed: change your text (mark, notes), read your terminal (log).” Keys are all listed, such as “change what these keys do: `C-y`, `C-j` in insert mode (2 keys)”. A yes leaves that allowed. Code you wrote yourself stays safe: the new client has to read it before it can replace it.
 
 ## When something goes wrong
 

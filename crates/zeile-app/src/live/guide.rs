@@ -13,7 +13,8 @@ pub(crate) const GUIDE: &str = include_str!("guide.md");
 pub(crate) const INSTRUCTIONS: &str = "\
 These tools change the Zeile text editor in front of the person while they keep using it. \
 Use them when asked to add, change or restyle something in Zeile: a panel, a status item, \
-a timer, marks in the text, the theme.
+a timer, marks in the text, the theme, a colour, the caret, a key. For looks alone \
+zeile_style is enough, without a module.
 
 You send modules written in Morrow, a small typed language you probably do not know. Before \
 your first module call zeile_api without a query: it returns a short guide with complete \
@@ -192,6 +193,15 @@ pub(crate) fn api(query: &str) -> String {
     if words.is_empty() {
         return GUIDE.to_owned();
     }
+    if let ["bind", rest @ ..] = &words[..] {
+        return commands(rest);
+    }
+    if let Some(("style" | "styles", part)) = query
+        .split_once(char::is_whitespace)
+        .or((words.len() == 1).then_some((words[0], "")))
+    {
+        return style_api(part.trim());
+    }
     let hits = search(&words);
     if hits.is_empty() {
         let names: Vec<&str> = ITEMS.iter().map(|item| item.name.as_str()).collect();
@@ -212,6 +222,59 @@ pub(crate) fn api(query: &str) -> String {
         text.push_str(&rest.join(", "));
     }
     text.trim_end().to_owned()
+}
+
+/// What can be restyled: the parts with `asked` in their name, also when it is written as
+/// several words or with a state.
+fn style_api(asked: &str) -> String {
+    let words: Vec<&str> = asked
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let found = [
+        words.join("."),
+        words.first().copied().unwrap_or_default().to_owned(),
+    ]
+    .iter()
+    .map(|part| zeile_protocol::style_reference(part))
+    .find(|found| !found.is_empty());
+    found.unwrap_or_else(|| {
+        let parts: Vec<&str> = zeile_protocol::Part::ALL.iter().map(|p| p.id()).collect();
+        format!(
+            "No part has `{asked}` in its name. These exist: {}",
+            parts.join(", ")
+        )
+    })
+}
+
+/// What the list says about a sealed command.
+const SEALED: &str = " (sealed)";
+
+/// The commands a key can run that fit all of `words`.
+fn commands(words: &[&str]) -> String {
+    let fits = |line: &String| {
+        let line = line.to_lowercase();
+        words.iter().all(|word| line.contains(word))
+    };
+    let lines: Vec<String> = zeile_core::CommandId::all()
+        .map(|command| {
+            let sealed = if command.is_sealed() { SEALED } else { "" };
+            format!("{}: {}{sealed}", command.name(), command.description())
+        })
+        .filter(fits)
+        .collect();
+    if lines.is_empty() {
+        return "No command fits. `bind` alone lists all of them.".into();
+    }
+    let mut text = format!("Commands a key can run:\n{}", lines.join("\n"));
+    if lines.iter().any(|line| line.ends_with(SEALED)) {
+        text.push_str(
+            "\n\nA sealed command always works as it is. Another key may run it once the person \
+             agrees, but no plugin and no client can put `advice` around it or take the keys \
+             it has.",
+        );
+    }
+    text
 }
 
 /// The items that fit `words`, best first.
@@ -395,6 +458,20 @@ test "syntax" {
         assert!(!api("agent command setting").contains("Setting `agent_command`"));
         for query in ["a", "e", "node", "editor list string"] {
             assert!(api(query).len() < MAX_ANSWER + 4096, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_search_for_commands_says_which_are_sealed() {
+        let save = api("bind save");
+        assert!(save.contains("\nsave: ") && save.contains(SEALED), "{save}");
+        assert!(save.contains("no plugin and no client"), "{save}");
+        let down = api("bind move_down");
+        assert!(down.contains("\nmove_down: ") && !down.contains("sealed"));
+        for line in api("bind").lines().skip(1).filter(|l| l.contains(": ")) {
+            let name = line.split(": ").next().unwrap();
+            let command = zeile_core::CommandId::from_name(name).unwrap();
+            assert_eq!(command.is_sealed(), line.ends_with(SEALED), "{line}");
         }
     }
 

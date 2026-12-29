@@ -64,14 +64,30 @@ pub(crate) fn reflow(e: El) -> El {
     e.motion(for_snap(REFLOW))
 }
 
+/// The spring for a caret glide: `motion_ms: Some(0)` jumps, `Some(ms)` glides in `ms`
+/// milliseconds, and `None` keeps `glide` (the `caret_glide` setting).
+#[must_use]
+pub(crate) fn caret_spring(glide: bool, motion_ms: Option<u16>) -> Option<Spring> {
+    match motion_ms {
+        Some(0) => None,
+        Some(ms) => Some(Spring::new(f32::from(ms) / 1000.0, 0.0)),
+        None => glide.then_some(CARET),
+    }
+}
+
 /// The caret element: glides to its next cell when `glide` is on, jumps otherwise.
 pub(crate) fn caret(e: El, id: &str, glide: bool) -> El {
-    if glide {
-        e.matched(id.to_owned())
+    caret_styled(e, id, glide, None)
+}
+
+/// The caret element with an optional `editor.caret` `motion_ms` override.
+pub(crate) fn caret_styled(e: El, id: &str, glide: bool, motion_ms: Option<u16>) -> El {
+    match caret_spring(glide, motion_ms) {
+        Some(spring) => e
+            .matched(id.to_owned())
             .matched_in_place()
-            .matched_motion(Anim::from(for_snap(CARET)))
-    } else {
-        e
+            .matched_motion(Anim::from(for_snap(spring))),
+        None => e,
     }
 }
 
@@ -83,3 +99,19 @@ const _: () = {
     assert!(REFLOW.bounce.abs() < f32::EPSILON);
     assert!(POP.bounce > 0.0 && MORPH.bounce > 0.0);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caret_motion_ms_overrides_glide_setting() {
+        assert_eq!(caret_spring(true, None), Some(CARET));
+        assert_eq!(caret_spring(false, None), None);
+        assert_eq!(caret_spring(true, Some(0)), None);
+        assert_eq!(caret_spring(false, Some(0)), None);
+        let custom = caret_spring(false, Some(80)).expect("custom glide");
+        assert!((custom.duration - 0.08).abs() < 1e-6);
+        assert!(custom.bounce.abs() < f32::EPSILON);
+    }
+}

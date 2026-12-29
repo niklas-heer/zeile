@@ -27,7 +27,7 @@ use crate::controller::Controller;
 /// How long opening the Config Studio waits for a font discovery still in flight.
 const FONT_WAIT: Duration = Duration::from_secs(2);
 /// The toast title after a hand-written `config.mr` was copied aside.
-pub(crate) const BACKUP_TOAST: &str = "Backed up custom config.mr to config.mr.bak";
+pub(crate) const BACKUP_TOAST: &str = "Backed up your own config.mr";
 
 /// What the resolved preferences follow: the config, the installed fonts, and what live
 /// sessions lay over both.
@@ -55,18 +55,43 @@ pub(crate) struct ConfigStudio {
 
 /// Whether the file at `path` is exactly what Zeile would render (a missing file counts:
 /// nothing hand-written can be lost).
-fn config_is_generated(path: &Path) -> bool {
+pub(crate) fn config_is_generated(path: &Path) -> bool {
     std::fs::read_to_string(path).map_or(true, |source| is_rendered_config_mr(&source))
 }
 
-/// `config.mr` → `config.mr.bak`, next to it.
-fn backup_path(path: &Path) -> PathBuf {
+/// `config.mr` → `config.mr.bak`, next to it, then `config.mr.bak2` and so on.
+fn backup_path(path: &Path, nth: usize) -> PathBuf {
     let mut name = path
         .file_name()
         .map(std::ffi::OsStr::to_os_string)
         .unwrap_or_default();
     name.push(".bak");
+    if nth > 1 {
+        name.push(nth.to_string());
+    }
     path.with_file_name(name)
+}
+
+/// Writes `text` to a backup of `path` of its own, unless one holds the same already. No
+/// backup is ever replaced. Returns the file when it is new.
+fn back_up(path: &Path, text: &str) -> Result<Option<PathBuf>, String> {
+    use std::io::Write as _;
+    let mut nth = 1;
+    loop {
+        let backup = backup_path(path, nth);
+        let failed = |e| format!("could not back up to {}: {e}", backup.display());
+        match std::fs::File::create_new(&backup) {
+            Ok(mut file) => {
+                file.write_all(text.as_bytes()).map_err(failed)?;
+                return Ok(Some(backup));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(failed(e)),
+            Err(_) if std::fs::read(&backup).is_ok_and(|old| old == text.as_bytes()) => {
+                return Ok(None);
+            }
+            Err(_) => nth += 1,
+        }
+    }
 }
 
 /// `path` with the home directory written as `~`.
@@ -274,8 +299,8 @@ impl Controller {
         !editing && unchanged
     }
 
-    /// Copies a hand-written `config.mr` to `config.mr.bak` once, before Zeile rewrites
-    /// the file. A backup that cannot be written stops the rewrite.
+    /// Copies a hand-written `config.mr` to a backup beside it, before Zeile rewrites the
+    /// file. A backup that cannot be written stops the rewrite.
     fn backup_handwritten_config(&mut self, path: &Path) -> Result<(), String> {
         let Ok(existing) = std::fs::read_to_string(path) else {
             return Ok(());
@@ -283,13 +308,9 @@ impl Controller {
         if is_rendered_config_mr(&existing) {
             return Ok(());
         }
-        let backup = backup_path(path);
-        if backup.exists() {
-            return Ok(());
+        if let Some(backup) = back_up(path, &existing)? {
+            self.toast("info", BACKUP_TOAST, &display_path(&backup));
         }
-        std::fs::write(&backup, existing)
-            .map_err(|e| format!("could not back up to {}: {e}", backup.display()))?;
-        self.toast("info", BACKUP_TOAST, &display_path(&backup));
         Ok(())
     }
 
@@ -578,6 +599,7 @@ impl Controller {
             || "config.mr (built-in defaults, this session only)".to_owned(),
             display_path,
         );
+        view.was_handwritten |= view.is_handwritten_source;
         view.is_handwritten_source = !self.config_studio.generated;
         view.mono_fonts = fonts.mono.iter().map(font_option).collect();
         view.ui_fonts = fonts.ui.iter().map(font_option).collect();

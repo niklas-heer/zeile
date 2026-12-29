@@ -80,7 +80,11 @@ impl LiveScope {
             | CapabilityKind::WriteForge
             | CapabilityKind::SignalPlugins
             | CapabilityKind::ReadWorkspaceFiles
-            | CapabilityKind::FetchWeb => LiveRule::Ask,
+            | CapabilityKind::FetchWeb
+            // The host leaves out keys that did nothing before, so a question names real loss.
+            | CapabilityKind::BindKeys
+            | CapabilityKind::AdviseCommands
+            | CapabilityKind::ReplaceInputChrome => LiveRule::Ask,
             CapabilityKind::Agent | CapabilityKind::ManagePlugins => LiveRule::Refused,
         }
     }
@@ -101,6 +105,22 @@ impl LiveScope {
             }
         }
         review
+    }
+
+    /// Like [`Self::review`], leaving `free_keys` (key reaches such as `"keys:g x"` that
+    /// did nothing before) out of [`LiveReview::ask`]. Non-key reaches in `free_keys` are
+    /// ignored.
+    pub fn review_with_free_keys(
+        self,
+        caps: &CapabilitySummary,
+        free_keys: &BTreeSet<String>,
+    ) -> LiveReview {
+        let asked = CapabilitySummary::from_reaches(caps.externs.iter().filter(|name| {
+            !(free_keys.contains(*name)
+                && crate::capability_of(name)
+                    .is_some_and(|cap| cap.kind == CapabilityKind::BindKeys))
+        }));
+        self.review(&asked)
     }
 }
 
@@ -183,7 +203,20 @@ pub enum LiveRequest {
     },
     /// Change appearance and layout settings for this session, by settings-catalog id.
     /// `null` restores the person's own value.
-    Style { settings: BTreeMap<String, Value> },
+    Style {
+        #[serde(default)]
+        settings: BTreeMap<String, Value>,
+        /// Folded into what this session already styled ([`crate::StyleSheet::patch`]): an
+        /// empty token value and a rule without properties take back what they name, and
+        /// `clear` in a rule takes back single properties: `{"part": "status", "clear":
+        /// ["height"]}`.
+        #[serde(default, skip_serializing_if = "crate::StyleSheet::is_empty")]
+        sheet: crate::StyleSheet,
+    },
+    /// Bind keys for this session, as `"[mode:]keys"` to a command. `null` gives the key back.
+    Bind {
+        keys: BTreeMap<String, Option<String>>,
+    },
     /// Evaluate a Morrow expression against the running editor, without writes. With
     /// `module`, its functions are in scope and `state` is its current state.
     Eval {
@@ -251,12 +284,21 @@ pub struct LiveStatus {
     pub modules: Vec<LiveModuleSummary>,
     /// Settings this session overrides.
     pub style: BTreeMap<String, Value>,
+    /// Tokens and rules of this session.
+    #[serde(default, skip_serializing_if = "crate::StyleSheet::is_empty")]
+    pub sheet: crate::StyleSheet,
     /// The person paused live changes. Calls that change something are refused until they
     /// resume.
     pub paused: bool,
     /// Plugins the person kept from a live session. A session may change them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<LiveKept>,
+    /// Keys this session bound.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, String>,
+    /// Keys that would take something away, and wait for the person's permission.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys_waiting: BTreeMap<String, String>,
 }
 
 /// A plugin the person kept. Putting a change under its name, with `generation` as the
@@ -457,6 +499,23 @@ mod tests {
         let text = serde_json::to_string(&call).unwrap();
         assert!(!text.contains('\n'));
         assert_eq!(serde_json::from_str::<LiveCall>(&text).unwrap(), call);
+    }
+
+    #[test]
+    fn a_style_of_an_older_client_is_read_as_before() {
+        let read = |line: &str| match serde_json::from_str::<LiveCall>(line).unwrap().request {
+            LiveRequest::Style { settings, sheet } => (settings, sheet),
+            other => panic!("{other:?}"),
+        };
+        // As Zeile 1.8 sends it.
+        let (settings, sheet) =
+            read(r#"{"id":1,"op":"style","settings":{"font_size":16,"theme":null}}"#);
+        assert_eq!((settings.len(), sheet.is_empty()), (2, true));
+        // A rule without `clear` still takes back the whole part, and one with it does not.
+        let (_, sheet) = read(
+            r#"{"id":1,"op":"style","sheet":{"rules":[{"part":"status"},{"part":"tabs","clear":["height"]}]}}"#,
+        );
+        assert!(sheet.rules[0].is_empty() && !sheet.rules[1].is_empty());
     }
 
     #[test]

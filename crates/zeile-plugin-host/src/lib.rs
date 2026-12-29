@@ -9,6 +9,7 @@
 //! - [`prepare`](mod@prepare): compiling, starting and first rendering of a change on a worker.
 //! - [`live`]: modules a live session creates and changes while the editor runs.
 //! - [`outline`]: a plugin view as bounded text.
+//! - [`overrides`]: the keys and commands a plugin takes over.
 //! - [`config`]: pure `config.mr` evaluation with last-known-good fallback.
 //! - [`themes`]: pure standalone theme files (`~/.config/zeile/themes/*.mr`).
 //! - [`playground`]: pure expression evaluation, `editor` API discovery, and node-id jumps.
@@ -30,7 +31,9 @@ pub mod impact;
 mod kept;
 pub mod live;
 pub mod outline;
+pub mod overrides;
 pub mod playground;
+pub mod popup;
 pub mod prepare;
 pub mod profiling;
 pub mod regression;
@@ -63,6 +66,8 @@ pub use live::{
     ROLLBACK_WINDOW, eval_live,
 };
 pub use outline::{MAX_OUTLINE_BYTES, MAX_OUTLINE_NODES, outline_view};
+pub use overrides::{advised_command, binding_command, binding_target, plugin_layer};
+pub use popup::{POPUP_FUEL, POPUP_TIME, PopupRunner};
 pub use prepare::{PrepareError, PrepareJob, Prepared, prepare};
 pub use profiling::{
     FunctionHotspot, MAX_PROFILE_HOTSPOTS, PROFILE_FUEL_REGRESSION_PCT, PluginProfileSummary,
@@ -70,18 +75,18 @@ pub use profiling::{
 };
 pub use regression::{REGRESSION_FUEL_TOLERANCE_PCT, RegressionSummary, regression_check};
 pub use runner::{
-    PluginLimits, REPLAY_RING_CAPACITY, RUN_LOG_CAPACITY, ReplayEntry, ReplayEntrySummary,
-    ReplayRing, RunError, RunErrorKind, RunOutput, RunTelemetry, TranscriptCapture, run_export,
-    run_export_with,
+    ADVICE_FUEL, ADVICE_SLICE_FUEL, ADVICE_WALL, AdviceLimits, PluginLimits, REPLAY_RING_CAPACITY,
+    RUN_LOG_CAPACITY, ReplayEntry, ReplayEntrySummary, ReplayRing, RunError, RunErrorKind,
+    RunOutput, RunTelemetry, TranscriptCapture, run_export, run_export_with,
 };
 pub use sealed_state::{
     MAX_SEAL_KEY_ID_BYTES, SEAL_KEY_LEN, SEALED_STATE_WORKFLOW_PREFIX, SealKey, SealStateError,
     SealStatus, inspect_sealed_state, open_state, open_state_with_keys, seal_state,
 };
 pub use supervisor::{
-    ApprovalRequest, ApproveError, DenyOutcome, DispatchResult, LoadedPlugin, PluginOrigin,
-    PluginStatus, PluginSummary, PluginSupervisor, PluginTelemetry, PluginVersion, ReloadCommit,
-    ReloadOutcome, WorkDispatch,
+    ADVICE_FAULT_LIMIT, ADVICE_FAULT_WINDOW, AdviceRun, ApprovalRequest, ApproveError, DenyOutcome,
+    DispatchResult, LoadedPlugin, PluginOrigin, PluginStatus, PluginSummary, PluginSupervisor,
+    PluginTelemetry, PluginVersion, ReloadCommit, ReloadOutcome, WorkDispatch,
 };
 pub use themes::{
     LoadedTheme, MAX_THEME_DIR_ENTRIES, MAX_THEME_FILE_BYTES, MAX_THEME_FILES,

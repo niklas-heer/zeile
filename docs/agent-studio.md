@@ -82,6 +82,10 @@ Run `zeile doctor --json` to see which providers Zeile detects without printing 
 
 Only run trusted agents in projects you trust. They run on your machine with your user account. A worktree separates Git changes but does not isolate a process from your computer.
 
+When an agent asks for approval, the question appears above the message field with the exact command or path. Answer with **Approve** or **Deny**, or press `Alt+A` or `Alt+D`. In a small window the question opens over the rest.
+
+Zeile approves only what you could read. If something covers the command or the button, the first `Alt+A` only brings the question to the front, and the next one approves. A long command has its own scroll area. Scroll through all of it, or press `Alt+A` to go on page by page, before you can approve it. Invisible characters in a command are written out.
+
 The approval button handles requests an ACP agent sends to Zeile. Each CLI also has its own configuration. Pi’s print mode has no interactive approvals. In **Read only**, Zeile gives Pi only the read, grep, find and list tools. **Auto-Edit** adds editing and writing. Both modes disable extensions and MCP. [Live](#let-an-agent-change-the-window) adds only Zeile’s own tools. **Full** allows Pi’s configured tools, including the shell.
 
 ## Let an agent change the window

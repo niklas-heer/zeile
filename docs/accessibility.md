@@ -33,6 +33,23 @@ commands, such as the command palette.
 
 A focused text field keeps all typing. Escape or F6 leaves it. In the Ask field, Tab lists the agents that can get your request. The arrow keys choose one, and Enter takes it.
 
+## Changing the look
+
+You can restyle everything without a mouse. Press Ctrl+Shift+I (Cmd+Shift+I on macOS), then S.
+
+| Key | Action |
+| --- | --- |
+| Tab / Shift+Tab, then Enter | Choose a region of the window |
+| / | Find any part by name |
+| C | Find a named colour |
+| Up / Down, Page Up / Page Down | Move through the list. The text field keeps the focus, and a screen reader follows the chosen row |
+| Enter | Open the chosen part or colour |
+| Tab / Shift+Tab | Next or previous control in the card. The card scrolls to it |
+| Arrows | Change a focused number or colour slider |
+| Escape | Go back one step |
+
+The card always uses the plain theme, so you can read it whatever you change.
+
 ## Resizing the sidebar
 
 Focus the grip with F6 from the controls, or with Shift+F6 from the editor. Then:

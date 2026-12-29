@@ -14,8 +14,10 @@
 use rune::tok::TextStyle;
 use rune::{Align, Color, El, ScrollSpec, Span, Transition, Tx, col, el, row, text};
 use zeile_core::{KeyInput, LogicalKey};
+use zeile_protocol::{Part, PartState};
 
 use crate::chrome::{keycap, keycaps};
+use crate::consent;
 use crate::host::{
     GitBranchView, GitCheckOutcome, GitCommitComposer, GitCreateReviewComposer, GitDiffHunkView,
     GitDiffLine, GitDiffLineKind, GitLogView, GitPromptKind, GitPromptState, GitReviewCheckView,
@@ -28,6 +30,7 @@ use crate::metrics::CodeMetrics;
 use crate::motion;
 use crate::option_key::meta;
 use crate::state::UiState;
+use crate::style::{Look, Wear};
 use crate::theme::Theme;
 
 /// Height of the single-row top strip.
@@ -284,6 +287,20 @@ fn composer_key(c: &GitCommitComposer, key: KeyInput) -> Option<UiCommand> {
     }
 }
 
+/// Runs what a key of the workbench stands for. A yes to a discard only counts while the
+/// person sees what it is about, and with a key that was `meant` for it.
+pub(crate) fn run(s: &mut UiState, tx: &mut Tx, cmd: UiCommand, meant: bool) {
+    if cmd == git(GitWorkbenchCmd::ConfirmDiscard) {
+        if meant {
+            consent::yes(s, tx, consent::Kind::Discard, move |s, _| {
+                s.host.command(cmd);
+            });
+        }
+    } else {
+        s.host.command(cmd);
+    }
+}
+
 /// Keys while a prompt is open: confirm or cancel, or type its input.
 fn prompt_key(p: &GitPromptState, key: KeyInput) -> Option<UiCommand> {
     if let GitPromptKind::ConfirmDiscard { .. } = p.kind {
@@ -480,8 +497,17 @@ pub fn git_text(g: &GitWorkbenchView, text: &str) -> Option<UiCommand> {
 
 // ----- The canvas --------------------------------------------------------------------------
 
-/// The workbench, filling the body of a window `window_w` points wide.
-pub(crate) fn git_workbench(s: &UiState, t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
+/// The least height of a window that shows the keys below the workbench.
+const KEYBAR_MIN_H: f32 = 320.0;
+
+/// The workbench, filling the body of a `window`.
+pub(crate) fn git_workbench(
+    s: &UiState,
+    t: &Theme,
+    g: &GitWorkbenchView,
+    window: (f32, f32),
+) -> El {
+    let (window_w, window_h) = window;
     let m = s.metrics();
     let mut root = col()
         .key("git-workbench")
@@ -512,14 +538,17 @@ pub(crate) fn git_workbench(s: &UiState, t: &Theme, g: &GitWorkbenchView, window
                     diff_pane(t, m, g)
                 }),
         )
-        .child(keybar(t, g));
+        .children((window_h >= KEYBAR_MIN_H).then(|| keybar(t, g)));
     if g.show_help {
         root = root.child(help_sheet(t, g));
     }
     if let Some(c) = &g.composer {
         root = root.child(composer_modal(t, c));
     } else if let Some(p) = &g.prompt {
-        root = root.child(prompt_modal(t, p));
+        // The question before a discard is in [`discard_question`].
+        if !is_discard(p) {
+            root = root.child(prompt_modal(t, p));
+        }
     } else if let Some(c) = &g.create_review {
         root = root.child(create_review_modal(t, g, c));
     } else if let Some(c) = &g.submit_review {
@@ -597,8 +626,44 @@ impl TopStripLayout {
     }
 }
 
+/// How much wider than built the tabs and buttons of the strip are under a rule.
+fn strip_extra(t: &Theme, g: &GitWorkbenchView) -> f32 {
+    let press = t.look(Part::Button, None);
+    let badge = t.look(Part::Badge, None);
+    if press.is_plain() && badge.is_plain() {
+        return 0.0;
+    }
+    let tabs: f32 = GitWorkbenchTab::ALL
+        .iter()
+        .map(|&tab| {
+            let title = if tab == GitWorkbenchTab::Reviews {
+                g.reviews_title()
+            } else {
+                tab.label()
+            };
+            press.wider(title.chars().count(), 12.0, 9.0, 2, 6.0)
+                + badge.wider(2, 10.0, 5.0, 0, 0.0)
+        })
+        .sum();
+    let actions: f32 = ["Fetch", "Pull", "Push", "Commit"]
+        .iter()
+        .map(|label| press.wider(label.len(), 12.0, 9.0, 1, 6.0))
+        .sum();
+    tabs + actions + 2.0 * press.wider(0, 12.0, 6.0, 0, 0.0) + badge.wider(7, 11.0, 8.0, 0, 0.0)
+}
+
 fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
+    // Buttons that a rule makes wider leave the strip as if the window were narrower, so the
+    // branch keeps its name.
     let layout = TopStripLayout::for_width(window_w, g.busy.is_some());
+    let extra = strip_extra(t, g);
+    let grown = extra > 0.0;
+    let layout = if grown && window_w.is_finite() && window_w > 0.0 {
+        TopStripLayout::for_width((window_w - extra).max(1.0), g.busy.is_some())
+    } else {
+        layout
+    };
+    let badge = t.look(Part::Badge, None);
     let branch = if g.branch.is_empty() {
         "detached HEAD".to_owned()
     } else {
@@ -636,18 +701,20 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
         left = left.child(
             row()
                 .key("git-head-pill")
-                .h(22.0)
+                .tall(22.0, &badge)
                 .px(8.0)
                 .radius(6.0)
                 .center_y()
                 .shrink_by(0.0)
                 .fill(t.raised)
                 .border(1.0, t.hairline)
+                .wear(&badge)
                 .help(format!("HEAD {} {}", g.head_short, g.head_subject))
                 .child(
                     text(g.head_short.clone())
-                        .font(TextStyle::new(11.0, 650.0).mono())
+                        .font(badge.font(TextStyle::new(11.0, 650.0).mono()))
                         .color(t.caret)
+                        .ink(&badge)
                         .shrink_by(0.0)
                         .nowrap(),
                 ),
@@ -665,7 +732,10 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
         tabs = tabs.child(tab_segment(t, g, tab, layout.compact_tabs));
     }
     let mut right = row().key("git-actions").gap(3.0).center_y().justify_end();
-    if layout.stacked {
+    if grown && layout.stacked {
+        // Buttons a rule makes larger go on in the next line of a narrow window.
+        right = right.shrink_by(1.0).min_w(0.0).flex_wrap();
+    } else if layout.stacked {
         right = right.shrink_by(0.0);
     } else {
         // Grow equally with `git-head` to center `git-tabs` on wide windows while keeping
@@ -740,29 +810,28 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
             },
         ));
     if layout.stacked {
+        let primary = row()
+            .key("git-top-primary")
+            .w_full()
+            .min_h(STACKED_PRIMARY_H)
+            .py(3.0)
+            .shrink_by(0.0)
+            .px(layout.pad_x)
+            .gap(layout.section_gap)
+            .center_y();
+        let primary = if grown { primary.flex_wrap() } else { primary };
         col()
             .key("git-top")
             .w_full()
             .shrink_by(0.0)
             .fill(t.chrome)
             .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-            .child(
-                row()
-                    .key("git-top-primary")
-                    .w_full()
-                    .h(STACKED_PRIMARY_H)
-                    .shrink_by(0.0)
-                    .px(layout.pad_x)
-                    .gap(layout.section_gap)
-                    .center_y()
-                    .child(left)
-                    .child(right),
-            )
+            .child(primary.child(left).child(right))
             .child(
                 row()
                     .key("git-top-tabs")
                     .w_full()
-                    .h(STACKED_TABS_H)
+                    .min_h(STACKED_TABS_H)
                     .shrink_by(0.0)
                     .px(layout.pad_x)
                     .pb(6.0)
@@ -781,7 +850,9 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
         row()
             .key("git-top")
             .w_full()
-            .h(STRIP_H)
+            // Large buttons make the strip taller.
+            .min_h(STRIP_H)
+            .py(3.0)
             .shrink_by(0.0)
             .px(layout.pad_x)
             .gap(layout.section_gap)
@@ -844,9 +915,11 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab, compact: b
     } else {
         tab.label().to_owned()
     };
+    let look = t.look_on(Part::Button, on);
+    let badge = t.look(Part::Badge, None);
     let mut seg = row()
         .key(format!("git-tab-{}", tab.label().to_ascii_lowercase()))
-        .h(24.0)
+        .tall(24.0, &look)
         .px(if compact { 7.0 } else { 9.0 })
         .gap(if compact { 4.0 } else { 6.0 })
         .radius(6.0)
@@ -862,6 +935,7 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab, compact: b
             },
         )
         .hover_fill(if on { t.bg } else { t.float })
+        .wear(&look)
         .label(title.clone())
         .help(title.clone())
         .help_keys([tab.key().to_string()])
@@ -869,7 +943,8 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab, compact: b
         .child(
             text(tab.key().to_string())
                 .font(TextStyle::new(10.5, 700.0).mono())
-                .color(if on { t.accent } else { t.dim }),
+                .color(if on { t.accent } else { t.dim })
+                .ink(&look),
         )
         .child(
             text(title)
@@ -877,21 +952,24 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab, compact: b
                     "git-tab-title-{}",
                     tab.label().to_ascii_lowercase()
                 ))
-                .font(TextStyle::new(12.0, if on { 650.0 } else { 500.0 }))
+                .font(look.font(TextStyle::new(12.0, if on { 650.0 } else { 500.0 })))
                 .color(if on { t.text } else { t.muted })
+                .ink(&look)
                 .nowrap(),
         );
     if count > 0 {
         seg = seg.child(
             el().px(5.0)
-                .h(15.0)
+                .tall(15.0, &badge)
                 .radius(7.5)
                 .center()
                 .fill(if on { t.accent_soft } else { t.float })
+                .wear(&badge)
                 .child(
                     text(count.to_string())
-                        .font(TextStyle::new(10.0, 650.0))
-                        .color(if on { t.accent } else { t.dim }),
+                        .font(badge.font(TextStyle::new(10.0, 650.0)))
+                        .color(if on { t.accent } else { t.dim })
+                        .ink(&badge),
                 ),
         );
     }
@@ -900,9 +978,10 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab, compact: b
 
 /// A running Git operation: a live dot and its label.
 fn busy_pill(t: &Theme, busy: &str, compact: bool) -> El {
+    let look = t.look(Part::Badge, None);
     row()
         .key("git-busy")
-        .h(22.0)
+        .tall(22.0, &look)
         .px(if compact { 7.0 } else { 8.0 })
         .gap(if compact { 5.0 } else { 6.0 })
         .mr(if compact { 2.0 } else { 4.0 })
@@ -910,6 +989,7 @@ fn busy_pill(t: &Theme, busy: &str, compact: bool) -> El {
         .center_y()
         .shrink_by(0.0)
         .fill(t.accent_soft)
+        .wear(&look)
         .child(
             el().size(6.0, 6.0)
                 .radius(3.0)
@@ -919,8 +999,9 @@ fn busy_pill(t: &Theme, busy: &str, compact: bool) -> El {
         )
         .child(
             text(busy.to_owned())
-                .font(TextStyle::new(11.5, 550.0))
+                .font(look.font(TextStyle::new(11.5, 550.0)))
                 .color(t.accent)
+                .ink(&look)
                 .max_w(if compact { 84.0 } else { 110.0 })
                 .truncate(),
         )
@@ -972,9 +1053,10 @@ fn strip_button(t: &Theme, b: StripButton) -> El {
     } else {
         (Color::TRANSPARENT, t.muted)
     };
+    let look = t.look(Part::Button, None);
     let mut e = row()
         .key(key)
-        .h(26.0)
+        .tall(26.0, &look)
         .px(if icon_only { 6.0 } else { 9.0 })
         .gap(6.0)
         .radius(7.0)
@@ -983,16 +1065,18 @@ fn strip_button(t: &Theme, b: StripButton) -> El {
         .fill(fill)
         .hover_fill(if primary { t.accent } else { t.raised })
         .press_scale(0.96)
+        .wear(&look)
         .label(label)
         .help(label)
         .help_keys([keys])
         .on_press(move |s: &mut UiState| s.host.command(git(cmd.clone())))
-        .child(icons::glyph(icon, 14.0, fg));
+        .child(icons::glyph(icon, 14.0, fg).ink(&look));
     if !icon_only {
         e = e.child(
             text(label)
-                .font(TextStyle::new(12.0, 600.0))
+                .font(look.font(TextStyle::new(12.0, 600.0)))
                 .color(if primary { t.on_accent } else { t.text })
+                .ink(&look)
                 .nowrap(),
         );
     }
@@ -1014,6 +1098,20 @@ fn list_pane(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El {
     } else {
         list_header(t, g)
     };
+    // Buttons a rule makes larger wrap in the heading. Where that leaves no room for a row,
+    // the heading gives way.
+    let least = if t.look(Part::Button, None).is_plain() {
+        0.0
+    } else {
+        40.0
+    };
+    let header = if least > 0.0 {
+        header.min_h(0.0).shrink_by(1.0).clip_y()
+    } else {
+        header
+    };
+    let chosen = g.list_len().checked_sub(1);
+    let chosen = chosen.map(|last| row_key(g.tab, g.selected_index.min(last)));
     col()
         .key("git-list")
         .grow(35.0)
@@ -1027,8 +1125,15 @@ fn list_pane(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El {
                 .key(LIST_SCROLL)
                 .w_full()
                 .grow(1.0)
-                .min_h(0.0)
+                .min_h(least)
                 .scroll(ScrollSpec::default())
+                // A bar above that grows takes room from the list.
+                .on_layout_tx(move |_: &mut UiState, _, tx: &mut Tx| {
+                    if let Some(row) = &chosen {
+                        tx.scroll_into_view_in(LIST_SCROLL, row.clone());
+                    }
+                    tx.live_only();
+                })
                 .child(body.w_full().pt(2.0).pb(10.0)),
         )
 }
@@ -1063,12 +1168,14 @@ fn list_header(t: &Theme, g: &GitWorkbenchView) -> El {
     let mut r = row()
         .key("git-list-header")
         .w_full()
-        .h(34.0)
+        .min_h(34.0)
+        .py(4.0)
         .shrink_by(0.0)
         .pl(14.0)
         .pr(8.0)
         .gap(8.0)
         .center_y()
+        .wrap_for(&t.look(Part::Button, None))
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .child(
             text(title)
@@ -1148,6 +1255,11 @@ fn empty_state(t: &Theme, key: &str, icon: &str, title: &str, detail: &str) -> E
         )
 }
 
+/// The style of row `i` of the list on the left.
+fn row_look(t: &Theme, g: &GitWorkbenchView, i: usize) -> Look {
+    t.row_look(i == g.selected_index)
+}
+
 /// A list row's shared frame: selection wash, warm amber indicator bar, hover tracking.
 fn list_row(t: &Theme, g: &GitWorkbenchView, i: usize, h: f32) -> El {
     let sel = i == g.selected_index;
@@ -1158,17 +1270,23 @@ fn list_row(t: &Theme, g: &GitWorkbenchView, i: usize, h: f32) -> El {
         (true, false) => t.raised,
         _ => Color::TRANSPARENT,
     };
+    let look = row_look(t, g, i);
+    let swells = look.swells();
     let mut r = row()
         .key(row_key(tab, i))
         .w_full()
-        .h(h)
+        .tall(h, &look)
         .pl(14.0)
         .pr(8.0)
         .gap(8.0)
         .center_y()
         .fill(fill)
         .hover_fill(if sel { fill } else { t.raised })
-        .on_hover_change(move |s: &mut UiState, on: bool, _tx: &mut Tx| {
+        .wear(&look)
+        .on_hover_change(move |s: &mut UiState, on: bool, tx: &mut Tx| {
+            if swells {
+                crate::swell::changed(s, &row_key(tab, i), on, tx);
+            }
             if on {
                 s.git_hover = Some((tab, i));
             } else if s.git_hover == Some((tab, i)) {
@@ -1183,8 +1301,8 @@ fn list_row(t: &Theme, g: &GitWorkbenchView, i: usize, h: f32) -> El {
     if sel {
         r = r.child(
             el().key(format!("git-indicator-{i}"))
-                .absolute(0.0, 4.0)
-                .size(2.5, (h - 8.0).max(4.0))
+                .pin(Some(0.0), Some(4.0), None, Some(4.0))
+                .w(2.5)
                 .radius(1.25)
                 .fill(if focused {
                     t.caret
@@ -1288,7 +1406,10 @@ fn status_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, item: &Git
     let (dir, name) = split_path(&item.path);
     let icon_name = icons::file_icon(&item.path);
     let staged = item.section == GitSectionKind::Staged;
-    let mut r = list_row(t, g, i, 27.0)
+    let look = row_look(t, g, i);
+    let outside = t;
+    let t = &*t.inside(look.now());
+    let mut r = list_row(outside, g, i, 27.0)
         .label(format!("{} {}", item.status, item.path))
         .on_double_press(|s: &mut UiState| {
             s.host.command(git(GitWorkbenchCmd::OpenSelectedInEditor));
@@ -1308,8 +1429,9 @@ fn status_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, item: &Git
         ))
         .child(
             text(name.to_owned())
-                .font(TextStyle::new(12.5, if sel { 620.0 } else { 500.0 }))
+                .font(look.font(TextStyle::new(12.5, if sel { 620.0 } else { 500.0 })))
                 .color(t.text)
+                .ink(&look)
                 .shrink_by(0.0)
                 .max_w(240.0)
                 .truncate_middle(),
@@ -1318,6 +1440,7 @@ fn status_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, item: &Git
             text(dir.to_owned())
                 .font(TextStyle::new(11.5, 400.0))
                 .color(t.dim)
+                .ink(&look)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate_head(),
@@ -1336,10 +1459,11 @@ fn status_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, item: &Git
                 GitWorkbenchCmd::StageSelected,
             )
         };
+        let press = t.look(Part::Button, None);
         r = r.child(motion::pop_in(
             row()
                 .key(key)
-                .h(19.0)
+                .tall(19.0, &press)
                 .px(8.0)
                 .radius(9.5)
                 .center_y()
@@ -1358,6 +1482,7 @@ fn status_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, item: &Git
                     },
                 )
                 .press_scale(0.95)
+                .wear(&press)
                 .label(label)
                 .on_press(move |s: &mut UiState| {
                     s.host.command(git(GitWorkbenchCmd::SelectIndex(i)));
@@ -1365,8 +1490,9 @@ fn status_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, item: &Git
                 })
                 .child(
                     text(label)
-                        .font(TextStyle::new(10.5, 650.0))
-                        .color(if staged { t.muted } else { t.success }),
+                        .font(press.font(TextStyle::new(10.5, 650.0)))
+                        .color(if staged { t.muted } else { t.success })
+                        .ink(&press),
                 ),
         ));
     } else {
@@ -1404,12 +1530,12 @@ fn rail_colors(t: &Theme) -> [Color; 5] {
 }
 
 /// The `git log --graph` rails, each column in its own colour and commits as amber dots.
-fn graph_text(t: &Theme, graph: &str) -> Option<El> {
+fn graph_text(t: &Theme, look: &Look, graph: &str) -> Option<El> {
     let graph = graph.trim_end();
     if graph.is_empty() {
         return None;
     }
-    let colors = rail_colors(t);
+    let colors = rail_colors(t).map(|tone| look.sign(t, tone));
     let spans: Vec<Span> = graph
         .char_indices()
         .filter(|(_, c)| !c.is_whitespace())
@@ -1417,7 +1543,7 @@ fn graph_text(t: &Theme, graph: &str) -> Option<El> {
             let col = graph[..b].chars().count();
             let end = b + c.len_utf8();
             if c == '*' || c == '●' || c == 'o' {
-                Span::new(b, end).color(t.caret).weight(800.0)
+                Span::new(b, end).color(look.sign(t, t.caret)).weight(800.0)
             } else {
                 Span::new(b, end).color(colors[(col / 2) % colors.len()])
             }
@@ -1447,22 +1573,25 @@ fn ref_badge(t: &Theme, name: &str) -> El {
     } else {
         (name, t.success, Some("git-branch"))
     };
+    let look = t.look(Part::Badge, None);
     let mut r = row()
-        .h(17.0)
+        .tall(17.0, &look)
         .px(6.0)
         .gap(4.0)
         .radius(5.0)
         .center_y()
         .shrink_by(0.0)
         .fill(tone.alpha(0.13))
-        .border(1.0, tone.alpha(0.32));
+        .border(1.0, tone.alpha(0.32))
+        .wear(&look);
     if let Some(i) = icon {
-        r = r.child(icons::glyph(i, 10.0, tone));
+        r = r.child(icons::glyph(i, 10.0, tone).ink(&look));
     }
     r.child(
         text(label.to_owned())
-            .font(TextStyle::new(10.5, 650.0))
+            .font(look.font(TextStyle::new(10.5, 650.0)))
             .color(tone)
+            .ink(&look)
             .max_w(140.0)
             .truncate(),
     )
@@ -1493,16 +1622,19 @@ fn log_row(t: &Theme, g: &GitWorkbenchView, i: usize, commit: &GitLogView) -> El
         (true, false) => t.raised,
         _ => Color::TRANSPARENT,
     };
+    let look = row_look(t, g, i);
+    let t = &*t.inside(look.now());
     let mut r = row()
         .key(row_key(GitWorkbenchTab::Log, i))
         .w_full()
-        .h(28.0)
+        .tall(28.0, &look)
         .pl(12.0)
         .pr(10.0)
         .gap(8.0)
         .center_y()
         .fill(fill)
         .hover_fill(if sel { fill } else { t.raised })
+        .wear(&look)
         .label(format!("{} {}", commit.short_sha, commit.subject))
         .on_press(move |s: &mut UiState| {
             s.host.command(git(GitWorkbenchCmd::SelectIndex(i)));
@@ -1512,8 +1644,8 @@ fn log_row(t: &Theme, g: &GitWorkbenchView, i: usize, commit: &GitLogView) -> El
     if sel {
         r = r.child(
             el().key(format!("git-indicator-{i}"))
-                .absolute(0.0, 4.0)
-                .size(2.5, 20.0)
+                .pin(Some(0.0), Some(4.0), None, Some(4.0))
+                .w(2.5)
                 .radius(1.25)
                 .fill(if focused {
                     t.caret
@@ -1522,10 +1654,10 @@ fn log_row(t: &Theme, g: &GitWorkbenchView, i: usize, commit: &GitLogView) -> El
                 }),
         );
     }
-    r = r.children(graph_text(t, &commit.graph)).child(
+    r = r.children(graph_text(t, &look, &commit.graph)).child(
         text(commit.short_sha.clone())
             .font(TextStyle::new(11.5, 650.0).mono())
-            .color(t.caret)
+            .color(look.sign(t, t.caret))
             .shrink_by(0.0)
             .nowrap(),
     );
@@ -1541,8 +1673,9 @@ fn log_row(t: &Theme, g: &GitWorkbenchView, i: usize, commit: &GitLogView) -> El
     }
     r.child(
         text(commit.subject.clone())
-            .font(TextStyle::new(12.5, if sel { 600.0 } else { 450.0 }))
+            .font(look.font(TextStyle::new(12.5, if sel { 600.0 } else { 450.0 })))
             .color(t.text)
+            .ink(&look)
             .grow(1.0)
             .min_w(0.0)
             .truncate(),
@@ -1555,6 +1688,7 @@ fn log_row(t: &Theme, g: &GitWorkbenchView, i: usize, commit: &GitLogView) -> El
         })
         .font(TextStyle::new(11.0, 450.0))
         .color(t.dim)
+        .ink(&look)
         .shrink_by(0.0)
         .max_w(170.0)
         .truncate(),
@@ -1606,21 +1740,28 @@ fn branch_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, b: &GitBra
     } else {
         el().size(7.0, 7.0).shrink_by(0.0)
     };
-    let mut r = list_row(t, g, i, 30.0)
+    let look = row_look(t, g, i);
+    let outside = t;
+    let t = &*t.inside(look.now());
+    let mut r = list_row(outside, g, i, 30.0)
         .label(format!("Branch {}", b.name))
         .child(dot)
-        .child(icons::glyph(
-            "git-branch",
-            13.0,
-            if b.is_remote { t.dim } else { t.muted },
-        ))
+        .child(
+            icons::glyph(
+                "git-branch",
+                13.0,
+                if b.is_remote { t.dim } else { t.muted },
+            )
+            .ink(&look),
+        )
         .child(
             text(b.name.clone())
-                .font(TextStyle::new(
+                .font(look.font(TextStyle::new(
                     12.5,
                     if b.is_current { 700.0 } else { 550.0 },
-                ))
+                )))
                 .color(if b.is_remote { t.muted } else { t.text })
+                .ink(&look)
                 .shrink_by(0.0)
                 .max_w(220.0)
                 .truncate(),
@@ -1643,6 +1784,7 @@ fn branch_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, b: &GitBra
         text(b.subject.clone())
             .font(TextStyle::new(11.5, 400.0))
             .color(t.dim)
+            .ink(&look)
             .grow(1.0)
             .min_w(0.0)
             .truncate(),
@@ -1659,6 +1801,7 @@ fn branch_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, b: &GitBra
         ));
         if !b.is_remote {
             r = r.child(icon_button(
+                t,
                 format!("git-delete-branch-{i}"),
                 "trash",
                 "Delete branch",
@@ -1689,13 +1832,16 @@ fn stash_list(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El {
 
 fn stash_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, st: &GitStashView) -> El {
     let index = st.index;
-    let mut r = list_row(t, g, i, 30.0)
+    let look = row_look(t, g, i);
+    let outside = t;
+    let t = &*t.inside(look.now());
+    let mut r = list_row(outside, g, i, 30.0)
         .label(format!("{} {}", st.selector, st.message))
-        .child(icons::glyph("archive", 13.0, t.muted))
+        .child(icons::glyph("archive", 13.0, t.muted).ink(&look))
         .child(
             text(st.selector.clone())
                 .font(TextStyle::new(11.5, 650.0).mono())
-                .color(t.caret)
+                .color(look.sign(t, t.caret))
                 .shrink_by(0.0)
                 .nowrap(),
         );
@@ -1704,13 +1850,16 @@ fn stash_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, st: &GitSta
     }
     r = r.child(
         text(st.message.clone())
-            .font(TextStyle::new(12.0, 450.0))
+            .font(look.font(TextStyle::new(12.0, 450.0)))
             .color(t.text)
+            .ink(&look)
             .grow(1.0)
             .min_w(0.0)
             .truncate(),
     );
     if hovered(s, g, i) {
+        // A dropped stash is gone, so no style makes this look like another button.
+        let plain = &s.plain_theme();
         r = r
             .child(small_button(
                 t,
@@ -1728,13 +1877,14 @@ fn stash_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, st: &GitSta
                 ButtonTone::Quiet,
                 git(GitWorkbenchCmd::StashPop(index)),
             ))
-            .child(icon_button(
+            .child(s.on_plain_ground(icon_button(
+                plain,
                 format!("git-stash-drop-{i}"),
                 "trash",
                 "Drop stash",
-                t.error,
+                plain.error,
                 git(GitWorkbenchCmd::StashDrop(index)),
-            ));
+            )));
     }
     r
 }
@@ -1801,26 +1951,30 @@ fn dot_sep(t: &Theme) -> El {
 
 /// A small `Draft` pill.
 fn draft_pill(t: &Theme, key: String) -> El {
+    let look = t.look(Part::Badge, None);
     el().key(key)
         .px(6.0)
-        .h(16.0)
+        .tall(16.0, &look)
         .radius(4.0)
         .center()
         .shrink_by(0.0)
         .fill(t.float)
         .border(1.0, t.hairline_strong)
+        .wear(&look)
         .child(
             text("Draft")
-                .font(TextStyle::new(9.5, 700.0))
-                .color(t.muted),
+                .font(look.font(TextStyle::new(9.5, 700.0)))
+                .color(t.muted)
+                .ink(&look),
         )
 }
 
 /// A branch name chip in `tone`.
 fn branch_chip(t: &Theme, key: String, name: &str, tone: Color) -> El {
+    let look = t.look(Part::Badge, None);
     row()
         .key(key)
-        .h(20.0)
+        .tall(20.0, &look)
         .px(7.0)
         .gap(4.0)
         .radius(5.0)
@@ -1828,11 +1982,13 @@ fn branch_chip(t: &Theme, key: String, name: &str, tone: Color) -> El {
         .shrink_by(0.0)
         .fill(tone.alpha(0.12))
         .border(1.0, tone.alpha(0.3))
-        .child(icons::glyph("git-branch", 10.0, tone))
+        .wear(&look)
+        .child(icons::glyph("git-branch", 10.0, tone).ink(&look))
         .child(
             text(name.to_owned())
-                .font(TextStyle::new(10.5, 600.0).mono())
+                .font(look.font(TextStyle::new(10.5, 600.0).mono()))
                 .color(if tone == t.muted { t.text } else { tone })
+                .ink(&look)
                 .max_w(220.0)
                 .truncate_middle(),
         )
@@ -1864,6 +2020,7 @@ fn forge_badge(t: &Theme, g: &GitWorkbenchView) -> El {
         g.forge_label.clone()
     };
     let tone = if g.forge_ready { t.success } else { t.warning };
+    let look = t.look(Part::Badge, None);
     let help = if g.forge_ready || g.forge_hint.trim().is_empty() {
         label.clone()
     } else {
@@ -1871,7 +2028,7 @@ fn forge_badge(t: &Theme, g: &GitWorkbenchView) -> El {
     };
     row()
         .key("git-forge-badge")
-        .h(20.0)
+        .tall(20.0, &look)
         .px(7.0)
         .gap(5.0)
         .radius(10.0)
@@ -1879,13 +2036,15 @@ fn forge_badge(t: &Theme, g: &GitWorkbenchView) -> El {
         .shrink_by(0.0)
         .fill(t.float)
         .border(1.0, t.hairline_strong)
+        .wear(&look)
         .help(help)
         .child(el().size(6.0, 6.0).radius(3.0).fill(tone))
         .child(
             text(label)
                 .key("git-forge-label")
-                .font(TextStyle::new(10.5, 600.0))
+                .font(look.font(TextStyle::new(10.5, 600.0)))
                 .color(t.muted)
+                .ink(&look)
                 .max_w(140.0)
                 .truncate(),
         )
@@ -1898,12 +2057,14 @@ fn review_list_header(t: &Theme, g: &GitWorkbenchView) -> El {
     let mut top = row()
         .key("git-list-header")
         .w_full()
-        .h(34.0)
+        .min_h(34.0)
+        .py(4.0)
         .shrink_by(0.0)
         .pl(14.0)
         .pr(8.0)
         .gap(8.0)
         .center_y()
+        .wrap_for(&t.look(Part::Button, None))
         .child(icons::glyph(
             "git-pull-request",
             13.0,
@@ -1950,12 +2111,13 @@ fn review_list_header(t: &Theme, g: &GitWorkbenchView) -> El {
         let mut filters = row()
             .key("git-review-filters")
             .w_full()
-            .h(32.0)
+            .min_h(32.0)
             .px(10.0)
             .pb(4.0)
             .gap(4.0)
             .center_y()
-            .clip_x();
+            .clip_x()
+            .wrap_for(&t.look(Part::Button, None));
         for f in GitReviewFilter::ALL {
             filters = filters.child(filter_pill(t, g, f));
         }
@@ -1973,9 +2135,10 @@ fn filter_pill(t: &Theme, g: &GitWorkbenchView, f: GitReviewFilter) -> El {
     } else {
         t.accent
     };
+    let look = t.look_on(Part::Button, on);
     let mut pill = row()
         .key(format!("git-review-filter-{}", filter_slug(f)))
-        .h(22.0)
+        .tall(22.0, &look)
         .px(9.0)
         .gap(5.0)
         .radius(11.0)
@@ -1996,21 +2159,24 @@ fn filter_pill(t: &Theme, g: &GitWorkbenchView, f: GitReviewFilter) -> El {
         )
         .hover_fill(if on { tone.alpha(0.16) } else { t.raised })
         .press_scale(0.96)
+        .wear(&look)
         .label(f.label())
         .help(f.label())
         .help_keys(["[", "]"])
         .on_press(move |s: &mut UiState| s.host.command(git(GitWorkbenchCmd::SetReviewFilter(f))))
         .child(
             text(f.label())
-                .font(TextStyle::new(11.5, if on { 650.0 } else { 520.0 }))
+                .font(look.font(TextStyle::new(11.5, if on { 650.0 } else { 520.0 })))
                 .color(if on { tone } else { t.muted })
+                .ink(&look)
                 .nowrap(),
         );
     if n > 0 {
         pill = pill.child(
             text(n.to_string())
                 .font(TextStyle::new(10.0, 650.0))
-                .color(if on { tone } else { t.dim }),
+                .color(if on { tone } else { t.dim })
+                .ink(&look),
         );
     }
     motion::quick(pill)
@@ -2064,6 +2230,9 @@ fn review_list(t: &Theme, g: &GitWorkbenchView) -> El {
 fn review_row(t: &Theme, g: &GitWorkbenchView, i: usize, r: &GitReviewSummaryView) -> El {
     let sel = i == g.selected_index;
     let (icon, tone, state) = review_status(t, r);
+    let look = row_look(t, g, i);
+    let outside = t;
+    let t = &*t.inside(look.now());
     let mut title = row()
         .w_full()
         .gap(6.0)
@@ -2071,15 +2240,16 @@ fn review_row(t: &Theme, g: &GitWorkbenchView, i: usize, r: &GitReviewSummaryVie
         .child(
             text(format!("#{}", r.number))
                 .font(TextStyle::new(11.5, 650.0).mono())
-                .color(t.caret)
+                .color(look.sign(t, t.caret))
                 .shrink_by(0.0)
                 .nowrap(),
         )
         .child(
             text(r.title.clone())
                 .key(format!("git-review-title-{i}"))
-                .font(TextStyle::new(12.5, if sel { 620.0 } else { 520.0 }))
+                .font(look.font(TextStyle::new(12.5, if sel { 620.0 } else { 520.0 })))
                 .color(t.text)
+                .ink(&look)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
@@ -2095,6 +2265,7 @@ fn review_row(t: &Theme, g: &GitWorkbenchView, i: usize, r: &GitReviewSummaryVie
             text(format!("{} → {}", r.head_branch, r.base_branch))
                 .font(TextStyle::new(11.0, 450.0))
                 .color(t.muted)
+                .ink(&look)
                 .min_w(0.0)
                 .truncate_middle(),
         )
@@ -2136,7 +2307,7 @@ fn review_row(t: &Theme, g: &GitWorkbenchView, i: usize, r: &GitReviewSummaryVie
                 ),
         );
     }
-    list_row(t, g, i, 50.0)
+    list_row(outside, g, i, 50.0)
         .label(format!("#{} {} ({state})", r.number, r.title))
         .on_double_press(|s: &mut UiState| {
             s.host
@@ -2194,6 +2365,7 @@ fn check_pill(t: &Theme, i: usize, c: &GitReviewCheckView) -> El {
         GitCheckOutcome::Running => ("●", t.warning),
         GitCheckOutcome::Skipped => ("–", t.dim),
     };
+    let look = t.look(Part::Badge, None);
     let state = if c.conclusion.is_empty() {
         &c.status
     } else {
@@ -2201,7 +2373,7 @@ fn check_pill(t: &Theme, i: usize, c: &GitReviewCheckView) -> El {
     };
     row()
         .key(format!("git-review-check-{i}"))
-        .h(20.0)
+        .tall(20.0, &look)
         .px(7.0)
         .gap(5.0)
         .radius(10.0)
@@ -2209,11 +2381,13 @@ fn check_pill(t: &Theme, i: usize, c: &GitReviewCheckView) -> El {
         .shrink_by(0.0)
         .fill(tone.alpha(0.12))
         .border(1.0, tone.alpha(0.32))
+        .wear(&look)
         .help(format!("{} · {state}", c.name))
         .child(
             text(c.name.clone())
-                .font(TextStyle::new(10.5, 600.0))
+                .font(look.font(TextStyle::new(10.5, 600.0)))
                 .color(t.text)
+                .ink(&look)
                 .max_w(160.0)
                 .truncate(),
         )
@@ -2384,6 +2558,7 @@ fn review_card(t: &Theme, r: &GitReviewSummaryView, detail: Option<&GitReviewDet
     let mut actions = row()
         .key("git-review-actions")
         .w_full()
+        .wrap_for(&t.look(Part::Button, None))
         .gap(6.0)
         .center_y()
         .child(small_button(
@@ -2626,9 +2801,10 @@ fn small_button(
         ButtonTone::Success => (t.success.alpha(0.14), t.success.alpha(0.4), t.success),
         ButtonTone::Danger => (t.error.alpha(0.12), t.error.alpha(0.4), t.error),
     };
+    let look = t.look(Part::Button, None);
     let mut e = row()
         .key(key)
-        .h(22.0)
+        .tall(22.0, &look)
         .pl(8.0)
         .pr(if keys.is_some() { 4.0 } else { 8.0 })
         .gap(6.0)
@@ -2639,12 +2815,23 @@ fn small_button(
         .border(1.0, border)
         .hover_border(fg.alpha(0.7))
         .press_scale(0.96)
+        .wear(&look)
         .label(label)
-        .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
+        .on_press(move |s: &mut UiState, tx: &mut Tx| {
+            let cmd = cmd.clone();
+            if cmd == git(GitWorkbenchCmd::ConfirmDiscard) {
+                consent::click(s, tx, consent::Kind::Discard, move |s, _| {
+                    s.host.command(cmd)
+                });
+            } else {
+                s.host.command(cmd);
+            }
+        })
         .child(
             text(label)
-                .font(TextStyle::new(11.5, 600.0))
+                .font(look.font(TextStyle::new(11.5, 600.0)))
                 .color(fg)
+                .ink(&look)
                 .nowrap(),
         );
     if let Some(k) = keys {
@@ -2655,12 +2842,14 @@ fn small_button(
 
 /// A 22pt square icon button tinted `tone` on hover.
 fn icon_button(
+    t: &Theme,
     key: String,
     icon: &'static str,
     label: &'static str,
     tone: Color,
     cmd: UiCommand,
 ) -> El {
+    let look = t.look(Part::Button, None).square();
     motion::quick(
         el().key(key)
             .size(22.0, 22.0)
@@ -2669,10 +2858,11 @@ fn icon_button(
             .shrink_by(0.0)
             .hover_fill(tone.alpha(0.14))
             .press_scale(0.94)
+            .wear(&look)
             .label(label)
             .help(label)
             .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-            .child(icons::glyph(icon, 13.0, tone)),
+            .child(icons::glyph(icon, 13.0, tone).ink(&look)),
     )
 }
 
@@ -2840,7 +3030,8 @@ fn diff_header(t: &Theme, g: &GitWorkbenchView) -> El {
     let mut r = row()
         .key("git-diff-header")
         .w_full()
-        .h(34.0)
+        .min_h(34.0)
+        .py(4.0)
         .shrink_by(0.0)
         .px(14.0)
         .gap(8.0)
@@ -2959,7 +3150,8 @@ fn hunk_card(
     let mut header = row()
         .key(format!("git-hunk-header-{index}"))
         .w_full()
-        .h(32.0)
+        .min_h(32.0)
+        .py(4.0)
         .px(10.0)
         .gap(8.0)
         .center_y()
@@ -3572,10 +3764,11 @@ fn line_field(
     focused: bool,
     on_focus: Option<UiCommand>,
 ) -> El {
+    let look = t.look(Part::Input, focused.then_some(PartState::Focused));
     let mut f = row()
         .key(key.to_owned())
         .w_full()
-        .h(34.0)
+        .tall(34.0, &look)
         .px(11.0)
         .gap(0.0)
         .radius(8.0)
@@ -3588,7 +3781,8 @@ fn line_field(
             } else {
                 t.hairline_strong
             },
-        );
+        )
+        .wear(&look);
     if let Some(cmd) = on_focus {
         f = f.on_press(move |s: &mut UiState| s.host.command(cmd.clone()));
     }
@@ -3598,7 +3792,7 @@ fn line_field(
         }
         f.child(
             text(placeholder.to_owned())
-                .font(TextStyle::new(13.0, 400.0))
+                .font(look.font(TextStyle::new(13.0, 400.0)))
                 .color(t.dim)
                 .pl(if focused { 2.0 } else { 0.0 })
                 .nowrap(),
@@ -3606,8 +3800,9 @@ fn line_field(
     } else {
         f = f.child(
             text(value.to_owned())
-                .font(TextStyle::new(13.0, 500.0))
+                .font(look.font(TextStyle::new(13.0, 500.0)))
                 .color(t.text)
+                .ink(&look)
                 .min_w(0.0)
                 .truncate_head(),
         );
@@ -3730,9 +3925,10 @@ fn composer_modal(t: &Theme, c: &GitCommitComposer) -> El {
                 .color(t.text),
         );
     let can = c.can_submit();
+    let look = t.look(Part::Button, None);
     let commit = row()
         .key("git-composer-commit")
-        .h(30.0)
+        .tall(30.0, &look)
         .pl(12.0)
         .pr(6.0)
         .gap(8.0)
@@ -3740,6 +3936,7 @@ fn composer_modal(t: &Theme, c: &GitCommitComposer) -> El {
         .center_y()
         .fill(if can { t.accent } else { t.raised })
         .press_scale(0.96)
+        .wear(&look)
         .label(title)
         .on_press(move |s: &mut UiState| {
             if can {
@@ -3748,29 +3945,12 @@ fn composer_modal(t: &Theme, c: &GitCommitComposer) -> El {
         })
         .child(
             text(if c.amend { "Amend" } else { "Commit" })
-                .font(TextStyle::new(12.5, 700.0))
-                .color(if can { t.on_accent } else { t.dim }),
+                .font(look.font(TextStyle::new(12.5, 700.0)))
+                .color(if can { t.on_accent } else { t.dim })
+                .ink(&look),
         )
         .child(keycaps(t, "C-⏎", "git-composer-commit-keys"));
-    let cancel = row()
-        .key("git-composer-cancel")
-        .h(30.0)
-        .pl(12.0)
-        .pr(6.0)
-        .gap(8.0)
-        .radius(8.0)
-        .center_y()
-        .fill(t.raised)
-        .border(1.0, t.hairline_strong)
-        .press_scale(0.96)
-        .label("Cancel")
-        .on_press(|s: &mut UiState| s.host.command(git(GitWorkbenchCmd::CommitCancel)))
-        .child(
-            text("Cancel")
-                .font(TextStyle::new(12.5, 600.0))
-                .color(t.text),
-        )
-        .child(keycap(t, "esc"));
+    let cancel = modal_cancel(t, "git-composer-cancel", git(GitWorkbenchCmd::CommitCancel));
     let card = frosted_card(t, "git-composer", 580.0)
         .padding(18.0)
         .gap(10.0)
@@ -3810,9 +3990,10 @@ fn text_area(
     min_h: f32,
     on_focus: Option<UiCommand>,
 ) -> El {
+    let look = t.look(Part::Input, focused.then_some(PartState::Focused));
     let content = if value.is_empty() && !focused {
         text(placeholder.to_owned())
-            .font(TextStyle::new(12.5, 400.0))
+            .font(look.font(TextStyle::new(12.5, 400.0)))
             .color(t.dim)
     } else {
         let shown = if focused {
@@ -3822,8 +4003,9 @@ fn text_area(
         };
         let caret_at = value.len();
         let mut e = text(shown)
-            .font(TextStyle::new(12.5, 450.0).mono())
+            .font(look.font(TextStyle::new(12.5, 450.0).mono()))
             .color(t.text)
+            .ink(&look)
             .wrap()
             .w_full();
         if focused {
@@ -3849,7 +4031,8 @@ fn text_area(
             } else {
                 t.hairline_strong
             },
-        );
+        )
+        .wear(&look);
     if let Some(cmd) = on_focus {
         area = area.on_press(move |s: &mut UiState| s.host.command(cmd.clone()));
     }
@@ -3889,9 +4072,10 @@ fn modal_action(
         ActionLook::Solid(tone) => (tone, tone, t.on_accent),
         ActionLook::Tinted(tone) => (tone.alpha(0.18), tone.alpha(0.55), tone),
     };
+    let wear = t.look(Part::Button, None);
     row()
         .key(key.to_owned())
-        .h(30.0)
+        .tall(30.0, &wear)
         .pl(12.0)
         .pr(6.0)
         .gap(8.0)
@@ -3901,6 +4085,7 @@ fn modal_action(
         .fill(fill)
         .border(1.0, border)
         .press_scale(0.96)
+        .wear(&wear)
         .label(label.to_owned())
         .on_press(move |s: &mut UiState| {
             if enabled {
@@ -3909,8 +4094,9 @@ fn modal_action(
         })
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(12.5, 700.0))
+                .font(wear.font(TextStyle::new(12.5, 700.0)))
                 .color(fg)
+                .ink(&wear)
                 .nowrap(),
         )
         .child(keycaps(t, keys, &format!("{key}-keys")))
@@ -3918,9 +4104,10 @@ fn modal_action(
 
 /// A composer's Cancel button with its `esc` keycap.
 fn modal_cancel(t: &Theme, key: &str, cmd: UiCommand) -> El {
+    let look = t.look(Part::Button, None);
     row()
         .key(key.to_owned())
-        .h(30.0)
+        .tall(30.0, &look)
         .pl(12.0)
         .pr(6.0)
         .gap(8.0)
@@ -3930,12 +4117,14 @@ fn modal_cancel(t: &Theme, key: &str, cmd: UiCommand) -> El {
         .fill(t.raised)
         .border(1.0, t.hairline_strong)
         .press_scale(0.96)
+        .wear(&look)
         .label("Cancel")
         .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
         .child(
             text("Cancel")
-                .font(TextStyle::new(12.5, 600.0))
-                .color(t.text),
+                .font(look.font(TextStyle::new(12.5, 600.0)))
+                .color(t.text)
+                .ink(&look),
         )
         .child(keycap(t, "esc"))
 }
@@ -4270,120 +4459,177 @@ pub(crate) fn toggle_switch(t: &Theme, on: bool) -> El {
     })
 }
 
-fn prompt_modal(t: &Theme, p: &GitPromptState) -> El {
-    let card = match &p.kind {
-        GitPromptKind::ConfirmDiscard { label, is_hunk } => {
-            let what = if *is_hunk {
-                format!("Discard this hunk of {label}?")
-            } else {
-                format!("Discard all changes to {label}?")
-            };
-            frosted_card(t, "git-prompt", 500.0)
-                .padding(18.0)
-                .gap(10.0)
-                .border(1.0, t.error.alpha(0.55))
-                .child(
-                    row()
-                        .gap(9.0)
-                        .center_y()
-                        .child(icons::glyph("undo", 16.0, t.error))
-                        .child(
-                            text(what)
-                                .key("git-prompt-title")
-                                .font(TextStyle::new(14.5, 700.0))
-                                .color(t.text)
-                                .min_w(0.0)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    text("The working tree copy is lost. This cannot be undone.")
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(t.muted)
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .pt(4.0)
-                        .gap(10.0)
-                        .justify_end()
-                        .child(small_button(
-                            t,
-                            "git-prompt-cancel".to_owned(),
-                            "Keep",
-                            Some("n"),
-                            ButtonTone::Quiet,
-                            git(GitWorkbenchCmd::PromptCancel),
-                        ))
-                        .child(small_button(
-                            t,
-                            "git-prompt-confirm".to_owned(),
-                            "Discard",
-                            Some("y"),
-                            ButtonTone::Danger,
-                            git(GitWorkbenchCmd::ConfirmDiscard),
-                        )),
-                )
+/// The least room the question before a discard takes.
+const DISCARD_ROOM: (f32, f32) = (524.0, 380.0);
+const DISCARD_W: f32 = 500.0;
+/// How far below the top of the workbench it hangs.
+const DISCARD_TOP: f32 = 120.0;
+/// Where its text scrolls when it is long, and all of that text.
+pub(crate) const DISCARD_LINES: &str = "git-prompt-lines";
+pub(crate) const DISCARD_TEXT: &str = "git-prompt-text";
+
+/// The question before a discard. It lies over the window and its notices, because Enter says
+/// yes to it. It hangs in the workbench, `room`, where that is large enough.
+pub(crate) fn discard_question(
+    s: &UiState,
+    room: Option<[f32; 4]>,
+    window: (f32, f32),
+) -> Option<El> {
+    let prompt = s.host.git_workbench()?.prompt.as_ref();
+    let p = prompt.filter(|p| is_discard(p))?;
+    let t = &s.plain_theme();
+    let more = consent::has_more(s, consent::Kind::Discard);
+    let roomy = room.filter(|[_, y, w, h]| {
+        *w >= DISCARD_ROOM.0 && *h >= DISCARD_ROOM.1 && y + h <= window.1 + 0.5
+    });
+    if let Some([x, y, w, h]) = roomy {
+        let size = (DISCARD_W, h - DISCARD_TOP - 12.0);
+        let card = discard_card(t, p, size, more);
+        let scrim = discard_scrim(t).absolute(x, y).w(w).h(h);
+        return Some(scrim.pt(DISCARD_TOP).child(card));
+    }
+    let size = ((window.0 - 24.0).min(DISCARD_W), window.1 - 24.0);
+    let card = discard_card(t, p, size, more).mt(12.0);
+    Some(discard_scrim(t).child(card))
+}
+
+const fn is_discard(p: &GitPromptState) -> bool {
+    matches!(p.kind, GitPromptKind::ConfirmDiscard { .. })
+}
+
+fn discard_scrim(t: &Theme) -> El {
+    let cancel = Some(git(GitWorkbenchCmd::PromptCancel));
+    modal_scrim(t, "git-prompt-scrim", cancel)
+}
+
+/// Asks before changes are lost. `t` is the plain theme, so no style hides the choices.
+fn discard_card(t: &Theme, p: &GitPromptState, (width, height): (f32, f32), more: bool) -> El {
+    let what = match &p.kind {
+        GitPromptKind::ConfirmDiscard {
+            label,
+            is_hunk: true,
+        } => format!("Discard this hunk of {}?", consent::spelled_name(label)),
+        GitPromptKind::ConfirmDiscard { label, .. } => {
+            format!("Discard all changes to {}?", consent::spelled_name(label))
         }
-        kind => {
-            let (icon, title, placeholder, action) = match kind {
-                GitPromptKind::NewBranch => (
-                    "git-branch",
-                    "New branch",
-                    "feature/name",
-                    "Create & check out",
-                ),
-                _ => ("archive", "Stash changes", "Message (optional)", "Stash"),
-            };
-            frosted_card(t, "git-prompt", 500.0)
-                .padding(18.0)
-                .gap(10.0)
-                .child(
-                    row()
-                        .gap(9.0)
-                        .center_y()
-                        .child(icons::glyph(icon, 15.0, t.accent))
-                        .child(
-                            text(title)
-                                .key("git-prompt-title")
-                                .font(TextStyle::new(14.5, 700.0))
-                                .color(t.text),
-                        ),
-                )
-                .child(line_field(
-                    t,
-                    "git-prompt-input",
-                    &p.input,
-                    placeholder,
-                    true,
-                    None,
-                ))
-                .child(
-                    row()
-                        .w_full()
-                        .pt(4.0)
-                        .gap(10.0)
-                        .justify_end()
-                        .child(small_button(
-                            t,
-                            "git-prompt-cancel".to_owned(),
-                            "Cancel",
-                            Some("esc"),
-                            ButtonTone::Quiet,
-                            git(GitWorkbenchCmd::PromptCancel),
-                        ))
-                        .child(small_button(
-                            t,
-                            "git-prompt-confirm".to_owned(),
-                            action,
-                            Some("⏎"),
-                            ButtonTone::Accent,
-                            git(GitWorkbenchCmd::PromptSubmit),
-                        )),
-                )
-        }
+        _ => String::new(),
     };
+    let title = text(what)
+        .key("git-prompt-title")
+        .font(TextStyle::new(14.5, 700.0))
+        .color(t.text)
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .wrap_anywhere();
+    let title = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(9.0)
+        .center_y()
+        .child(icons::glyph("undo", 16.0, t.error))
+        .child(title);
+    let words = text("The working tree copy is lost. This cannot be undone.")
+        .font(TextStyle::new(12.0, 400.0))
+        .color(t.muted)
+        .wrap();
+    let says = col()
+        .key(DISCARD_TEXT)
+        .w_full()
+        .min_w(0.0)
+        .shrink_by(0.0)
+        .gap(10.0)
+        .child(title)
+        .child(words);
+    let card = frosted_card(t, "git-prompt", width)
+        .max_h(height.max(0.0))
+        .padding(18.0)
+        .gap(10.0)
+        .border(1.0, t.error.alpha(0.55))
+        .child(crate::overlay::reading(0.0).key(DISCARD_LINES).child(says))
+        .children(crate::overlay::read_on(t, more, "discard"));
+    card.child(
+        row()
+            .w_full()
+            .shrink_by(0.0)
+            .pt(4.0)
+            .gap(10.0)
+            .justify_end()
+            .child(small_button(
+                t,
+                "git-prompt-cancel".to_owned(),
+                "Keep",
+                Some("n"),
+                ButtonTone::Quiet,
+                git(GitWorkbenchCmd::PromptCancel),
+            ))
+            .child(small_button(
+                t,
+                "git-prompt-confirm".to_owned(),
+                "Discard",
+                Some("y"),
+                ButtonTone::Danger,
+                git(GitWorkbenchCmd::ConfirmDiscard),
+            )),
+    )
+}
+
+fn prompt_modal(t: &Theme, p: &GitPromptState) -> El {
+    let (icon, title, placeholder, action) = match p.kind {
+        GitPromptKind::NewBranch => (
+            "git-branch",
+            "New branch",
+            "feature/name",
+            "Create & check out",
+        ),
+        _ => ("archive", "Stash changes", "Message (optional)", "Stash"),
+    };
+    let card = frosted_card(t, "git-prompt", 500.0)
+        .padding(18.0)
+        .gap(10.0)
+        .child(
+            row()
+                .gap(9.0)
+                .center_y()
+                .child(icons::glyph(icon, 15.0, t.accent))
+                .child(
+                    text(title)
+                        .key("git-prompt-title")
+                        .font(TextStyle::new(14.5, 700.0))
+                        .color(t.text),
+                ),
+        )
+        .child(line_field(
+            t,
+            "git-prompt-input",
+            &p.input,
+            placeholder,
+            true,
+            None,
+        ))
+        .child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .gap(10.0)
+                .justify_end()
+                .child(small_button(
+                    t,
+                    "git-prompt-cancel".to_owned(),
+                    "Cancel",
+                    Some("esc"),
+                    ButtonTone::Quiet,
+                    git(GitWorkbenchCmd::PromptCancel),
+                ))
+                .child(small_button(
+                    t,
+                    "git-prompt-confirm".to_owned(),
+                    action,
+                    Some("⏎"),
+                    ButtonTone::Accent,
+                    git(GitWorkbenchCmd::PromptSubmit),
+                )),
+        );
     modal_scrim(
         t,
         "git-prompt-scrim",

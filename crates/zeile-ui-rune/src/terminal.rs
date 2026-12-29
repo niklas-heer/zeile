@@ -6,11 +6,13 @@
 use rune::tok::TextStyle;
 use rune::{Color, Cursor, Drag, El, Phase, Span, Transition, Tx, col, el, row, text};
 use zeile_core::{KeyInput, LogicalKey};
+use zeile_protocol::Part;
 
 use crate::host::UiCommand;
 use crate::icons;
 use crate::motion;
 use crate::state::UiState;
+use crate::style::paint;
 use crate::theme::{Theme, lin};
 
 /// Height of the open drawer, header and prompt included.
@@ -170,7 +172,7 @@ fn floor_boundary(s: &str, i: usize) -> usize {
     i
 }
 
-fn terminal_line(t: &Theme, idx: usize, line: &TerminalDrawerLine) -> El {
+fn terminal_line(t: &Theme, fg: Color, idx: usize, line: &TerminalDrawerLine) -> El {
     let spans: Vec<Span> = line
         .spans
         .iter()
@@ -197,7 +199,7 @@ fn terminal_line(t: &Theme, idx: usize, line: &TerminalDrawerLine) -> El {
     })
     .key(format!("term-line-{idx}"))
     .font(TextStyle::new(12.0, 400.0).mono())
-    .color(t.text)
+    .color(fg)
     .spans(spans)
     .w_full()
     .min_w(0.0)
@@ -255,6 +257,11 @@ fn error_pill(t: &Theme, idx: usize, e: &TerminalDrawerError) -> El {
 /// The collapsible drawer above the status bar: header, colored scrollback, error pills,
 /// and the prompt line.
 pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool, height: f32) -> El {
+    let style = t.part(Part::Terminal);
+    let term_fg = style.fg.map(paint).unwrap_or(t.text);
+    let term_bg = style.bg.map(paint).unwrap_or(t.code_bg);
+    let scroll_px = style.pad_x.map_or(14.0, f32::from);
+    let scroll_py = style.pad_y.map(f32::from);
     let snap = &d.snapshot;
     let (dot, status) = if snap.running {
         (t.success, "running".to_owned())
@@ -333,11 +340,14 @@ pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool, he
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(14.0)
-        .pt(6.0)
+        .px(scroll_px)
+        .pt(scroll_py.unwrap_or(6.0))
         .gap(1.0)
         .clip_x()
         .justify_end();
+    if let Some(pb) = scroll_py {
+        scroll = scroll.pb(pb);
+    }
     if snap.lines.is_empty() {
         scroll = scroll.child(
             text("No output yet. Type a command below and press Enter.")
@@ -346,7 +356,7 @@ pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool, he
         );
     }
     for (i, line) in snap.lines.iter().enumerate().skip(start) {
-        scroll = scroll.child(terminal_line(t, i, line));
+        scroll = scroll.child(terminal_line(t, term_fg, i, line));
     }
     let errors = &snap.detected_errors;
     let pills = (!errors.is_empty()).then(|| {
@@ -383,7 +393,7 @@ pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool, he
         .key("term-prompt")
         .w_full()
         .h(30.0)
-        .px(12.0)
+        .px(style.pad_x.map_or(12.0, f32::from))
         .gap(8.0)
         .center_y()
         .fill(if d.focused {
@@ -407,7 +417,7 @@ pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool, he
             .color(if d.input.is_empty() && !d.focused {
                 t.dim
             } else {
-                t.text
+                term_fg
             })
             .grow(1.0)
             .min_w(0.0)
@@ -447,7 +457,7 @@ pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool, he
             .w_full()
             .h(height)
             .min_h(height)
-            .fill(t.code_bg)
+            .fill(term_bg)
             .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
             .animate_layout()
             .transition(Transition::opacity().combined(Transition::offset(0.0, 12.0)))

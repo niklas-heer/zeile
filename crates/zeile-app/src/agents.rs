@@ -891,6 +891,20 @@ fn upsert_tool_call(turn: &mut AgentTurn, call: AgentToolCall) {
     }
 }
 
+/// What thread `t` waits for, when that is still `id`. An empty `id` means whatever it is.
+pub(crate) fn thread_approval<'a>(
+    t: &'a AgentThread,
+    id: &str,
+) -> Result<&'a zeile_services::AgentApproval, String> {
+    let Some(pending) = &t.pending_approval else {
+        return Err("nothing waits for approval".to_owned());
+    };
+    if !id.is_empty() && pending.id != id {
+        return Err(format!("approval `{id}` is no longer pending"));
+    }
+    Ok(pending)
+}
+
 /// The newest assistant turn of `t`, appended when the last turn is someone else's.
 fn assistant_turn(t: &mut AgentThread) -> &mut AgentTurn {
     if t.turns.last().is_none_or(|x| x.role != "assistant") {
@@ -1015,6 +1029,7 @@ impl Controller {
             Some(KeyTrie::Leaf(KeyAction::Command(cmd)))
                 if cmd.is_host_command() || matches!(cmd, CommandId::Quit) =>
             {
+                self.others_key = self.ws.keymap().bound_by_others(self.ws.mode(), key);
                 self.run_command(cmd);
                 true
             }
@@ -2021,12 +2036,7 @@ impl Controller {
         let Some(t) = self.agents.thread_mut(id) else {
             return Err(format!("no agent thread `{id}`"));
         };
-        let Some(pending) = t.pending_approval.clone() else {
-            return Err("nothing waits for approval".to_owned());
-        };
-        if !approval_id.is_empty() && pending.id != approval_id {
-            return Err(format!("approval `{approval_id}` is no longer pending"));
-        }
+        let pending = thread_approval(t, approval_id)?.clone();
         t.pending_approval = None;
         t.status = ThreadStatus::Working;
         t.updated_ms = now_ms();

@@ -107,6 +107,13 @@ fn way_out(rt: &mut Runtime<UiState>) {
     chord(rt, Key::Escape, CTRL_ALT);
 }
 
+/// How often the window asked for everything of plugins and sessions to go or to come back.
+fn pauses(rt: &Runtime<UiState>) -> usize {
+    let commands = host(rt).commands();
+    let pause = |c: &&UiCommand| **c == UiCommand::PauseOverrides;
+    commands.iter().filter(pause).count()
+}
+
 fn open_ask(rt: &mut Runtime<UiState>) {
     chord(rt, Key::Command(' '), CTRL_ALT);
 }
@@ -310,15 +317,19 @@ fn end_asks_once_more_when_changes_would_be_lost() {
 }
 
 #[test]
-fn the_way_out_pauses_and_never_resumes() {
+fn the_way_out_pauses_and_the_next_press_resumes() {
     let mut rt = runtime(connected(1));
     way_out(&mut rt);
+    assert_eq!(pauses(&rt), 1);
+    assert!(host(&rt).live().unwrap().paused);
     way_out(&mut rt);
-    assert_eq!(live_commands(&rt), [LiveCmd::Pause]);
+    assert_eq!(pauses(&rt), 2);
+    assert!(!host(&rt).live().unwrap().paused);
     assert_eq!(text(&rt), "one\ntwo\nthree\n");
+    way_out(&mut rt);
     wait(&mut rt, 0.3);
     click(&mut rt, "live-bar-pause");
-    assert_eq!(live_commands(&rt).last(), Some(&LiveCmd::Resume));
+    assert_eq!(live_commands(&rt), [LiveCmd::Resume]);
 }
 
 #[test]
@@ -328,22 +339,35 @@ fn the_way_out_works_from_a_plugin_control_and_from_the_ask_field() {
     wait(&mut rt, 0.1);
     assert!(focused(&rt).is_some());
     way_out(&mut rt);
-    assert_eq!(live_commands(&rt), [LiveCmd::Pause]);
+    assert_eq!(pauses(&rt), 1);
     let mut rt = runtime(connected(1));
     open_ask(&mut rt);
     wait(&mut rt, 0.2);
     way_out(&mut rt);
-    assert_eq!(live_commands(&rt), [LiveCmd::Pause]);
+    assert_eq!(pauses(&rt), 1);
 }
 
 #[test]
-fn without_live_sessions_the_keys_stay_ordinary() {
+fn without_live_sessions_only_the_way_out_works() {
     let mut rt = runtime_at(LiveUi::default(), SIZE, |h| h.set_live(None));
     open_ask(&mut rt);
     way_out(&mut rt);
     wait(&mut rt, 0.2);
     assert!(find(&rt, "live-ask").is_none());
     assert!(live_commands(&rt).is_empty());
+    assert_eq!(pauses(&rt), 1, "plugins change things too");
+    // Also from inside a question, and it does not answer it.
+    rt.state
+        .host_as_mut::<SimpleHost>()
+        .expect("simple host")
+        .set_capability_prompt(Some(CapabilityPrompt {
+            plugin: "acme".into(),
+            ..CapabilityPrompt::default()
+        }));
+    wait(&mut rt, 0.4);
+    way_out(&mut rt);
+    assert_eq!(pauses(&rt), 2);
+    assert!(host(&rt).capability_prompt().is_some());
 }
 
 #[test]
@@ -654,7 +678,9 @@ fn a_permission_for_a_live_module_shows_its_question_and_no_letters() {
         let last = words.filter(|e| e.text.as_deref() == Some("to answer."));
         let right = last.map(|e| e.rect[0] + e.rect[2]).next().unwrap();
         assert!(right <= hint[0] + hint[2] + 0.5, "the hint is whole");
+        std::thread::sleep(std::time::Duration::from_millis(400));
         click(&mut rt, "capability-approve");
+        wait(&mut rt, 0.1);
         assert!(host(&rt).commands().iter().any(|c| matches!(
             c,
             UiCommand::CapabilityDecision { approve: true, plugin } if plugin == "live_timer"
@@ -696,10 +722,23 @@ fn the_way_out_also_turns_the_client_away() {
     let mut rt = runtime(asking());
     wait(&mut rt, 0.2);
     way_out(&mut rt);
-    assert_eq!(
-        live_commands(&rt),
-        [LiveCmd::Deny { id: 7 }, LiveCmd::Pause]
-    );
+    assert_eq!(live_commands(&rt), [LiveCmd::Deny { id: 7 }]);
+    assert_eq!(pauses(&rt), 1);
+}
+
+#[test]
+fn the_way_out_turns_a_client_away_that_only_waits() {
+    let mut rt = runtime(LiveUi::default());
+    press(&mut rt, Key::Text("i".into()));
+    type_text(&mut rt, "a");
+    change_live(&mut rt, |l| *l = asking());
+    type_text(&mut rt, "b");
+    assert!(find(&rt, "live-bar-review").is_some());
+    way_out(&mut rt);
+    assert_eq!(live_commands(&rt), [LiveCmd::Deny { id: 7 }]);
+    wait(&mut rt, 5.0);
+    assert!(find(&rt, "live-grant-card").is_none());
+    assert!(find(&rt, "live-bar-review").is_none());
 }
 
 #[test]
@@ -929,9 +968,15 @@ fn the_person_picks_a_version_with_mouse_or_keyboard() {
             Some("Claude Code changed timer while you edited it")
         );
         click(&mut rt, key);
+        wait(&mut rt, 0.1);
+        assert!(answered(&rt).is_empty(), "nobody has read it yet");
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        click(&mut rt, key);
+        wait(&mut rt, 0.1);
         assert_eq!(answered(&rt), [reload]);
 
         let mut rt = runtime_at(connected(1), SIZE, show);
+        std::thread::sleep(std::time::Duration::from_millis(550));
         press(&mut rt, Key::Function(6));
         wait(&mut rt, 0.1);
         while focused(&rt).as_deref() != Some(key) {
@@ -1229,7 +1274,7 @@ fn escape_while_pointing_returns_to_the_wish_and_the_way_out_does_not() {
     chord_inspect(&mut rt);
     way_out(&mut rt);
     wait(&mut rt, 0.3);
-    assert_eq!(live_commands(&rt).last(), Some(&LiveCmd::Pause));
+    assert_eq!(pauses(&rt), 1);
     assert!(find(&rt, "live-ask").is_none());
     assert!(find(&rt, "inspect-shield").is_none());
 }
@@ -1312,7 +1357,7 @@ fn the_way_out_works_in_a_detached_window() {
         way_out(w);
     })
     .expect("the panel has a window");
-    assert_eq!(live_commands(&rt), [LiveCmd::Pause]);
+    assert_eq!(pauses(&rt), 1);
     // While a prompt has the main window, the way out still turns the client away.
     change_live(&mut rt, |l| l.paused = false);
     change_live(&mut rt, |l| l.grant = asking().grant);
@@ -1323,8 +1368,8 @@ fn the_way_out_works_in_a_detached_window() {
         way_out(w);
     })
     .expect("still open");
-    let sent = live_commands(&rt);
-    assert_eq!(sent[1..], [LiveCmd::Deny { id: 7 }, LiveCmd::Pause]);
+    assert_eq!(live_commands(&rt), [LiveCmd::Deny { id: 7 }]);
+    assert_eq!(pauses(&rt), 2);
 }
 
 #[test]
@@ -2711,5 +2756,83 @@ fn an_answer_stays_clear_of_the_field_in_a_narrow_window() {
     assert!(
         card[1] >= 0.0 && card[1] + card[3] <= field[1],
         "{card:?} {field:?}"
+    );
+}
+
+/// However low the window is and however much a client may already do, Deny is in view and
+/// the keyboard reaches the rest.
+#[test]
+fn the_connection_prompt_can_be_read_and_answered_in_a_small_window() {
+    for size in [(420.0, 300.0), (420.0, 560.0), (1280.0, 720.0)] {
+        let mut live = asking();
+        let keeps = |i| {
+            (
+                format!("do the thing with number {i}"),
+                vec!["mark".to_owned()],
+            )
+        };
+        live.grant.as_mut().unwrap().keeps = (0..60).map(keeps).collect();
+        let mut rt = runtime_at(live, size, |_| {});
+        wait(&mut rt, 1.0);
+        press(&mut rt, Key::Function(6));
+        wait(&mut rt, 1.0);
+        let area = if size.1 < 560.0 {
+            "live-grant-body"
+        } else {
+            "live-grant-facts"
+        };
+        for key in ["live-grant-card", "live-grant-deny"] {
+            let [x, y, w, h] = el(&rt, key).rect;
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1,
+                "{key} at {size:?}: {y} {h}"
+            );
+        }
+        let offset = |rt: &Runtime<UiState>| rt.scroll_offset_f64(area).unwrap().1;
+        assert_eq!(offset(&rt), 0.0);
+        press(&mut rt, Key::PageDown);
+        wait(&mut rt, 0.5);
+        assert!(offset(&rt) > 20.0, "{size:?}");
+        press(&mut rt, Key::PageUp);
+        wait(&mut rt, 0.5);
+        assert_eq!(offset(&rt), 0.0);
+        for choice in ["live-grant-interface", "live-grant-edit"] {
+            press(&mut rt, Key::Tab);
+            wait(&mut rt, 0.8);
+            assert_eq!(focused(&rt).as_deref(), Some(choice));
+            let [_, y, _, h] = el(&rt, choice).rect;
+            let [_, top, _, room] = el(&rt, "live-grant-body").rect;
+            assert!(
+                y >= top - 1.0 && y + h <= top + room + 1.0,
+                "{choice} at {size:?}: {y} {h} in {top} {room}"
+            );
+        }
+    }
+}
+
+/// The answer that Enter gives is always named in view, and never one that was paged away.
+#[test]
+fn enter_never_gives_an_answer_that_scrolled_away() {
+    let find_text = |rt: &Runtime<UiState>, want: &str| {
+        let mut all = rt.elements().into_iter();
+        all.any(|e| e.text.as_deref() == Some(want))
+    };
+    let mut rt = runtime_at(asking(), (420.0, 300.0), |_| {});
+    wait(&mut rt, 4.0);
+    press(&mut rt, Key::Function(6));
+    press(&mut rt, Key::Tab);
+    wait(&mut rt, 1.0);
+    assert!(find_text(&rt, "for “Allow the interface only”,"));
+    press(&mut rt, Key::PageUp);
+    wait(&mut rt, 1.0);
+    assert!(find_text(&rt, "for “Deny”,"));
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.5);
+    let sent = host(&rt).commands();
+    assert!(
+        !sent
+            .iter()
+            .any(|c| matches!(c, UiCommand::Live(LiveCmd::Grant { .. }))),
+        "{sent:?}"
     );
 }

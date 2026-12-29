@@ -17,12 +17,15 @@ use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use zeile_protocol::Action;
 use zeile_protocol::live::{
     LiveAnswer, LiveErrorCode, LiveHealth, LiveModule, LivePlace, LiveRequest, MAX_LIVE_LINE_BYTES,
     live_plugin_name,
 };
+use zeile_protocol::{Action, StyleSheet};
 use zeile_services::live::{Line, LineReader, LiveClientError, MAX_LIVE_CLIENT_NAME};
+
+use crate::live::check_look_setting;
+use crate::styles::{TAKE_BACK, rule_from};
 
 use super::picture::{self, Studio};
 use super::{
@@ -461,7 +464,50 @@ struct SendArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StyleArguments {
+    #[serde(default)]
     settings: BTreeMap<String, Value>,
+    #[serde(default)]
+    tokens: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    rules: Vec<BTreeMap<String, Value>>,
+}
+
+impl StyleArguments {
+    fn sheet(&self) -> Result<StyleSheet, String> {
+        // `null` takes a property back, as at the prompt.
+        let word = |value: &Value| match value {
+            Value::Null => TAKE_BACK.to_owned(),
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        let tokens = self.tokens.iter().map(|(name, color)| {
+            let name = name.strip_prefix('$').unwrap_or(name);
+            (name.to_owned(), color.clone().unwrap_or_default())
+        });
+        let rules = self.rules.iter().map(|rule| {
+            let text = |name: &str| {
+                let value = rule.get(name).filter(|value| !value.is_null());
+                value.map(word).unwrap_or_default()
+            };
+            let props = rule
+                .iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "part" | "state"))
+                .map(|(name, value)| (name.as_str(), word(value)));
+            rule_from(&text("part"), &text("state"), props)
+        });
+        let sheet = StyleSheet {
+            tokens: tokens.collect(),
+            rules: rules.collect::<Result<_, _>>()?,
+        };
+        sheet.validate_patch().map_err(|e| e.to_string())?;
+        Ok(sheet)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindArguments {
+    keys: BTreeMap<String, Option<String>>,
 }
 
 /// Turns a tool call into the request for the editor.
@@ -531,8 +577,22 @@ fn request(tool: &str, arguments: Value) -> Result<LiveRequest, String> {
             LiveRequest::Remove { name }
         }
         "zeile_style" => {
-            let StyleArguments { settings } = read(arguments)?;
-            LiveRequest::Style { settings }
+            let style: StyleArguments = read(arguments)?;
+            let sheet = style.sheet()?;
+            for id in style.settings.keys() {
+                check_look_setting(id)?;
+            }
+            if style.settings.is_empty() && sheet.is_empty() {
+                return Err("wrong arguments: give settings, tokens or rules".into());
+            }
+            LiveRequest::Style {
+                settings: style.settings,
+                sheet,
+            }
+        }
+        "zeile_bind" => {
+            let BindArguments { keys } = read(arguments)?;
+            LiveRequest::Bind { keys }
         }
         _ => return Err(format!("unknown tool `{tool}`")),
     })
@@ -616,7 +676,8 @@ fn tools() -> Vec<Value> {
                         "Where the panel goes: right, left, top, bottom, floating, or surfaces \
                          for modules that only add bar items, marks or commands. \
                          `replace:SURFACE` stands in for a part of the window, such as \
-                         `replace:status_line`. Leave out to keep the current place."),
+                         `replace:status_line`, or draws a popup with its pure `popup` export, \
+                         such as `replace:completion`. Leave out to keep the current place."),
                     "note": text("One line about this change for the person, such as `Bigger timer digits`."),
                     "base": {
                         "type": "integer",
@@ -697,16 +758,64 @@ fn tools() -> Vec<Value> {
             "zeile_style",
             "Zeile: change the look",
             false,
-            "Change appearance settings for this session, such as \
-             {\"theme\": \"tokyo-night\", \"font_size\": 16}. `null` restores the person's own \
-             value. zeile_api with `setting` and a word lists settings and their values.",
+            "Change how the window looks for this session. `settings` such as \
+             {\"theme\": \"tokyo-night\", \"font_size\": 16}, where zeile_api with `setting` and \
+             a word lists them. `tokens` change a colour everywhere. `rules` restyle one part, \
+             like CSS; zeile_api with `style` lists parts, states and properties. `null` for a \
+             setting, a token or one property restores what the person has. A rule with only \
+             its part and state does so for all of its properties. One mistake refuses the \
+             whole call. zeile_look without a name lists your style.",
             (
-                json!({ "settings": {
+                json!({
+                    "settings": {
+                        "type": "object",
+                        "description": "Setting names and their new values.",
+                        "additionalProperties": true,
+                    },
+                    "tokens": {
+                        "type": "object",
+                        "description": "Colour names and colours: {\"accent\": \"#ff8800\"}. A \
+                                        new name works in rules as \"$name\" or \"$name/40\".",
+                        "additionalProperties": { "type": ["string", "null"] },
+                    },
+                    "rules": {
+                        "type": "array",
+                        "description": "For example {\"part\": \"editor.caret\", \"state\": \
+                                        \"insert\", \"shape\": \"bar\", \"width\": 3}. A \
+                                        property with null is taken back.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "part": { "type": "string" },
+                                "state": { "type": "string" },
+                            },
+                            "required": ["part"],
+                            "additionalProperties": true,
+                        },
+                    },
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "zeile_bind",
+            "Zeile: bind keys",
+            false,
+            "Give keys another meaning for this session, such as \
+             {\"insert:C-j\": \"move_down\", \"g t\": \"todos:add\"}. The mode is normal, insert \
+             or select. The value is a command of Zeile, or MODULE:COMMAND for one that a \
+             module lists in `commands`. `null` gives the key back. All keys count or none. A \
+             free key works at once. When a key does something already, or shall run a sealed \
+             command or one of somebody else's module, the person is asked, and the answer \
+             lists it under `keys_waiting`. zeile_api with `bind` and a word \
+             lists commands.",
+            (
+                json!({ "keys": {
                     "type": "object",
-                    "description": "Setting names and their new values.",
-                    "additionalProperties": true,
+                    "description": "Keys, with the mode in front, and the command of each.",
+                    "additionalProperties": { "type": ["string", "null"] },
                 } }),
-                &["settings"],
+                &["keys"],
             ),
         ),
     ]
@@ -719,7 +828,7 @@ mod tests {
     #[test]
     fn tools_are_described_for_agents_that_cut_long_texts() {
         let tools = tools();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();
             let text = tool["description"].as_str().unwrap();
@@ -773,6 +882,65 @@ mod tests {
                 other => panic!("{other}"),
             };
             config.apply_setting(&id, &value).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_style_call_takes_settings_tokens_and_rules() {
+        let style = |arguments| request("zeile_style", arguments);
+        let Ok(LiveRequest::Style { settings, sheet }) = style(json!({
+            "settings": {"font_size": 16},
+            "tokens": {"$accent": "#ff8800", "brand": null},
+            "rules": [
+                {"part": "editor.caret", "state": "insert", "shape": "bar", "width": 3, "bg": null},
+                {"part": "status"},
+                {"part": "status", "state": null, "bg": "#112233", "height": null},
+                {"part": "tabs", "height": null},
+            ],
+        })) else {
+            panic!("refused");
+        };
+        assert_eq!(settings["font_size"], 16);
+        assert_eq!(sheet.tokens["accent"], "#ff8800");
+        assert_eq!(sheet.tokens["brand"], "", "taken back");
+        assert_eq!(
+            (sheet.rules[0].width, sheet.rules[0].shape.as_str()),
+            (3, "bar")
+        );
+        assert_eq!(sheet.rules[0].clear, ["bg"]);
+        assert!(sheet.rules[1].is_empty(), "taken back");
+        assert_eq!(
+            (sheet.rules[2].bg.as_str(), &sheet.rules[2].clear[..]),
+            ("#112233", &["height".to_owned()][..])
+        );
+        assert!(
+            !sheet.rules[3].is_empty(),
+            "one property is not the whole part"
+        );
+        for (arguments, hint) in [
+            (json!({}), "settings, tokens or rules"),
+            (
+                json!({"rules": [{"part": "nowhere", "bg": "#000000"}]}),
+                "no part `nowhere`",
+            ),
+            (
+                json!({"rules": [{"part": "status", "colour": "red"}]}),
+                "has: fg, bg",
+            ),
+            (
+                json!({"rules": [{"part": "status", "height": "tall"}]}),
+                "whole number",
+            ),
+            (
+                json!({"rules": [{"part": "status", "colour": null}]}),
+                "has: fg, bg",
+            ),
+            (json!({"tokens": {"bad-name": null}}), "no token name"),
+            (json!({"settings": {"font_sise": 16}}), "`font_size`"),
+            (json!({"sheet": {}}), "unknown field"),
+        ] {
+            let e = style(arguments).unwrap_err();
+            assert!(e.contains(hint), "{e}");
         }
     }
 

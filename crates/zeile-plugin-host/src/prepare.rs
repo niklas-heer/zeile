@@ -25,17 +25,18 @@ use zeile_protocol::live::{
     LiveScope, LiveTiming,
 };
 use zeile_protocol::{
-    CapabilitySummary, CompiledModule, HostCodec, InMemoryModules, ModuleProvider, PLUGIN_EXPORTS,
-    PluginView, ProtocolError, ROOT_MODULE, ResolvedSource, SHARED_NAMESPACE, SharedModuleDir,
-    StateEnvelope, builtin_plugin_source, capability_of, compile_builtin_plugin, decode_view,
-    resolve_shared, shared_imports,
+    CapabilityKind, CapabilitySummary, CompiledModule, Extensions, HostCodec, InMemoryModules,
+    ModuleProvider, PLUGIN_EXPORTS, PluginView, ProtocolError, ROOT_MODULE, ResolvedSource,
+    SHARED_NAMESPACE, SharedModuleDir, StateEnvelope, builtin_plugin_source, capability_of,
+    compile_builtin_plugin, decode_view, resolve_shared, shared_imports,
 };
 
-use crate::authoring::{AuthoringReport, MessageKind, check_and_compile};
+use crate::authoring::{AuthoringReport, KeysOver, MessageKind, check_and_compile};
 use crate::bridge::{HostSnapshot, PluginBrokerPolicy, WriteAccess};
 use crate::capabilities::{ApprovedPlugin, CapabilityLockfile, source_sha256};
 use crate::kept::KeptFile;
 use crate::outline::{clip, outline_view};
+use crate::popup;
 use crate::runner::{ExecutionSession, LoggedRun, PluginLimits};
 
 /// Diagnostics one reply carries, and the longest message among them. A reply is a single
@@ -123,10 +124,12 @@ pub(crate) enum Approval {
     Lockfile(Option<ApprovedPlugin>),
     /// The person approved exactly this compiled version.
     Person,
-    /// The session's scope, plus what the person approved for this module.
+    /// The session's scope, plus what the person approved for this module and keys that did
+    /// nothing before.
     Live {
         scope: LiveScope,
         granted: BTreeSet<String>,
+        free_keys: BTreeSet<String>,
     },
 }
 
@@ -168,6 +171,8 @@ pub(crate) struct LiveTarget {
     pub(crate) unread: CapabilitySummary,
     /// The kept plugin the module will stand in for. Set while the module runs nothing.
     pub(crate) over: Option<KeptFile>,
+    /// Where the module goes, as far as known: some places need the person's yes.
+    pub(crate) place: Option<Box<LivePlace>>,
 }
 
 /// A plugin change to compile, check, start and render. Built by the supervisor, run by
@@ -197,11 +202,34 @@ impl PrepareJob {
         matches!(self.kind, JobKind::Live(_))
     }
 
+    /// Say where a live module will go, so that a dry run tells what the place asks for.
+    #[must_use]
+    pub fn placed(mut self, place: LivePlace) -> Self {
+        if let JobKind::Live(target) = &mut self.kind {
+            target.place = Some(Box::new(place));
+        }
+        self
+    }
+
     /// Render the first `view` against `snapshot`; a view that fails then fails the whole
     /// change. Live jobs always have one. Use it to give a repeated job a newer snapshot.
     #[must_use]
     pub fn with_snapshot(mut self, snapshot: HostSnapshot) -> Self {
         self.snapshot = Some(snapshot);
+        self
+    }
+
+    /// Leave `free_keys` (such as `"keys:g x"` from [`zeile_protocol::key_reach`]) out of
+    /// a live module's approval prompt, because those keys did nothing before. They stay
+    /// recorded in the module's capabilities.
+    #[must_use]
+    pub fn with_free_keys(mut self, free_keys: BTreeSet<String>) -> Self {
+        if let Approval::Live {
+            free_keys: current, ..
+        } = &mut self.approval
+        {
+            *current = free_keys;
+        }
         self
     }
 }
@@ -245,6 +273,19 @@ impl Prepared {
         self
     }
 
+    /// What the change declares. `None` when the source is the one already running.
+    pub fn extensions(&self) -> Option<&Extensions> {
+        let ready = self.ready.as_ref()?;
+        Some(&ready.compiled.module.extensions)
+    }
+
+    /// As [`PrepareJob::with_free_keys`], once it is known which keys the change binds.
+    #[must_use]
+    pub fn with_free_keys(mut self, free_keys: BTreeSet<String>) -> Self {
+        self.job = self.job.with_free_keys(free_keys);
+        self
+    }
+
     /// The module compiled but may not run until the person approves what it reaches.
     pub const fn needs_approval(&self) -> bool {
         self.ready.is_some() && self.started.is_none()
@@ -276,9 +317,14 @@ impl Prepared {
     /// What the person still has to approve.
     pub(crate) fn asks(&self) -> CapabilitySummary {
         match (&self.job.approval, &self.ready) {
-            (Approval::Live { scope, granted }, Some(ready)) => {
-                live_asks(*scope, granted, &ready.compiled.capabilities)
-            }
+            (
+                Approval::Live {
+                    scope,
+                    granted,
+                    free_keys,
+                },
+                Some(ready),
+            ) => live_asks(*scope, granted, free_keys, &ready.compiled.capabilities),
             _ => CapabilitySummary::default(),
         }
     }
@@ -445,14 +491,24 @@ pub(crate) fn direct_shared_modules(source: &str) -> Vec<String> {
     names.into_iter().collect()
 }
 
-/// What `capabilities` reaches beyond the session's grant and the person's approvals.
+/// Whether `name` is a key binding listed in `free_keys` (did nothing before). Non-key
+/// reaches in `free_keys` never count as free.
+pub(crate) fn is_free_key(name: &str, free_keys: &BTreeSet<String>) -> bool {
+    free_keys.contains(name)
+        && capability_of(name).is_some_and(|cap| cap.kind == CapabilityKind::BindKeys)
+}
+
+/// What `capabilities` reaches beyond the session's grant, the person's approvals, and
+/// `free_keys` (unbound keys that need no question).
 pub(crate) fn live_asks(
     scope: LiveScope,
     granted: &BTreeSet<String>,
+    free_keys: &BTreeSet<String>,
     capabilities: &CapabilitySummary,
 ) -> CapabilitySummary {
     CapabilitySummary::from_reaches(capabilities.externs.iter().filter(|name| {
         !granted.contains(*name)
+            && !is_free_key(name, free_keys)
             && capability_of(name).is_none_or(|cap| scope.rule(cap.kind) == LiveRule::Ask)
     }))
 }
@@ -559,6 +615,15 @@ fn run_job(mut job: PrepareJob) -> Result<Prepared, Box<Failure>> {
         },
     };
     ready.kept = kept;
+    if let JobKind::Live(LiveTarget {
+        place: Some(place), ..
+    }) = &job.kind
+    {
+        popup::declare(&mut ready.compiled, place).map_err(|message| {
+            let failure = Failure::new(Stage::Compile, LiveErrorCode::Invalid, message);
+            Box::new(failure.of_compiled(&ready.compiled))
+        })?;
+    }
     if let JobKind::Live(target) = &job.kind
         && !ready
             .compiled
@@ -637,7 +702,7 @@ fn compile_job(job: &PrepareJob, source: JobSource) -> Result<Option<Ready>, Box
         let mut failure = Failure::new(Stage::Resolve, LiveErrorCode::Compile, error.to_string())
             .of_source(&source_sha256(&text), direct_shared_modules(&text));
         if job.is_live() {
-            let (report, _) = check_and_compile(&text, false, &modules);
+            let (report, _) = check_and_compile(&text, false, &modules, KeysOver::Running);
             failure.message = compile_message(&report);
             failure.diagnostics = live_diagnostics(&report);
         }
@@ -665,7 +730,7 @@ fn compile_job(job: &PrepareJob, source: JobSource) -> Result<Option<Ready>, Box
         Box::new(failure)
     })?;
     let compiled = Compiled {
-        capabilities: CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS),
+        capabilities: CapabilitySummary::for_module(&module, PLUGIN_EXPORTS),
         module,
         sha256,
         shared_modules,
@@ -702,7 +767,7 @@ fn compile_live(
 ) -> Result<CompiledModule, String> {
     // The modules already read: another read could see other text than the hash covers.
     let modules = InMemoryModules(resolved.modules.clone());
-    let (report, compiled) = check_and_compile(&resolved.root, true, &modules);
+    let (report, compiled) = check_and_compile(&resolved.root, true, &modules, KeysOver::Running);
     *diagnostics = live_diagnostics(&report);
     if !report.ok {
         return Err(compile_message(&report));
@@ -774,14 +839,20 @@ fn may_run(approval: &Approval, compiled: &Compiled) -> Result<bool, Box<Failure
         Approval::Lockfile(entry) => {
             Ok(CapabilityLockfile::check_entry(entry.as_ref(), caps).is_approved())
         }
-        Approval::Live { scope, granted } => {
+        Approval::Live {
+            scope,
+            granted,
+            free_keys,
+        } => {
             if let Some(message) = live_refusal(*scope, caps) {
                 return Err(Box::new(
                     Failure::new(Stage::Compile, LiveErrorCode::Refused, message)
                         .of_compiled(compiled),
                 ));
             }
-            Ok(live_asks(*scope, granted, caps).externs.is_empty())
+            Ok(live_asks(*scope, granted, free_keys, caps)
+                .externs
+                .is_empty())
         }
     }
 }

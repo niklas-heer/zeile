@@ -10,6 +10,7 @@
 //! diffs and the Reviews tab come from the forge worker; see [`crate::reviews`].
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use zeile_core::Severity;
 use zeile_services::{
@@ -40,6 +41,9 @@ pub(crate) enum DiffTarget {
     Review { number: u64, title: String },
 }
 
+/// How long after a change on disk the open workbench reads the repository again.
+const REFRESH_AFTER: Duration = Duration::from_millis(300);
+
 /// The Git Workbench while it is open, and what its answers belong to.
 #[derive(Debug, Default)]
 pub(crate) struct GitWorkbench {
@@ -57,6 +61,10 @@ pub(crate) struct GitWorkbench {
     diff_request: Option<RequestId>,
     /// The newest request that ends in a snapshot (a refresh or an action).
     snapshot_request: Option<RequestId>,
+    /// That request has no answer yet.
+    loading: bool,
+    /// When a file changed that no snapshot has seen yet.
+    changed: Option<Instant>,
     /// What the open confirm prompt discards.
     pending_discard: Option<GitWorkbenchAction>,
     /// The forge request the top strip's pill waits for, and the pill's label.
@@ -284,6 +292,25 @@ impl Controller {
             return;
         }
         self.git.snapshot_request = Some(self.hub.request_git_workbench(GIT_LOG_LIMIT));
+        self.git.loading = true;
+        self.git.changed = None;
+    }
+
+    /// A file of the project changed, so the open workbench is out of date.
+    pub(crate) fn git_files_changed(&mut self) {
+        if self.git.view.is_some() && !self.offline {
+            self.git.changed.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// When the open workbench reads the changes again. What a program writes in one go is
+    /// read once, and never while an answer is still on its way.
+    pub(crate) fn next_git_refresh(&self) -> Option<Instant> {
+        let idle = self.git.view.is_some() && !self.git.loading;
+        self.git
+            .changed
+            .filter(|_| idle)
+            .map(|at| at + REFRESH_AFTER)
     }
 
     /// Queues `action`; its result and a fresh snapshot arrive in
@@ -296,6 +323,8 @@ impl Controller {
             view.busy = Some(busy_label(&action));
         }
         self.git.snapshot_request = Some(self.hub.request_git_workbench_action(action));
+        self.git.loading = true;
+        self.git.changed = None;
         self.bump();
     }
 
@@ -396,6 +425,12 @@ impl Controller {
 
     /// Applies every Git Workbench answer that has arrived.
     pub(crate) fn poll_git_workbench(&mut self) {
+        if self
+            .next_git_refresh()
+            .is_some_and(|at| at <= Instant::now())
+        {
+            self.request_git_snapshot();
+        }
         let replies = self.hub.poll_git_workbench();
         if replies.is_empty() || self.offline {
             return;
@@ -431,6 +466,7 @@ impl Controller {
         if self.git.snapshot_request.is_some_and(|r| r > request_id) {
             return;
         }
+        self.git.loading = false;
         let Some(view) = &mut self.git.view else {
             return;
         };
