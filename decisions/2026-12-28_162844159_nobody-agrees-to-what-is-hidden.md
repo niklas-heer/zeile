@@ -3,7 +3,7 @@ schema_version = 1
 id = "01MAYQQ6QZGGC9MFDQTPQQPC6X"
 title = "Nobody agrees to what is hidden"
 date = "2026-12-28"
-status = "proposed"
+status = "accepted"
 tags = ["plugins", "styling", "safety"]
 +++
 
