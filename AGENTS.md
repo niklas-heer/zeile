@@ -20,6 +20,8 @@ Run before finishing changes:
 mise run check
 ```
 
+GitHub Actions runs the same gate on Linux and macOS for every pull request. `mise run ci` runs the Linux part locally in Dagger and needs a container engine.
+
 To render headless UI snapshots for visual verification:
 
 ```sh

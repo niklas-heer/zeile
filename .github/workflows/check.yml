@@ -1,0 +1,49 @@
+# Runs `mise run check` on Linux and macOS, the platforms Zeile ships for.
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dagger/dagger-for-github@27b130bf0f79a7f6fbbbe0fbca6760dc9bb40a77 # v8.4.1
+        env:
+          # Lets mise look up the vrdx release without anonymous rate limits.
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          # Keep in step with dagger.json and mise.toml.
+          version: "0.21.9"
+          call: ci --github-token=env://GITHUB_TOKEN
+
+  # The AppKit code and the macOS-only tests need a real Mac.
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          version: 2026.9.5
+          install_args: rust github:niklas-heer/vrdx
+      - run: mise exec -- cargo fetch --locked
+      - run: mise run check
