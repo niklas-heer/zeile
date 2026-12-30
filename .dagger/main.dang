@@ -1,0 +1,49 @@
+"""
+Reproducible Linux checks for Zeile.
+"""
+type ZeileCi {
+  pub source: Directory! @defaultPath("/") @ignorePatterns([
+    ".git",
+    ".github",
+    ".dagger",
+    "target",
+    "build",
+    "scratch",
+    "site/node_modules",
+  ])
+
+  """
+  Run `mise run check`, the same gate developers run before finishing a change.
+
+  Pass `githubToken` in CI: mise finds the vrdx release through the GitHub API,
+  which limits anonymous requests from shared runner addresses.
+  """
+  pub ci(githubToken: Secret): String! {
+    let base = container
+      .from("ghcr.io/jdx/mise:2026.9.5")
+      .withExec(["apt-get", "update"])
+      # The tests start git, curl and kill. Rune loads libxkbcommon and
+      # libwayland-client at runtime.
+      .withExec(["apt-get", "install", "--yes", "--no-install-recommends", "build-essential", "pkg-config", "git", "curl", "procps", "fontconfig", "libxkbcommon0", "libwayland-client0"])
+      .withoutFile("/mise/config.toml")
+      .withWorkdir("/src")
+      .withEnvVariable("MISE_TRUSTED_CONFIG_PATHS", "/src")
+      .withEnvVariable("CARGO_TERM_COLOR", "always")
+      .withFile("mise.toml", source.file("mise.toml"))
+      .withFile("rust-toolchain.toml", source.file("rust-toolchain.toml"))
+    let tools = if (githubToken == null) {
+      base
+    } else {
+      base.withSecretVariable(name: "GITHUB_TOKEN", secret: githubToken)
+    }
+    tools
+      .withExec(["mise", "install", "rust", "github:niklas-heer/vrdx"])
+      .withoutSecretVariable("GITHUB_TOKEN")
+      .withDirectory("/src", source)
+      .withMountedCache("/src/target", cacheVolume("zeile-rust-1-100-1-target"), sharing: CacheSharingMode.LOCKED)
+      # `mise run check` would quietly update a stale Cargo.lock.
+      .withExec(["mise", "exec", "--", "cargo", "fetch", "--locked"])
+      .withExec(["mise", "run", "check"])
+      .stdout
+  }
+}
