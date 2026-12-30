@@ -4197,6 +4197,9 @@ mod plugin_refresh_tests {
                 session_path: Some(dir.join("state").join("session.json")),
                 ..ControllerOptions::isolated(&root)
             });
+            // Folders and stored values are read again once a second. A start in the future
+            // keeps that clock at zero, so a slow machine cannot add those runs.
+            c.started = Instant::now() + Duration::from_secs(3600);
             let rust = c.open_text(
                 &root.join("main.rs"),
                 "fn main() {}\nfn other() {}\n",
