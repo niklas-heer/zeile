@@ -1,5 +1,6 @@
 [tools]
-rust = "1.100.1"
+# Keep in step with rust-toolchain.toml.
+rust = { version = "1.100.1", components = ["rustfmt", "clippy"] }
 "github:niklas-heer/vrdx" = "0.4.4"
 
 [tasks.fmt]
